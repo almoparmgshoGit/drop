@@ -403,7 +403,7 @@ describe('Loyalty program (e2e)', () => {
     it('raises the earning rate once the customer reaches a tier', async () => {
       await setProgram({ tiers: { enabled: true, silverTrips: 1, silverMultiplier: 2, goldTrips: 5 } });
       const user = await loginPassenger(app);
-      expect((await summary(user)).tier).toMatchObject({ key: 'BRONZE', nextName: 'فضي', tripsToNext: 1 });
+      expect((await summary(user)).tier).toMatchObject({ key: 'CLASSIC', nextName: 'فضي', tripsToNext: 1 });
 
       const first = await createTrip({ price: 100 });
       await completeTrip(first, await book(user, first));

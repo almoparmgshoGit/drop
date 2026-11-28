@@ -1109,6 +1109,7 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
         reverseEnabled: wayBack ? wayBack.enabled : source.reverseEnabled,
         reverseOpenPercent: source.reverseOpenPercent,
         singlesOverflowPercent: source.singlesOverflowPercent,
+        waitlistOfferMinutes: source.waitlistOfferMinutes,
         // Without the switch the saved time is not the return's: the copy takes the default (departure + nights).
         reverseDepartureAt: source.reverseEnabled ? shift(source.reverseDepartureAt) : null,
         reversePrice: source.reversePrice ?? wayBack?.price ?? null,
@@ -1779,6 +1780,7 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
           reverseEnabled: !!dto.reverseEnabled,
           reverseOpenPercent: dto.reverseOpenPercent ?? 0,
           singlesOverflowPercent: dto.singlesOverflowPercent ?? null,
+          waitlistOfferMinutes: dto.waitlistOfferMinutes ?? null,
           reverseDepartureAt,
           // Coming back only costs the ticket's base price unless the office sets another.
           reversePrice: dto.reverseEnabled ? dto.reversePrice ?? dto.price : dto.reversePrice ?? null,
@@ -2324,6 +2326,7 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
           reverseEnabled: existing.reverseOfTripId ? false : dto.reverseEnabled,
           reverseOpenPercent: dto.reverseOpenPercent,
           singlesOverflowPercent: dto.singlesOverflowPercent,
+          waitlistOfferMinutes: dto.waitlistOfferMinutes,
           reverseDepartureAt: reverseDepartureAt ?? undefined,
           reversePrice: dto.reversePrice,
           channelApp: dto.channelApp,

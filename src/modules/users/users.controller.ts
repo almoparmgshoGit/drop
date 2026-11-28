@@ -565,6 +565,12 @@ export class UsersController {
     return this.usersService.getLoyalty(req.user.userId);
   }
 
+  @Get('profile/tier')
+  @ApiOperation({ summary: "The customer's membership tier, its frame and the ladder to the next tier; null while tiers are off" })
+  async getTier(@Req() req) {
+    return { tier: await this.usersService.getTier(req.user.userId) };
+  }
+
   @Post('profile/loyalty/referral')
   @ApiOperation({ summary: 'Enter a friend referral code before the first booking' })
   async applyReferralCode(@Req() req, @Body() dto: ReferralCodeDto) {

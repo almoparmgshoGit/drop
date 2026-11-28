@@ -37,11 +37,32 @@ export const DEFAULT_PROGRAM = {
     couponValidDays: 60,
     maxPerUser: 20,
   },
-  tiers: { enabled: false, silverTrips: 5, silverMultiplier: 1.25, goldTrips: 15, goldMultiplier: 1.5 },
+  tiers: {
+    enabled: false,
+    silverTrips: 5,
+    silverMultiplier: 1.25,
+    goldTrips: 15,
+    goldMultiplier: 1.5,
+    /** How each tier's frame looks in the app's account tab: colours, or a designed picture laid under the card's text. */
+    frames: {
+      CLASSIC: { border: '#7C8AA5', background: '#F4F6FA', text: '#0A1A3A', image: null as string | null },
+      SILVER: { border: '#A9B4C4', background: '#E9EDF2', text: '#0A1A3A', image: null as string | null },
+      GOLD: { border: '#C49A4A', background: '#0A1A3A', text: '#F4E2B8', image: null as string | null },
+    },
+  },
   challenge: { enabled: false, trips: 5, points: 500 },
 };
 
 export type LoyaltyProgram = typeof DEFAULT_PROGRAM;
+export const TIER_KEYS = ['CLASSIC', 'SILVER', 'GOLD'] as const;
+export type TierKey = (typeof TIER_KEYS)[number];
+export const TIER_NAMES: Record<TierKey, string> = { CLASSIC: 'كلاسيك', SILVER: 'فضي', GOLD: 'ذهبي' };
+type TierFrames = LoyaltyProgram['tiers']['frames'];
+
+/** Each tier keeps the frame fields it was not sent, so changing one colour does not wipe the others. */
+function mergeFrames(base: TierFrames, changes?: Partial<Record<TierKey, Partial<TierFrames[TierKey]>>>): TierFrames {
+  return Object.fromEntries(TIER_KEYS.map((key) => [key, { ...base[key], ...changes?.[key] }])) as TierFrames;
+}
 
 type Money = Prisma.Decimal | number | null;
 
@@ -122,7 +143,7 @@ export class LoyaltyService {
       ...DEFAULT_PROGRAM,
       ...saved,
       referral: { ...DEFAULT_PROGRAM.referral, ...saved.referral },
-      tiers: { ...DEFAULT_PROGRAM.tiers, ...saved.tiers },
+      tiers: { ...DEFAULT_PROGRAM.tiers, ...saved.tiers, frames: mergeFrames(DEFAULT_PROGRAM.tiers.frames, saved.tiers?.frames) },
       challenge: { ...DEFAULT_PROGRAM.challenge, ...saved.challenge },
     };
   }
@@ -133,7 +154,7 @@ export class LoyaltyService {
       ...current,
       ...changes,
       referral: { ...current.referral, ...changes.referral },
-      tiers: { ...current.tiers, ...changes.tiers },
+      tiers: { ...current.tiers, ...changes.tiers, frames: mergeFrames(current.tiers.frames, changes.tiers?.frames) },
       challenge: { ...current.challenge, ...changes.challenge },
     };
     if (next.minRedeemPoints < next.redeemPoints) throw new BadRequestException('أقل عدد للاستبدال لا يكون أقل من وحدة الاستبدال');
@@ -158,16 +179,39 @@ export class LoyaltyService {
     });
   }
 
-  /** The tier comes from trips actually completed in the last year. */
+  /**
+   * The tier comes from trips actually completed in the last year. It carries the ladder too (each tier's trips and frame),
+   * so the app can draw the customer's progress from one tier to the next.
+   */
   async tierOf(db: Db, userId: string, program: LoyaltyProgram) {
     const { tiers } = program;
     const trips = await this.completedTrips(db, userId, new Date(Date.now() - TIER_WINDOW_DAYS * DAY_MS));
-    if (!tiers.enabled) return { key: null, name: null, multiplier: 1, trips, nextName: null, tripsToNext: null };
-    if (trips >= tiers.goldTrips) return { key: 'GOLD', name: 'ذهبي', multiplier: tiers.goldMultiplier, trips, nextName: null, tripsToNext: null };
-    if (trips >= tiers.silverTrips) {
-      return { key: 'SILVER', name: 'فضي', multiplier: tiers.silverMultiplier, trips, nextName: 'ذهبي', tripsToNext: tiers.goldTrips - trips };
-    }
-    return { key: 'BRONZE', name: 'برونزي', multiplier: 1, trips, nextName: 'فضي', tripsToNext: tiers.silverTrips - trips };
+    if (!tiers.enabled) return { key: null, name: null, multiplier: 1, trips, nextKey: null, nextName: null, tripsToNext: null, frame: null, levels: [] };
+    const levels = [
+      { key: 'CLASSIC' as TierKey, name: TIER_NAMES.CLASSIC, trips: 0, multiplier: 1, frame: tiers.frames.CLASSIC },
+      { key: 'SILVER' as TierKey, name: TIER_NAMES.SILVER, trips: tiers.silverTrips, multiplier: tiers.silverMultiplier, frame: tiers.frames.SILVER },
+      { key: 'GOLD' as TierKey, name: TIER_NAMES.GOLD, trips: tiers.goldTrips, multiplier: tiers.goldMultiplier, frame: tiers.frames.GOLD },
+    ];
+    const index = trips >= tiers.goldTrips ? 2 : trips >= tiers.silverTrips ? 1 : 0;
+    const current = levels[index];
+    const next = levels[index + 1] ?? null;
+    return {
+      key: current.key,
+      name: current.name,
+      multiplier: current.multiplier,
+      trips,
+      nextKey: next?.key ?? null,
+      nextName: next?.name ?? null,
+      tripsToNext: next ? next.trips - trips : null,
+      frame: current.frame,
+      levels,
+    };
+  }
+
+  /** Only the customer's tier, light enough for the account tab to ask on every visit. */
+  async customerTier(userId: string) {
+    const tier = await this.tierOf(this.prisma, userId, await this.getProgram());
+    return tier.key ? tier : null;
   }
 
   /** What a booking will earn, decided when it is made so later rule changes cannot alter it. */

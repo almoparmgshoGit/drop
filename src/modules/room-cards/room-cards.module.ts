@@ -33,12 +33,13 @@ const VARIABLE_KEYS = Object.keys(ROOM_CARD_VARIABLES) as RoomCardVariable[];
 
 const ROOM_TYPES: RoomType[] = ['PRIVATE', 'SHARED'];
 
-/** Who else is in the room, on the back of the card. */
-export type RoomCardOccupant = { name: string; phone: string | null; isSelf: boolean };
+/** Everyone in the room, for the card's guests list layer (usually on its back). */
+export type RoomCardOccupant = { name: string; phone: string | null; seat: string | null; isSelf: boolean };
 
 const MAX_ELEMENTS = 60;
 const COLOR = /^(#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?|transparent)$/;
-const ELEMENT_TYPES = ['text', 'qr', 'image', 'shape'] as const;
+/** guests: the room's guests list, one row per traveler in the room, drawn by the app from the card's occupants. */
+const ELEMENT_TYPES = ['text', 'qr', 'image', 'shape', 'guests'] as const;
 const FONTS = ['kufi', 'plex'];
 const ALIGNS = ['left', 'center', 'right'];
 const FITS = ['contain', 'cover'];
@@ -97,6 +98,25 @@ export function cleanElements(raw: unknown) {
     if (type === 'image') {
       return { ...base, src: imageUrl(item?.src), fit: oneOf(item?.fit, FITS, 'contain'), radius: num(item?.radius, 0, 0.5, 0) };
     }
+    if (type === 'guests') {
+      return {
+        ...base,
+        // What each row shows; the name always.
+        showPhone: item?.showPhone !== false,
+        showSeat: item?.showSeat === true,
+        includeSelf: item?.includeSelf !== false,
+        markSelf: item?.markSelf !== false,
+        font: oneOf(item?.font, FONTS, 'plex'),
+        fontSize: num(item?.fontSize, 0.01, 0.2, 0.042),
+        align: oneOf(item?.align, ALIGNS, 'right'),
+        color: color(item?.color, '#FFFFFF'),
+        secondaryColor: color(item?.secondaryColor, '#C9D3E6'),
+        accentColor: color(item?.accentColor, '#C49A4A'),
+        rowBackground: color(item?.rowBackground, 'transparent'),
+        radius: num(item?.radius, 0, 0.2, 0.03),
+        gap: num(item?.gap, 0, 0.1, 0.02),
+      };
+    }
     return {
       ...base,
       fill: color(item?.fill, '#FFFFFF'),
@@ -105,6 +125,62 @@ export function cleanElements(raw: unknown) {
       borderWidth: num(item?.borderWidth, 0, 0.05, 0),
     };
   });
+}
+
+/** The back as saved: its own background and layers, or null for the default back. */
+export function cleanBack(raw: unknown) {
+  if (raw === null) return null;
+  if (typeof raw !== 'object' || Array.isArray(raw)) throw new BadRequestException('ظهر الكارت غير صالح');
+  const back = raw as Record<string, unknown>;
+  return { background: color(back.background, '#0F2A5C'), backgroundImage: imageUrl(back.backgroundImage), elements: cleanElements(back.elements ?? []) };
+}
+
+/**
+ * The back of a card whose design has none of its own: the room's guests in the front's colours, dark text on a
+ * light card. The panel starts a custom back from the same layers (starterBack in durob-admin/lib/roomCard.ts); keep
+ * the two in step.
+ */
+export function defaultBack(background: string) {
+  const n = parseInt((/^#([0-9a-fA-F]{6})/.exec(background)?.[1] ?? '0F2A5C'), 16);
+  const light = (0.299 * ((n >> 16) & 255) + 0.587 * ((n >> 8) & 255) + 0.114 * (n & 255)) / 255 > 0.6;
+  const ink = light ? '#0A1A3A' : '#FFFFFF';
+  const soft = light ? '#475569' : '#C9D3E6';
+  const gold = '#C49A4A';
+  const base = { rotation: 0, opacity: 1 };
+  return {
+    background,
+    backgroundImage: null,
+    elements: [
+      { ...base, id: 'back-frame', type: 'shape', name: 'إطار', x: 0.05, y: 0.04, w: 0.9, h: 0.92, fill: 'transparent', borderColor: gold, borderWidth: 0.004, radius: 0.05 },
+      { ...base, id: 'back-title', type: 'text', name: 'العنوان', text: 'نزلاء الغرفة', x: 0.1, y: 0.07, w: 0.8, h: 0.07, fontSize: 0.055, color: gold, fontWeight: 'bold', align: 'center', font: 'kufi', lineHeight: 1.4, background: 'transparent', radius: 0 },
+      { ...base, id: 'back-room', type: 'text', text: 'غرفة {{roomNumber}} · {{roomType}}', x: 0.1, y: 0.14, w: 0.8, h: 0.05, fontSize: 0.036, color: ink, fontWeight: 'bold', align: 'center', font: 'plex', lineHeight: 1.4, background: 'transparent', radius: 0 },
+      { ...base, id: 'back-hotel', type: 'text', text: '{{hotelName}}', x: 0.1, y: 0.19, w: 0.8, h: 0.05, fontSize: 0.034, color: soft, fontWeight: 'normal', align: 'center', font: 'plex', lineHeight: 1.4, background: 'transparent', radius: 0 },
+      { ...base, id: 'back-line', type: 'shape', name: 'خط فاصل', x: 0.15, y: 0.26, w: 0.7, h: 0.003, fill: gold, radius: 0, borderColor: 'transparent', borderWidth: 0, opacity: 0.6 },
+      {
+        ...base,
+        id: 'back-guests',
+        type: 'guests',
+        name: 'قائمة نزلاء الغرفة',
+        x: 0.1,
+        y: 0.3,
+        w: 0.8,
+        h: 0.6,
+        showPhone: true,
+        showSeat: false,
+        includeSelf: true,
+        markSelf: true,
+        font: 'plex',
+        fontSize: 0.042,
+        align: 'right',
+        color: ink,
+        secondaryColor: soft,
+        accentColor: gold,
+        rowBackground: light ? '#0A1A3A0F' : '#FFFFFF1F',
+        radius: 0.03,
+        gap: 0.02,
+      },
+    ],
+  };
 }
 
 const trimmed = () => Transform(({ value }) => (typeof value === 'string' ? value.trim() : value));
@@ -120,6 +196,8 @@ class CreateRoomCardDto {
   @IsOptional() @IsString() @Matches(COLOR) background?: string;
   @IsOptional() @IsString() @MaxLength(300) backgroundImage?: string | null;
   @IsOptional() @IsArray() elements?: unknown[];
+  /** The card's back ({ background, backgroundImage, elements }); null for the default back. */
+  @IsOptional() back?: unknown;
 }
 
 class UpdateRoomCardDto extends PartialType(CreateRoomCardDto) {}
@@ -134,13 +212,14 @@ const TEMPLATE_SELECT = {
   background: true,
   backgroundImage: true,
   elements: true,
+  back: true,
   updatedByName: true,
   updatedAt: true,
   hotel: { select: { id: true, name: true } },
 } satisfies Prisma.RoomCardTemplateSelect;
 
 /** What the app needs to draw a card. */
-const PUBLIC_TEMPLATE_SELECT = { id: true, ratio: true, background: true, backgroundImage: true, elements: true } satisfies Prisma.RoomCardTemplateSelect;
+const PUBLIC_TEMPLATE_SELECT = { id: true, ratio: true, background: true, backgroundImage: true, elements: true, back: true } satisfies Prisma.RoomCardTemplateSelect;
 
 const ACTIVE_STATUSES = ['CONFIRMED', 'BOARDED', 'PENDING_CANCELLATION_REVIEW'];
 const HOUR_MS = 3_600_000;
@@ -184,6 +263,7 @@ export class RoomCardsService {
       ...(dto.background !== undefined && { background: dto.background }),
       ...(dto.backgroundImage !== undefined && { backgroundImage: imageUrl(dto.backgroundImage) }),
       ...(dto.elements !== undefined && { elements: cleanElements(dto.elements) as Prisma.InputJsonValue }),
+      ...(dto.back !== undefined && { back: (cleanBack(dto.back) as Prisma.InputJsonValue | null) ?? Prisma.DbNull }),
     };
   }
 
@@ -239,6 +319,7 @@ export class RoomCardsService {
         background: source.background,
         backgroundImage: source.backgroundImage,
         elements: source.elements as Prisma.InputJsonValue,
+        back: (source.back as Prisma.InputJsonValue | null) ?? Prisma.DbNull,
         updatedByName: await this.authorName(actor.userId),
       },
       select: TEMPLATE_SELECT,
@@ -289,13 +370,26 @@ export class RoomCardsService {
       ? await this.prisma.bookingPassenger.findMany({
           where: { hotelRoomId: { in: roomIds }, booking: { status: { in: ACTIVE_STATUSES as BookingStatus[] } } },
           orderBy: { fullName: 'asc' },
-          select: { id: true, fullName: true, phone: true, hotelRoomId: true, booking: { select: { user: { select: { phone: true } } } } },
+          select: { id: true, fullName: true, phone: true, seatNumber: true, hotelRoomId: true, booking: { select: { user: { select: { phone: true } } } } },
         })
       : [];
-    const occupantsOf = (passengerId: string, roomId: string | null | undefined): RoomCardOccupant[] =>
+    // A phone or seat leaves the server only when the card's design has a guests list that shows it.
+    const shown = (design: { elements: Prisma.JsonValue; back: Prisma.JsonValue }) => {
+      const back = (design.back ?? defaultBack('#0F2A5C')) as { elements?: unknown };
+      const lists = [...(Array.isArray(design.elements) ? design.elements : []), ...(Array.isArray(back.elements) ? back.elements : [])].filter(
+        (el: any) => el?.type === 'guests' && !el.hidden,
+      ) as { showPhone?: boolean; showSeat?: boolean }[];
+      return { phone: lists.some((el) => el.showPhone !== false), seat: lists.some((el) => el.showSeat === true) };
+    };
+    const occupantsOf = (passengerId: string, roomId: string | null | undefined, show: { phone: boolean; seat: boolean }): RoomCardOccupant[] =>
       occupants
         .filter((o) => o.hotelRoomId === roomId)
-        .map((o) => ({ name: o.fullName, phone: o.phone || o.booking.user?.phone || null, isSelf: o.id === passengerId }))
+        .map((o) => ({
+          name: o.fullName,
+          phone: show.phone ? o.phone || o.booking.user?.phone || null : null,
+          seat: show.seat && o.seatNumber ? seatLabel(o.seatNumber) : null,
+          isSelf: o.id === passengerId,
+        }))
         .sort((a, b) => Number(b.isSelf) - Number(a.isSelf));
 
     // The trip's supervisor, the primary one first; the phone only once the trip's contact window has opened.
@@ -308,14 +402,15 @@ export class RoomCardsService {
     const opensBeforeHours = await this.appSettings.number('supervisorContactOpensBeforeHours');
     const showPhone = booking.trip.departureTime.getTime() - Date.now() <= opensBeforeHours * HOUR_MS;
 
-    const templates: Record<string, { id: string; ratio: number; background: string; backgroundImage: string | null; elements: Prisma.JsonValue }> = {};
+    const templates: Record<string, { id: string; ratio: number; background: string; backgroundImage: string | null; elements: Prisma.JsonValue; back: Prisma.JsonValue }> = {};
     const cards = housed.flatMap((p) => {
       const room = p.hotelRoom!;
       const stay = room.hotelBooking;
       const design = designOf(stay.hotel.id!, room.type);
       if (!design) return [];
       const { hotelId: _hotel, roomType: _type, ...publicDesign } = design;
-      templates[design.id] = publicDesign;
+      // Every card can turn over: a design without its own back gets the default one.
+      templates[design.id] = { ...publicDesign, back: publicDesign.back ?? (defaultBack(publicDesign.background) as Prisma.JsonValue) };
       const values: Record<RoomCardVariable, string> = {
         passengerName: p.fullName,
         roomNumber: room.number,
@@ -332,7 +427,7 @@ export class RoomCardsService {
         supervisorPhone: showPhone ? supervisor?.phone ?? '' : '',
         roommates: (p.roommates ?? []).join('، '),
       };
-      return [{ passengerId: p.id, templateId: design.id, roomType: room.type, values, occupants: occupantsOf(p.id, p.hotelRoomId) }];
+      return [{ passengerId: p.id, templateId: design.id, roomType: room.type, values, occupants: occupantsOf(p.id, p.hotelRoomId, shown(design)) }];
     });
     return { templates, cards };
   }

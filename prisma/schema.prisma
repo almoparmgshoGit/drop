@@ -633,7 +633,10 @@ model Trip {
   /// How full the whole bus must be (%) before a singles booking, finding the singles section full, may take family seats.
   /// Empty follows the settings' singlesOverflowPercent.
   singlesOverflowPercent     Int?
-  reverseDepartureAt         DateTime?
+  /// Minutes freed seats stay held for the first in the trip's waiting list before passing on.
+  /// Empty follows the settings' waitlistOfferMinutes.
+  waitlistOfferMinutes       Int?
+  reverseDepartureAt        DateTime?
   reversePrice               Decimal?              @db.Decimal(10, 2)
   /// When staff were told the trip reached its opening percent, so they are told once.
   reverseReadyAnnouncedAt    DateTime?
@@ -3712,6 +3715,9 @@ model RoomCardTemplate {
   backgroundImage String?
   /// The layers, bottom first; positions and sizes are fractions of the card so it scales to any screen.
   elements        Json     @default("[]")
+  /// The back the card turns over to in the app: { background, backgroundImage, elements }, same size as the front.
+  /// null: the default back (the room's guests list in the front's colours, defaultBack in room-cards.module.ts).
+  back            Json?
   updatedByName   String?
   createdAt       DateTime @default(now())
   updatedAt       DateTime @updatedAt

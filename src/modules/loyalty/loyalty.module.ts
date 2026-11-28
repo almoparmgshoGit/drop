@@ -14,6 +14,7 @@ import {
   IsOptional,
   IsString,
   Length,
+  Matches,
   Max,
   MaxLength,
   Min,
@@ -39,12 +40,30 @@ class ReferralSettingsDto {
   @IsOptional() @IsInt() @Min(1) @Max(1000) maxPerUser?: number;
 }
 
+const HEX_COLOR = /^#[0-9A-Fa-f]{6}$/;
+/** An upload from POST /trips/images, as the panel sends. */
+const UPLOADED_IMAGE = /^\/trips\/images\/[A-Za-z0-9_-]{8,64}$/;
+
+class TierFrameDto {
+  @IsOptional() @Matches(HEX_COLOR, { message: 'لون الإطار غير صالح' }) border?: string;
+  @IsOptional() @Matches(HEX_COLOR, { message: 'لون الخلفية غير صالح' }) background?: string;
+  @IsOptional() @Matches(HEX_COLOR, { message: 'لون النص غير صالح' }) text?: string;
+  @IsOptional() @IsString() @MaxLength(200) @Matches(UPLOADED_IMAGE, { message: 'صورة الإطار غير صالحة' }) image?: string | null;
+}
+
+class TierFramesDto {
+  @IsOptional() @ValidateNested() @Type(() => TierFrameDto) CLASSIC?: TierFrameDto;
+  @IsOptional() @ValidateNested() @Type(() => TierFrameDto) SILVER?: TierFrameDto;
+  @IsOptional() @ValidateNested() @Type(() => TierFrameDto) GOLD?: TierFrameDto;
+}
+
 class TierSettingsDto {
   @IsOptional() @IsBoolean() enabled?: boolean;
   @IsOptional() @IsInt() @Min(1) @Max(1000) silverTrips?: number;
   @IsOptional() @IsNumber({ maxDecimalPlaces: 2 }) @Min(1) @Max(10) silverMultiplier?: number;
   @IsOptional() @IsInt() @Min(2) @Max(1000) goldTrips?: number;
   @IsOptional() @IsNumber({ maxDecimalPlaces: 2 }) @Min(1) @Max(10) goldMultiplier?: number;
+  @IsOptional() @ValidateNested() @Type(() => TierFramesDto) frames?: TierFramesDto;
 }
 
 class ChallengeSettingsDto {

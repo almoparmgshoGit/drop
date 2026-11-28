@@ -525,6 +525,13 @@ export class CreateTripDto {
   @Max(100)
   singlesOverflowPercent?: number | null;
 
+  /** Minutes freed seats stay held for the first in the waiting list before passing on. Empty follows the settings. */
+  @IsOptional()
+  @IsInt()
+  @Min(5)
+  @Max(1440)
+  waitlistOfferMinutes?: number | null;
+
   @IsOptional()
   @IsDateString()
   reverseDepartureAt?: string;

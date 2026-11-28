@@ -29,6 +29,7 @@ const TRIP_FOR_WAITLIST = {
   totalSeats: true,
   availableSeats: true,
   packageId: true,
+  waitlistOfferMinutes: true,
   package: { select: { status: true } },
 } satisfies Prisma.TripSelect;
 
@@ -55,7 +56,7 @@ async function freeSeats(db: Db, tripId: string, now: Date) {
 
 /**
  * The waiting list of full trips. When seats free up (a cancellation, a hold that ran out, more seats on the bus) the
- * first entry in the queue whose group fits is offered them: the seats are held in its name for a set window and the
+ * first entry in the queue whose group fits is offered them: the seats are held in its name for the trip's window (or the settings') and the
  * customer is told. Unbooked when the window ends, the seats pass to the next entry. Every change runs under the trip's
  * lock, the same one booking takes, so a seat is never offered and sold at once.
  */
@@ -150,7 +151,7 @@ export class WaitlistService {
       if (!isOnSale(trip, now)) throw new BadRequestException('الرحلة لم تعد متاحة للحجز');
       const free = await freeSeats(tx, entry.tripId, now);
       if (free.length < entry.seats) throw new BadRequestException(`المقاعد الشاغرة الآن ${free.length} ولا تكفي هذا الطلب (${entry.seats})`);
-      const minutes = await this.appSettings.number('waitlistOfferMinutes');
+      const minutes = await this.appSettings.waitlistOfferMinutes(trip);
       await this.offer(tx, entry, trip, free.slice(0, entry.seats), minutes, now, actorName);
       return tx.waitlistEntry.findUniqueOrThrow({ where: { id } });
     }, TX_OPTIONS);
@@ -177,7 +178,7 @@ export class WaitlistService {
     if (!trip || !isOnSale(trip, now)) return 0;
     let free = await freeSeats(db, tripId, now);
     if (free.length === 0) return 0;
-    const minutes = await this.appSettings.number('waitlistOfferMinutes');
+    const minutes = await this.appSettings.waitlistOfferMinutes(trip);
     let offered = 0;
     for (const entry of waiting) {
       if (free.length === 0) break;

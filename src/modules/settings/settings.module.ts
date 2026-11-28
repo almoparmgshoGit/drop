@@ -663,6 +663,8 @@ class SettingsService {
       mapAttribution: map.attribution,
       appLogoUrl: logos.appLogoUrl,
       appLogoSize: logos.appLogoSize,
+      // The customer's invoice screen and its PDF draw the same logo as the panel's invoice.
+      invoiceLogoUrl: logos.invoiceLogoUrl,
     };
   }
 
@@ -688,6 +690,7 @@ class SettingsService {
         maxSeatsPerBooking: numbers.maxPassengersPerBooking,
         // A new trip's form shows it as the value an empty field follows.
         singlesOverflowPercent: numbers.singlesOverflowPercent,
+        waitlistOfferMinutes: numbers.waitlistOfferMinutes,
       },
     };
   }

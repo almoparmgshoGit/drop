@@ -442,6 +442,7 @@ const TYPE_LABELS: Partial<Record<AuditRecordType, Record<string, string>>> = {
     reverseEnabled: 'الرحلة العكسية',
     reverseOpenPercent: 'فتح العكسية عند امتلاء (%)',
     singlesOverflowPercent: 'فتح مقاعد العائلات للأفراد عند امتلاء (%)',
+    waitlistOfferMinutes: 'مهلة دفع مقاعد قائمة الانتظار (دقيقة)',
     reverseDepartureAt: 'موعد العودة',
     reversePrice: 'سعر العودة',
     channelApp: 'الحجز من التطبيق',

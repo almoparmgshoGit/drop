@@ -281,6 +281,10 @@ export class UsersService implements OnModuleInit, OnModuleDestroy {
     return this.loyalty.customerSummary(userId);
   }
 
+  getTier(userId: string) {
+    return this.loyalty.customerTier(userId);
+  }
+
   applyReferralCode(userId: string, code: string) {
     return this.loyalty.applyReferralCode(userId, code);
   }

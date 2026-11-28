@@ -70,7 +70,7 @@ export const NUMBER_SETTINGS = {
   /** With bookings opening some days before the month, how many. */
   scheduleOpenDaysBefore: 7,
   /** How long seats offered to the next customer on a full trip's waiting list stay held for them. */
-  waitlistOfferMinutes: 30,
+  waitlistOfferMinutes: 15,
 } as const;
 
 /** When booking opens on a weekly trip's monthly draft: once published, on the 1st of its month, or some days before that. */
@@ -131,6 +131,11 @@ export class AppSettingsService {
   /** How full the bus must be before singles, their section full, may take family seats: the trip's own percent, or the settings'. */
   async singlesOverflowPercent(trip: { singlesOverflowPercent?: number | null }) {
     return trip.singlesOverflowPercent ?? (await this.number('singlesOverflowPercent'));
+  }
+
+  /** How long freed seats stay held for the next in the waiting list: the trip's own minutes, or the settings'. */
+  async waitlistOfferMinutes(trip: { waitlistOfferMinutes?: number | null }) {
+    return trip.waitlistOfferMinutes ?? (await this.number('waitlistOfferMinutes'));
   }
 
   async singlesRange(busId: string | null | undefined): Promise<SinglesRange> {
