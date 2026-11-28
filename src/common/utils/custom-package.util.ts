@@ -99,22 +99,12 @@ const sar = (value: number) => value / 100;
 /** The hour of the day in Riyadh a trip leaves at. */
 export const riyadhHour = (date: Date) => new Date(date.getTime() + RIYADH_OFFSET_MS).getUTCHours();
 
-/** The room types a customer can pick: the hotel must offer it and the package must have a price for it. */
-export const customRoomOptions = (pkg: CustomPackage): RoomType[] => [
-  // A hotel's own prices: a room type is sold where the hotel offers it and has a price for it.
-  ...(pkg.hotelTerms
-    ? [
-        ...(pkg.hotel?.offersSharedRoom && pkg.hotelTerms.housingPrice !== null ? (['SHARED'] as const) : []),
-        ...(pkg.hotel?.offersPrivateRoom && pkg.hotelTerms.privateRoomPrice !== null ? (['PRIVATE'] as const) : []),
-      ]
-    : []),
-  ...(pkg.hotelTerms ? [] : customPackageRooms(pkg)),
-];
-
-const customPackageRooms = (pkg: CustomPackage): RoomType[] => [
-  ...(pkg.hotel?.offersSharedRoom && pkg.nightlyBedPrice !== null ? (['SHARED'] as const) : []),
-  ...(pkg.hotel?.offersPrivateRoom && pkg.nightlyRoomPrice !== null ? (['PRIVATE'] as const) : []),
-];
+/**
+ * The room types a customer can pick: a built package has private rooms only (no shared rooms), so it is PRIVATE where the
+ * hotel offers private rooms and the package (or the hotel's own terms) has a price for one; otherwise none.
+ */
+export const customRoomOptions = (pkg: CustomPackage): RoomType[] =>
+  pkg.hotel?.offersPrivateRoom && (pkg.hotelTerms ? pkg.hotelTerms.privateRoomPrice : pkg.nightlyRoomPrice) !== null ? ['PRIVATE'] : [];
 
 /** Halalas for the stay: a shared room charges each person's bed, a private room is one price a night for the group. */
 export const customStayCharge = (pkg: CustomPackage, room: RoomType, persons: number, nights: number, privateRooms = 1) =>

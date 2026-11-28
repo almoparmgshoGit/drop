@@ -1,7 +1,7 @@
 import { BadRequestException, Body, Controller, Delete, Get, Injectable, Module, NotFoundException, Param, Patch, Post, Req } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags, PartialType } from '@nestjs/swagger';
-import { Prisma } from '@prisma/client';
-import { IsArray, IsBoolean, IsNumber, IsOptional, IsString, Length, Matches, Max, MaxLength, Min } from 'class-validator';
+import { BookingStatus, Prisma, RoomType } from '@prisma/client';
+import { IsArray, IsBoolean, IsIn, IsNumber, IsOptional, IsString, Length, Matches, Max, MaxLength, Min } from 'class-validator';
 import { Transform } from 'class-transformer';
 import { RequirePermission } from '../../common/decorators/auth.decorators';
 import { PrismaService } from '../../common/services/prisma.service';
@@ -30,6 +30,11 @@ export const ROOM_CARD_VARIABLES = {
 } as const;
 export type RoomCardVariable = keyof typeof ROOM_CARD_VARIABLES;
 const VARIABLE_KEYS = Object.keys(ROOM_CARD_VARIABLES) as RoomCardVariable[];
+
+const ROOM_TYPES: RoomType[] = ['PRIVATE', 'SHARED'];
+
+/** Who else is in the room, on the back of the card. */
+export type RoomCardOccupant = { name: string; phone: string | null; isSelf: boolean };
 
 const MAX_ELEMENTS = 60;
 const COLOR = /^(#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?|transparent)$/;
@@ -108,6 +113,8 @@ class CreateRoomCardDto {
   @trimmed() @IsString() @Length(2, 80) name: string;
   /** null or missing: the general design. */
   @IsOptional() @IsString() hotelId?: string | null;
+  /** null or missing: for both private and shared rooms. */
+  @IsOptional() @IsIn(ROOM_TYPES) roomType?: RoomType | null;
   @IsOptional() @IsBoolean() isActive?: boolean;
   @IsOptional() @IsNumber() @Min(0.3) @Max(3) ratio?: number;
   @IsOptional() @IsString() @Matches(COLOR) background?: string;
@@ -121,6 +128,7 @@ const TEMPLATE_SELECT = {
   id: true,
   name: true,
   hotelId: true,
+  roomType: true,
   isActive: true,
   ratio: true,
   background: true,
@@ -179,9 +187,9 @@ export class RoomCardsService {
     };
   }
 
-  /** Turning a design on turns off the other one for the same hotel (or the other general one). */
-  private async deactivateOthers(tx: Prisma.TransactionClient, hotelId: string | null, exceptId: string) {
-    await tx.roomCardTemplate.updateMany({ where: { hotelId, isActive: true, id: { not: exceptId } }, data: { isActive: false } });
+  /** Turning a design on turns off the other one for the same hotel (or the other general one) and the same room type. */
+  private async deactivateOthers(tx: Prisma.TransactionClient, hotelId: string | null, roomType: RoomType | null, exceptId: string) {
+    await tx.roomCardTemplate.updateMany({ where: { hotelId, roomType, isActive: true, id: { not: exceptId } }, data: { isActive: false } });
   }
 
   async create(actor: { userId: string }, dto: CreateRoomCardDto) {
@@ -189,10 +197,18 @@ export class RoomCardsService {
     const updatedByName = await this.authorName(actor.userId);
     return this.prisma.$transaction(async (tx) => {
       const row = await tx.roomCardTemplate.create({
-        data: { ...this.data(dto), name: dto.name, hotelId: dto.hotelId || null, isActive: !!dto.isActive, elements: cleanElements(dto.elements ?? []) as Prisma.InputJsonValue, updatedByName },
+        data: {
+          ...this.data(dto),
+          name: dto.name,
+          hotelId: dto.hotelId || null,
+          roomType: dto.roomType || null,
+          isActive: !!dto.isActive,
+          elements: cleanElements(dto.elements ?? []) as Prisma.InputJsonValue,
+          updatedByName,
+        },
         select: { id: true },
       });
-      if (dto.isActive) await this.deactivateOthers(tx, dto.hotelId || null, row.id);
+      if (dto.isActive) await this.deactivateOthers(tx, dto.hotelId || null, dto.roomType || null, row.id);
       return tx.roomCardTemplate.findUniqueOrThrow({ where: { id: row.id }, select: TEMPLATE_SELECT });
     });
   }
@@ -201,11 +217,12 @@ export class RoomCardsService {
     const current = await this.get(id);
     if (dto.hotelId !== undefined) await this.assertHotel(dto.hotelId);
     const hotelId = dto.hotelId !== undefined ? dto.hotelId || null : current.hotelId;
+    const roomType = dto.roomType !== undefined ? dto.roomType || null : current.roomType;
     const isActive = dto.isActive ?? current.isActive;
     const updatedByName = await this.authorName(actor.userId);
     return this.prisma.$transaction(async (tx) => {
-      await tx.roomCardTemplate.update({ where: { id }, data: { ...this.data(dto), hotelId, isActive, updatedByName } });
-      if (isActive) await this.deactivateOthers(tx, hotelId, id);
+      await tx.roomCardTemplate.update({ where: { id }, data: { ...this.data(dto), hotelId, roomType, isActive, updatedByName } });
+      if (isActive) await this.deactivateOthers(tx, hotelId, roomType, id);
       return tx.roomCardTemplate.findUniqueOrThrow({ where: { id }, select: TEMPLATE_SELECT });
     });
   }
@@ -216,6 +233,7 @@ export class RoomCardsService {
       data: {
         name: `${source.name} (نسخة)`.slice(0, 80),
         hotelId: source.hotelId,
+        roomType: source.roomType,
         isActive: false,
         ratio: source.ratio,
         background: source.background,
@@ -245,6 +263,7 @@ export class RoomCardsService {
       id: string;
       fullName: string;
       seatNumber: string | null;
+      hotelRoomId?: string | null;
       roommates?: string[];
       hotelRoom: { number: string; type: string; hotelBooking: { checkIn: Date; checkOut: Date; mealPlan: string | null; hotel: { id?: string; name: string; city: string } } } | null;
     }[];
@@ -255,11 +274,29 @@ export class RoomCardsService {
     const hotelIds = [...new Set(housed.map((p) => p.hotelRoom!.hotelBooking.hotel.id!))];
     const designs = await this.prisma.roomCardTemplate.findMany({
       where: { isActive: true, OR: [{ hotelId: null }, { hotelId: { in: hotelIds } }] },
-      select: { ...PUBLIC_TEMPLATE_SELECT, hotelId: true },
+      select: { ...PUBLIC_TEMPLATE_SELECT, hotelId: true, roomType: true },
     });
-    const general = designs.find((d) => d.hotelId === null) ?? null;
-    const designOf = (hotelId: string) => designs.find((d) => d.hotelId === hotelId) ?? general;
-    if (!hotelIds.some((id) => designOf(id))) return { templates: {}, cards: [] };
+    // The most specific design: the hotel's for this room type, the hotel's for both, then the general ones the same way.
+    const pick = (hotelId: string | null, roomType: string) =>
+      designs.find((d) => d.hotelId === hotelId && d.roomType === roomType) ?? designs.find((d) => d.hotelId === hotelId && d.roomType === null);
+    const designOf = (hotelId: string, roomType: string) => pick(hotelId, roomType) ?? pick(null, roomType) ?? null;
+    if (!housed.some((p) => designOf(p.hotelRoom!.hotelBooking.hotel.id!, p.hotelRoom!.type))) return { templates: {}, cards: [] };
+
+    // Everyone in each room, for the back of the card: names, and a phone to reach each one (the traveler's own, else
+    // the number their booking was made with). Shared rooms only show this to whoever is in the same room.
+    const roomIds = [...new Set(housed.map((p) => p.hotelRoomId).filter((id): id is string => !!id))];
+    const occupants = roomIds.length
+      ? await this.prisma.bookingPassenger.findMany({
+          where: { hotelRoomId: { in: roomIds }, booking: { status: { in: ACTIVE_STATUSES as BookingStatus[] } } },
+          orderBy: { fullName: 'asc' },
+          select: { id: true, fullName: true, phone: true, hotelRoomId: true, booking: { select: { user: { select: { phone: true } } } } },
+        })
+      : [];
+    const occupantsOf = (passengerId: string, roomId: string | null | undefined): RoomCardOccupant[] =>
+      occupants
+        .filter((o) => o.hotelRoomId === roomId)
+        .map((o) => ({ name: o.fullName, phone: o.phone || o.booking.user?.phone || null, isSelf: o.id === passengerId }))
+        .sort((a, b) => Number(b.isSelf) - Number(a.isSelf));
 
     // The trip's supervisor, the primary one first; the phone only once the trip's contact window has opened.
     const supervisors = await this.prisma.tripSupervisor.findMany({
@@ -275,9 +312,9 @@ export class RoomCardsService {
     const cards = housed.flatMap((p) => {
       const room = p.hotelRoom!;
       const stay = room.hotelBooking;
-      const design = designOf(stay.hotel.id!);
+      const design = designOf(stay.hotel.id!, room.type);
       if (!design) return [];
-      const { hotelId: _hotel, ...publicDesign } = design;
+      const { hotelId: _hotel, roomType: _type, ...publicDesign } = design;
       templates[design.id] = publicDesign;
       const values: Record<RoomCardVariable, string> = {
         passengerName: p.fullName,
@@ -295,7 +332,7 @@ export class RoomCardsService {
         supervisorPhone: showPhone ? supervisor?.phone ?? '' : '',
         roommates: (p.roommates ?? []).join('، '),
       };
-      return [{ passengerId: p.id, templateId: design.id, values }];
+      return [{ passengerId: p.id, templateId: design.id, roomType: room.type, values, occupants: occupantsOf(p.id, p.hotelRoomId) }];
     });
     return { templates, cards };
   }

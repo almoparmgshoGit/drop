@@ -3703,6 +3703,9 @@ model RoomCardTemplate {
   hotelId         String?
   hotel           Hotel?   @relation(fields: [hotelId], references: [id], onDelete: Cascade)
   isActive        Boolean  @default(false)
+  /// The room type this design is for; null: both private and shared rooms. The most specific active design wins:
+  /// the hotel's for this type, the hotel's for both, the general one for this type, then the general one for both.
+  roomType        RoomType?
   /// Width over height of the card.
   ratio           Float    @default(0.8)
   background      String   @default("#0F2A5C")
@@ -3713,7 +3716,7 @@ model RoomCardTemplate {
   createdAt       DateTime @default(now())
   updatedAt       DateTime @updatedAt
 
-  @@index([hotelId, isActive])
+  @@index([hotelId, roomType, isActive])
 }
 
 enum TripPostingKind {

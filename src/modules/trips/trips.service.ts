@@ -79,7 +79,13 @@ export const PUBLIC_TRIP_INCLUDE = {
   images: true,
   // imageUrl is the gallery's cover, kept for copies of the app from before bus galleries.
   bus: { select: { model: true, color: true, imageUrl: true, images: GALLERY_SELECT, company: true, services: SERVICE_SELECT } },
-  package: { select: { id: true, name: true, description: true, ...PACKAGE_PRICE_SELECT, nights: true, type: true, terms: true } },
+  package: {
+    select: {
+      id: true, name: true, description: true, ...PACKAGE_PRICE_SELECT, nights: true, type: true, terms: true,
+      // A package's hotel with its photos, shown on the trip page before booking when the trip has no hotel booking of its own.
+      hotel: { select: { name: true, city: true, address: true, description: true, services: SERVICE_SELECT, images: GALLERY_SELECT } },
+    },
+  },
   services: { include: { service: true } },
   visits: { orderBy: { sortOrder: 'asc' } },
   accommodations: true,
@@ -203,6 +209,8 @@ export const toPublicTrip = <T extends object>(trip: T) => {
       row.hotel?.services ? { ...row, hotel: withHotelServices(row.hotel) } : row,
     );
   }
+  const pkg = copy.package as { hotel?: { services: { service: PublicService }[] } | null } | null | undefined;
+  if (pkg?.hotel?.services) copy.package = { ...pkg, hotel: withHotelServices(pkg.hotel) };
   return copy as unknown as Omit<T, (typeof INTERNAL_TRIP_FIELDS)[number]>;
 };
 

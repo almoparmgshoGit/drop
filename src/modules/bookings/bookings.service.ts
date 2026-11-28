@@ -70,7 +70,11 @@ const BOOKING_INCLUDE = {
       liveStatus: true,
       visits: { orderBy: { sortOrder: 'asc' }, select: { id: true, title: true, desc: true, expectedTime: true } },
       // A fixed package's name, nights and hotel, so the confirmation shows the whole package as one ticket.
-      package: { select: { id: true, name: true, nights: true, hotel: { select: { name: true, city: true } } } },
+      package: { select: { id: true, name: true, nights: true, hotel: { select: { name: true, city: true, images: GALLERY_SELECT } } } },
+      // The bus as the trip page shows it, so its photos stay on the ticket after booking.
+      bus: { select: { model: true, color: true, company: true, plateNumber: true, imageUrl: true, images: GALLERY_SELECT } },
+      // The trip's own hotel, for a package or a trip that includes housing.
+      hotelBookings: { where: { status: 'CONFIRMED' }, orderBy: { number: 'asc' }, take: 1, select: { hotel: { select: { name: true, images: GALLERY_SELECT } } } },
     },
   },
   // Selected field by field: national id and staff notes must never reach the customer.
@@ -189,6 +193,8 @@ const CHOSEN_STAY_HOTEL_SELECT = {
   address: true,
   description: true,
   services: SERVICE_SELECT,
+  // Shown while the customer picks the hotel, so its photos are seen before booking as they are on the ticket after.
+  images: GALLERY_SELECT,
   offersSharedRoom: true,
   offersPrivateRoom: true,
   bedPrice: true,
@@ -200,8 +206,8 @@ const CHOSEN_STAY_HOTEL_SELECT = {
 
 /** The place as the customer reads it; the rates stay on the server. */
 const publicStayHotel = (hotel: Prisma.HotelGetPayload<{ select: typeof CHOSEN_STAY_HOTEL_SELECT }>) => {
-  const { id, name, city, address, description, services } = hotel;
-  return { id, ...withHotelServices({ name, city, address, description, services }) };
+  const { id, name, city, address, description, services, images } = hotel;
+  return { id, images, ...withHotelServices({ name, city, address, description, services }) };
 };
 
 const roomOptionsOf = (hotel: { offersSharedRoom: boolean; offersPrivateRoom: boolean }): RoomType[] => [
@@ -1153,7 +1159,8 @@ export class BookingsService {
 
   /**
    * The names of whoever shares each passenger's hotel room, from this booking or another. Names only: another
-   * booking's ids, phones and details never reach this customer.
+   * booking's ids and details never reach this customer. (The room card's back adds each roommate's phone, at the
+   * client's request: RoomCardsService.forBooking.)
    */
   private async roommatesOf(bookingId: string) {
     const housed = await this.prisma.bookingPassenger.findMany({
