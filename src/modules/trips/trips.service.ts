@@ -650,6 +650,8 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
       },
       data: { tripStatus: 'COMPLETED' },
     });
+    // Finished trips are on their bus office's statement now, with their rent stored from the price table if none was entered.
+    if (completed.count > 0) await fillContractRent(this.prisma, { tripStatus: 'COMPLETED' });
     await this.loyalty.settleCompletedTrips();
     await this.compensation.compensateFinishedTrips();
     await this.draftNextFixedTrips();

@@ -6,6 +6,7 @@ import { riyadhDaysRange, riyadhMonth, riyadhMonthRange } from '../../common/uti
 import { toHalalas, toSar } from '../bookings/bookings.service';
 import { fillContractRent, routeKey } from '../../common/utils/contract-rent.util';
 import { CreateBusOfficeDto, CreateOfficePaymentDto, UpdateBusOfficeDto, UpdateTripCostDto } from './buses.dto';
+import { TripAccountsService } from '../invoices/trip-accounts.service';
 
 const TX_OPTIONS = { maxWait: 10_000, timeout: 30_000 };
 
@@ -28,9 +29,16 @@ const monthsBetween = (first: string, last: string) => {
 const MAX_PERIOD_DAYS = 366;
 
 const fetchMonthTrips = (db: Prisma.TransactionClient, officeId: string, month: string) => fetchTrips(db, officeId, riyadhMonthRange(month));
+/**
+ * A trip enters its office's statement once it has finished: completed (arrived), or executed with its arrival time past
+ * (a crew that never reported the arrival). A trip still to come or under way is not owed yet.
+ */
+const finishedTrip = (): Prisma.TripWhereInput => ({
+  OR: [{ tripStatus: 'COMPLETED' }, { tripStatus: 'PUBLISHED', executedAt: { not: null }, arrivalTime: { lt: new Date() } }],
+});
 const fetchTrips = (db: Prisma.TransactionClient, officeId: string, departureTime: { gte: Date; lt: Date }) =>
   db.trip.findMany({
-    where: { bus: { officeId }, departureTime, tripStatus: { in: ['PUBLISHED', 'COMPLETED'] } },
+    where: { bus: { officeId }, departureTime, ...finishedTrip() },
     orderBy: { departureTime: 'asc' },
     select: {
       id: true,
@@ -41,6 +49,8 @@ const fetchTrips = (db: Prisma.TransactionClient, officeId: string, departureTim
       tripStatus: true,
       busRentalPrice: true,
       busCost: true,
+      financeClosedAt: true,
+      reverseOf: { select: { financeClosedAt: true } },
       bus: { select: { id: true, plateNumber: true } },
       drivers: { orderBy: { isPrimary: 'desc' }, select: { user: { select: { name: true, phone: true } } } },
     },
@@ -55,7 +65,10 @@ const dueOf = (trip: { busRentalPrice: Prisma.Decimal | null; busCost: { driverE
 
 @Injectable()
 export class BusAccountsService {
-  constructor(private prisma: PrismaService) {}
+  constructor(
+    private prisma: PrismaService,
+    private tripAccounts: TripAccountsService,
+  ) {}
 
   async listOffices(actor: { permissions: string[] }) {
     if (!actor.permissions.includes('buses.rates')) {
@@ -151,6 +164,8 @@ export class BusAccountsService {
         expenses: toSar(amounts.expenses),
         due: toSar(amounts.due),
         notes: trip.busCost?.notes ?? null,
+        // The trip's account was closed: its rent changes only by the owner, posting the difference to the branches.
+        financeClosed: !!(trip.financeClosedAt || trip.reverseOf?.financeClosedAt),
       };
     });
 
@@ -179,7 +194,12 @@ export class BusAccountsService {
     };
   }
 
-  async updateTripCost(tripId: string, { busRentalPrice, ...cost }: UpdateTripCostDto) {
+  /**
+   * Sets a trip's rent and the expenses taken off it; the statements and the trip's account read them live, so they follow at
+   * once. Once the trip's account is closed only the owner changes the rent, and the difference in profit is posted to the
+   * branches as an adjustment, the same as closing again after a reopen.
+   */
+  async updateTripCost(actor: { name?: string | null; permissions?: string[] }, tripId: string, { busRentalPrice, ...cost }: UpdateTripCostDto) {
     const trip = await this.prisma.trip.findUnique({ where: { id: tripId }, select: { tripStatus: true, bus: { select: { officeId: true } } } });
     if (!trip) throw new NotFoundException('Trip not found');
     if (!trip.bus?.officeId) throw new ConflictException('باص هذه الرحلة لا يتبع مكتب باصات');
@@ -188,9 +208,16 @@ export class BusAccountsService {
     await this.prisma.$transaction(async (tx) => {
       if (busRentalPrice !== undefined) {
         // The rent is part of the profit already posted once the account is closed.
-        const current = await tx.trip.findUniqueOrThrow({ where: { id: tripId }, select: { busRentalPrice: true } });
-        if (current.busRentalPrice === null || !current.busRentalPrice.equals(busRentalPrice)) await assertTripAccountOpen(tx, tripId, 'تعديل إيجار الباص');
+        const current = await tx.trip.findUniqueOrThrow({
+          where: { id: tripId },
+          select: { busRentalPrice: true, financeClosedAt: true, reverseOfTripId: true, reverseOf: { select: { financeClosedAt: true } } },
+        });
+        const changed = current.busRentalPrice === null || !current.busRentalPrice.equals(busRentalPrice);
+        const closed = !!(current.financeClosedAt || current.reverseOf?.financeClosedAt);
+        const byOwner = !!actor.permissions?.includes('owner.confirm');
+        if (changed && !(closed && byOwner)) await assertTripAccountOpen(tx, tripId, 'تعديل إيجار الباص');
         await tx.trip.update({ where: { id: tripId }, data: { busRentalPrice } });
+        if (changed && closed) await this.tripAccounts.postProfit(tx, current.reverseOfTripId ?? tripId, { at: new Date(), byName: actor.name ?? null });
       }
       await tx.tripBusCost.upsert({ where: { tripId }, create: { tripId, ...cost }, update: cost });
     }, TX_OPTIONS);

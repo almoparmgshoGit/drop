@@ -587,3 +587,26 @@ export class HotelsOverviewQuery {
   @Matches(/^\d{4}-\d{2}-\d{2}$/)
   to?: string;
 }
+
+/** The hotels' statement across hotels: every filter is optional, and the period is the stays' check-in days. */
+export class HotelStatementQuery extends HotelsOverviewQuery {
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  hotel?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  city?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  trip?: string;
+
+  /** 'ended' (the default) lists only stays whose trip has finished; 'all' lists every confirmed stay. */
+  @IsOptional()
+  @IsIn(['ended', 'all'])
+  scope?: 'ended' | 'all';
+}

@@ -16,6 +16,7 @@ import {
   CreateTravelerComplaintDto,
   CrewAssignRoomDto,
   HotelsOverviewQuery,
+  HotelStatementQuery,
   ResolveHotelComplaintDto,
   UpdateHotelDto,
   UpdateRoomingProfileDto,
@@ -55,6 +56,13 @@ class HotelsController {
   @ApiOperation({ summary: 'Monthly hotel bookings with cost, sales and profit (Admin only)' })
   overview(@Query() query: HotelsOverviewQuery) {
     return this.hotels.overview(query.month, query.from, query.to);
+  }
+
+  @Get('statement')
+  @RequirePermission('hotels.rates')
+  @ApiOperation({ summary: 'Occupied rooms of ended trips across hotels, filtered by hotel, city, trip and check-in days' })
+  accountStatement(@Query() query: HotelStatementQuery) {
+    return this.hotels.accountStatement(query);
   }
 
   @Get(':id/statement')

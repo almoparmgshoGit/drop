@@ -530,11 +530,25 @@ export class HotelsService {
    * to the hotel, and what was prepaid to it. The balance follows the trip account: bills + extras − prepaid.
    */
   async statement(id: string, query: { month?: string; from?: string; to?: string } = {}) {
-    const hotel = await this.prisma.hotel.findUnique({
-      where: { id },
-      select: { id: true, name: true, city: true, phone: true, contactName: true, address: true, rateUnit: true, nightlyRate: true, privateNightlyRate: true },
-    });
-    if (!hotel) throw new NotFoundException('الفندق غير موجود');
+    return this.accountStatement({ ...query, hotel: id, scope: 'all' });
+  }
+
+  /**
+   * The hotels' statement (كشف حساب الفنادق): the occupied rooms of each stay checking in between from and to, by
+   * default only once its trip has ended (trip completed or check-out day reached), narrowed by hotel, city and trip.
+   */
+  async accountStatement(query: { month?: string; from?: string; to?: string; hotel?: string; city?: string; trip?: string; scope?: 'ended' | 'all' } = {}) {
+    const hotelId = query.hotel?.trim() || undefined;
+    const city = query.city?.trim() || undefined;
+    const tripFilter = query.trip?.trim() || undefined;
+    const endedOnly = query.scope !== 'all';
+    const hotel = hotelId
+      ? await this.prisma.hotel.findUnique({
+          where: { id: hotelId },
+          select: { id: true, name: true, city: true, phone: true, contactName: true, address: true, rateUnit: true, nightlyRate: true, privateNightlyRate: true },
+        })
+      : null;
+    if (hotelId && !hotel) throw new NotFoundException('الفندق غير موجود');
     let from = query.from;
     let to = query.to;
     if (!from || !to) {
@@ -547,14 +561,23 @@ export class HotelsService {
     if (from > to) [from, to] = [to, from];
     if (toDate(to).getTime() - toDate(from).getTime() > 366 * DAY_MS) throw new BadRequestException('الفترة أطول من سنة');
 
-    const stays = await this.prisma.hotelBooking.findMany({
-      where: { hotelId: id, checkIn: { gte: toDate(from), lte: toDate(to) } },
+    const today = riyadhDate(new Date());
+    const periodStays = await this.prisma.hotelBooking.findMany({
+      where: { checkIn: { gte: toDate(from), lte: toDate(to) }, ...(hotelId && { hotelId }), ...(city && { hotel: { city } }) },
       orderBy: [{ checkIn: 'asc' }, { number: 'asc' }],
-      select: { tripId: true },
+      select: { id: true, tripId: true, checkOut: true, trip: { select: { tripCode: true, tripStatus: true } } },
     });
+    const ended = (stay: (typeof periodStays)[number]) => stay.trip.tripStatus === 'COMPLETED' || riyadhDate(stay.checkOut) <= today;
+    // A cancelled trip stays in so its fines still reach the hotel; it bills no rooms below.
+    const scoped = periodStays.filter((stay) => !endedOnly || ended(stay));
+    // The trip picker offers the trips the other filters leave, so choosing one never empties the list by surprise.
+    const tripOptions = [...new Map(scoped.map((stay) => [stay.tripId, { id: stay.tripId, tripCode: stay.trip.tripCode }])).values()];
+    const stays = scoped.filter((stay) => !tripFilter || stay.tripId === tripFilter);
+    const stayIds = new Set(stays.map((stay) => stay.id));
     const tripIds = [...new Set(stays.map((stay) => stay.tripId))];
     const trips = await this.prisma.trip.findMany({
       where: { id: { in: tripIds } },
+      orderBy: { departureTime: 'asc' },
       select: {
         id: true,
         tripCode: true,
@@ -574,7 +597,7 @@ export class HotelsService {
             rateUnit: true,
             extraCost: true,
             hasTaxInvoice: true,
-            hotel: { select: { name: true } },
+            hotel: { select: { name: true, city: true } },
             rooms: { select: { type: true, _count: { select: { occupants: true } } } },
           },
         },
@@ -594,8 +617,7 @@ export class HotelsService {
     for (const trip of trips) {
       const live = trip.tripStatus !== 'CANCELLED';
       for (const booking of trip.hotelBookings) {
-        const inPeriod = booking.hotelId === id && riyadhDate(booking.checkIn) >= from && riyadhDate(booking.checkIn) <= to;
-        if (!inPeriod || !live || booking.status !== 'CONFIRMED') continue;
+        if (!stayIds.has(booking.id) || !live || booking.status !== 'CONFIRMED') continue;
         const byType = hotelCostByType(booking);
         const cost = hotelBookingCost(booking);
         const rooms = byType.reduce((sum, row) => sum + row.rooms, 0);
@@ -604,6 +626,9 @@ export class HotelsService {
         rows.push({
           hotelBookingId: booking.id,
           reference: hotelBookingReference(booking.number),
+          hotelId: booking.hotelId,
+          hotelName: booking.hotel.name,
+          city: booking.hotel.city,
           tripId: trip.id,
           tripCode: trip.tripCode,
           checkIn: booking.checkIn,
@@ -623,12 +648,13 @@ export class HotelsService {
       for (const entry of trip.accountEntries) {
         const named = entry.supplierName?.trim();
         const owner = (named && pool.find((booking) => booking.hotel.name.trim() === named)) || pool[0];
-        if (owner?.hotelId !== id) continue;
+        if (!owner || !stayIds.has(owner.id)) continue;
         const amount = halalas(entry.amount);
         const line = {
           id: entry.id,
           tripId: trip.id,
           tripCode: trip.tripCode,
+          hotelName: owner.hotel.name,
           spentOn: entry.spentOn.toISOString().slice(0, 10),
           categoryName: entry.category.name,
           supplierName: entry.supplierName,
@@ -648,9 +674,11 @@ export class HotelsService {
     }
 
     return {
-      hotel: { ...hotel, nightlyRate: money(hotel.nightlyRate), privateNightlyRate: hotel.privateNightlyRate === null ? null : money(hotel.privateNightlyRate) },
+      hotel: hotel && { ...hotel, nightlyRate: money(hotel.nightlyRate), privateNightlyRate: hotel.privateNightlyRate === null ? null : money(hotel.privateNightlyRate) },
       from,
       to,
+      scope: endedOnly ? 'ended' : 'all',
+      trips: tripOptions,
       rows,
       charges,
       prepayments,

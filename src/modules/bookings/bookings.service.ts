@@ -32,7 +32,7 @@ import { signTicketToken } from '../../common/utils/ticket-token.util';
 import { AppSettingsService } from '../../common/services/app-settings.service';
 import { tripSeatLayout } from '../../common/utils/bus-layout.util';
 import { assertCategoryMatchesGenders, categoryForGenders, describeSinglesRange, isSinglesSeat, singlesOverflow } from '../../common/utils/singles-seats.util';
-import { holdLinkedSeats, lockTripsWithLinked, releaseLinkedHolds, returnRideOf, ridesBack, takeLinkedSeats, takeTripCapacity } from '../../common/utils/linked-seats.util';
+import { holdLinkedSeats, lockTripsWithLinked, releaseLinkedHolds, returnRideOf, ridesBack, seatsNotFree, seatsTakenError, takeLinkedSeats, takeTripCapacity } from '../../common/utils/linked-seats.util';
 import { familyRooms } from '../../common/utils/family-room.util';
 import { boardingOfBookings } from '../../common/utils/ticket-boarding.util';
 import { tripDayWindow } from '../../common/utils/trip-day.util';
@@ -369,7 +369,9 @@ export class BookingsService {
         data: { heldByUserId: userId, heldUntil },
       });
       if (held.count !== seats.length) {
-        throw new ConflictException('بعض المقاعد المختارة لم تعد متاحة، يرجى اختيار مقاعد أخرى');
+        // The ones just held are this customer's, so whatever is still not free to them is what someone else has.
+        const refused = await seatsNotFree(tx, dto.tripId, seats, holdAvailableTo(userId, now));
+        throw seatsTakenError(dto.tripId, refused.length > 0 ? refused : seats);
       }
       await holdLinkedSeats(tx, dto.tripId, seats, { userId, heldUntil }, holdAvailableTo(userId, now));
       return { seats, heldUntil };
@@ -956,13 +958,14 @@ export class BookingsService {
           for (const [legIndex, leg] of quote.pricedLegs.entries()) {
             await this.assertSeatRules(leg.trip, leg.seats, category, genders);
 
+            // Named before taking them, so the app can mark the ones someone else has on this trip's seat map.
+            const refused = await seatsNotFree(tx, leg.trip.id, leg.seats, holdAvailableTo(userId, now));
+            if (refused.length > 0) throw seatsTakenError(leg.trip.id, refused);
             const claimed = await tx.seat.updateMany({
               where: { tripId: leg.trip.id, seatNumber: { in: leg.seats }, ...holdAvailableTo(userId, now) },
               data: { isBooked: true, heldByUserId: null, heldUntil: null },
             });
-            if (claimed.count !== leg.seats.length) {
-              throw new ConflictException('بعض المقاعد المختارة لم تعد متاحة، يرجى اختيار مقاعد أخرى');
-            }
+            if (claimed.count !== leg.seats.length) throw seatsTakenError(leg.trip.id, leg.seats);
             // Passengers a counter booked without a seat hold places too, so the count is checked and not only the plan.
             await takeTripCapacity(tx, leg.trip.id, leg.trip.tripCode, leg.seats.length);
             // Stored on the booking, so every screen reads what was bought here rather than what the trip offers.

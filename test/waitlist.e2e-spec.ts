@@ -62,7 +62,7 @@ describe('Waiting list (e2e)', () => {
     await request(http()).post(`${API}/bookings/${booked.id}/admin-cancel`).set(admin.auth).send({ note: 'إلغاء للاختبار' }).expect(201);
     const offered = await prisma.waitlistEntry.findUniqueOrThrow({ where: { id: smallEntry.id } });
     expect(offered).toMatchObject({ status: 'OFFERED', heldSeats: ['30'] });
-    expect(offered.expiresAt!.getTime() - offered.offeredAt!.getTime()).toBe(30 * 60_000);
+    expect(offered.expiresAt!.getTime() - offered.offeredAt!.getTime()).toBe(15 * 60_000);
     expect((await prisma.waitlistEntry.findUniqueOrThrow({ where: { id: bigEntry.id } })).status).toBe('WAITING');
     const seat = await prisma.seat.findFirstOrThrow({ where: { tripId: trip.id, seatNumber: '30' } });
     expect(seat.heldByUserId).toBe(small.user.id);
@@ -143,6 +143,21 @@ describe('Waiting list (e2e)', () => {
 
     await request(http()).put(`${API}/settings`).set(admin.auth).send({ waitlistEnabled: false }).expect(200);
     await join(await loginPassenger(app), trip.id, 1).expect(400);
-    await request(http()).put(`${API}/settings`).set(admin.auth).send({ waitlistEnabled: true, waitlistOfferMinutes: 30 }).expect(200);
+    await request(http()).put(`${API}/settings`).set(admin.auth).send({ waitlistEnabled: true, waitlistOfferMinutes: 15 }).expect(200);
+  });
+
+  it("uses the trip's own offer window over the settings'", async () => {
+    const trip = await createTrip({ waitlistOfferMinutes: 20 });
+    expect(trip.waitlistOfferMinutes).toBe(20);
+    await fillExcept(trip.id, ['36']);
+    const holder = await loginPassenger(app);
+    await request(http()).post(`${API}/bookings/holds`).set(holder.auth).send({ tripId: trip.id, category: 'SINGLES', seats: ['36'] }).expect(201);
+    const customer = await loginPassenger(app);
+    const entry = (await join(customer, trip.id, 1).expect(201)).body;
+    await request(http()).delete(`${API}/bookings/holds`).set(holder.auth).send({ tripId: trip.id }).expect(200);
+    await waitlist.sweep();
+    const offered = await prisma.waitlistEntry.findUniqueOrThrow({ where: { id: entry.id } });
+    expect(offered).toMatchObject({ status: 'OFFERED', heldSeats: ['36'] });
+    expect(offered.expiresAt!.getTime() - offered.offeredAt!.getTime()).toBe(20 * 60_000);
   });
 });

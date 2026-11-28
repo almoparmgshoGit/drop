@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Patch, Post, Query, Req, StreamableFile, UploadedFiles, UseInterceptors } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Param, Patch, Post, Query, Req, StreamableFile, UploadedFiles, UseInterceptors } from '@nestjs/common';
 import { FilesInterceptor } from '@nestjs/platform-express';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { RequirePermission } from '../../common/decorators/auth.decorators';
@@ -46,6 +46,13 @@ export class TripAccountsController {
   @ApiOperation({ summary: 'Stop or resume offering a line; entries already made stay' })
   updateCategory(@Param('id') id: string, @Body() dto: UpdateCategoryDto) {
     return this.accounts.updateCategory(id, dto);
+  }
+
+  @Delete('categories/:id')
+  @RequirePermission('trip_accounts.manage')
+  @ApiOperation({ summary: 'Delete a line for good; one already used on an account is refused' })
+  deleteCategory(@Param('id') id: string) {
+    return this.accounts.deleteCategory(id);
   }
 
   @Post('entries/:id/void')

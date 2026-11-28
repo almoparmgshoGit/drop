@@ -135,6 +135,7 @@ export const AUDIT_EVENTS: Record<string, Event> = {
 
   'POST /trip-accounts/categories': on('accounts', 'إضافة بند لحساب الرحلات'),
   'PATCH /trip-accounts/categories/:id': on('accounts', 'تعديل بند في حساب الرحلات'),
+  'DELETE /trip-accounts/categories/:id': on('accounts', 'حذف بند من حساب الرحلات'),
   'POST /trip-accounts/entries/:id/void': on('accounts', 'إلغاء قيد في حساب رحلة'),
   'POST /trip-accounts/entries/:id/settle': on('accounts', 'تسوية قيد مستحق آخر الشهر'),
   'POST /trip-accounts/:id/entries': on('accounts', 'تسجيل قيد في حساب رحلة'),

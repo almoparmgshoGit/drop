@@ -200,6 +200,8 @@ export class BranchBookingsService {
         linkedTripId: reverseTrip?.id ?? reverseOfTripId ?? null,
         // That trip's convoy: the counter lists one bus per convoy, which may be another bus of the linked trip.
         linkedConvoyId: reverseTrip ? reverseTrip.convoyLeadId ?? reverseTrip.id : reverseOf ? reverseOf.convoyLeadId ?? reverseOf.id : null,
+        // A trip made as another's reverse is a trip back: a round trip at the counter starts only on an outbound.
+        isReturn: !!reverseOfTripId,
         // The counter starts the stay at the trip's own hotel, whose price the trip already set.
         hotelIds: [...new Set(hotelBookings.map((row) => row.hotelId))],
         price: pack ? Number(pack.price) : seatPricing({ price, pricingRules, ...trip }).price / 100,

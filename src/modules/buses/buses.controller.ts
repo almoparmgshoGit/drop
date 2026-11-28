@@ -143,8 +143,8 @@ export class BusOfficesController {
   @Patch('trips/:tripId/cost')
   @RequirePermission('buses.accounts')
   @ApiOperation({ summary: "Set a trip's bus rent and the expenses deducted from it" })
-  updateTripCost(@Param('tripId') tripId: string, @Body() dto: UpdateTripCostDto) {
-    return this.accounts.updateTripCost(tripId, dto);
+  updateTripCost(@Req() req, @Param('tripId') tripId: string, @Body() dto: UpdateTripCostDto) {
+    return this.accounts.updateTripCost(req.user, tripId, dto);
   }
 
   @Post('payments/:paymentId/void')

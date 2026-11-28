@@ -4,8 +4,10 @@ import { BusesController, BusOfficesController, DriversController } from './buse
 import { BusesService } from './buses.service';
 import { BusMaintenanceService } from './bus-maintenance.service';
 import { DriversService } from './drivers.service';
+import { InvoicesModule } from '../invoices/invoices.module';
 
 @Module({
+  imports: [InvoicesModule],
   controllers: [BusesController, DriversController, BusOfficesController],
   providers: [BusesService, DriversService, BusAccountsService, BusMaintenanceService],
   exports: [BusesService, DriversService],

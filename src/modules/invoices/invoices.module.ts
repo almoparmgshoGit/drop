@@ -10,5 +10,7 @@ import { TripAccountsService } from './trip-accounts.service';
   imports: [CashModule, ZatcaModule],
   controllers: [InvoicesController, TripAccountsController],
   providers: [InvoicesService, TripAccountsService],
+  // The bus statement changes a closed trip's rent for the owner and posts the difference.
+  exports: [TripAccountsService],
 })
 export class InvoicesModule {}

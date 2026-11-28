@@ -4,6 +4,27 @@ import { BOOKING_KIND_PARTS } from './booking-kinds.util';
 
 const HOLDS_A_SEAT: BookingStatus[] = ['CONFIRMED', 'BOARDED', 'PENDING_CANCELLATION_REVIEW'];
 
+/**
+ * The seats picked on this trip that can no longer be had. They are named in the answer (`tripId`, `unavailableSeats`) so the
+ * app marks them on that trip's seat map; on a linked trip the numbers are the same, so they are marked on the trip booked.
+ */
+export function seatsTakenError(tripId: string, seats: string[]) {
+  return new ConflictException({
+    statusCode: 409,
+    error: 'Conflict',
+    message: 'بعض المقاعد المختارة لم تعد متاحة، يرجى اختيار مقاعد أخرى',
+    tripId,
+    unavailableSeats: seats,
+  });
+}
+
+/** Which of these seat numbers on the trip are not free under `available` now, in the order given. */
+export async function seatsNotFree(tx: Prisma.TransactionClient, tripId: string, seatNumbers: string[], available: Prisma.SeatWhereInput) {
+  const free = await tx.seat.findMany({ where: { tripId, seatNumber: { in: seatNumbers }, ...available }, select: { seatNumber: true } });
+  const ok = new Set(free.map((seat) => seat.seatNumber));
+  return seatNumbers.filter((seat) => !ok.has(seat));
+}
+
 /** Kinds bought for one direction only (ذهاب فقط, عودة فقط): on a round trip they get off at the destination and do not ride back. */
 const ONE_WAY_KINDS = (Object.keys(BOOKING_KIND_PARTS) as BookingKind[]).filter((kind) => !(BOOKING_KIND_PARTS[kind].outbound && BOOKING_KIND_PARTS[kind].return));
 
@@ -282,6 +303,8 @@ export async function takeLinkedSeats(
   if (!linkedId) return 0;
   const existing = await tx.seat.findMany({ where: { tripId: linkedId, seatNumber: { in: seatNumbers } }, select: { seatNumber: true } });
   if (existing.length === 0) return 0;
+  // Read before taking them, while the taken ones still tell apart from the ones sold before.
+  const notFree = await seatsNotFree(tx, linkedId, existing.map((seat) => seat.seatNumber), available);
   const taken = await tx.seat.updateMany({
     where: { tripId: linkedId, seatNumber: { in: seatNumbers }, ...available },
     data: { isBooked: true, heldByUserId: null, heldUntil: null },
@@ -291,10 +314,15 @@ export async function takeLinkedSeats(
     // and that passenger gets off before this one boards, so it is no conflict.
     const trip = await tx.trip.findUnique({ where: { id: tripId }, select: { reverseOfTripId: true } });
     const closedByRider = trip?.reverseOfTripId ? await ridingBackSeats(tx, linkedId) : null;
-    const closedByGoOnly = trip?.reverseOfTripId
-      ? await tx.bookingPassenger.count({ where: { seatNumber: { in: seatNumbers.filter((seat) => !closedByRider?.has(seat)) }, booking: { tripId: linkedId, status: { in: HOLDS_A_SEAT } } } })
-      : 0;
-    if (taken.count + closedByGoOnly !== existing.length) throw new ConflictException('بعض المقاعد المختارة لم تعد متاحة، يرجى اختيار مقاعد أخرى');
+    const goOnlyWhere = { seatNumber: { in: seatNumbers.filter((seat) => !closedByRider?.has(seat)) }, booking: { tripId: linkedId, status: { in: HOLDS_A_SEAT } } };
+    const closedByGoOnly = trip?.reverseOfTripId ? await tx.bookingPassenger.count({ where: goOnlyWhere }) : 0;
+    if (taken.count + closedByGoOnly !== existing.length) {
+      const goOnly = trip?.reverseOfTripId
+        ? new Set((await tx.bookingPassenger.findMany({ where: goOnlyWhere, select: { seatNumber: true } })).map((passenger) => passenger.seatNumber))
+        : new Set<string | null>();
+      const refused = notFree.filter((seat) => !goOnly.has(seat));
+      throw seatsTakenError(tripId, refused.length > 0 ? refused : notFree);
+    }
   }
   await tx.trip.update({ where: { id: linkedId }, data: { availableSeats: { decrement: taken.count } } });
   // How many places it took there, so a seatless rider given a seat can hand back the place they held by count.
@@ -351,13 +379,14 @@ export async function retakeReturnSeats(tx: Prisma.TransactionClient, outboundId
 export async function holdLinkedSeats(tx: Prisma.TransactionClient, tripId: string, seatNumbers: string[], hold: { userId: string; heldUntil: Date }, available: Prisma.SeatWhereInput) {
   const linkedId = await linkedTripId(tx, tripId);
   if (!linkedId) return;
-  const existing = await tx.seat.count({ where: { tripId: linkedId, seatNumber: { in: seatNumbers } } });
-  if (existing === 0) return;
+  const existing = (await tx.seat.findMany({ where: { tripId: linkedId, seatNumber: { in: seatNumbers } }, select: { seatNumber: true } })).map((seat) => seat.seatNumber);
+  if (existing.length === 0) return;
   const held = await tx.seat.updateMany({
     where: { tripId: linkedId, seatNumber: { in: seatNumbers }, ...available },
     data: { heldByUserId: hold.userId, heldUntil: hold.heldUntil },
   });
-  if (held.count !== existing) throw new ConflictException('بعض المقاعد المختارة لم تعد متاحة، يرجى اختيار مقاعد أخرى');
+  // The ones just held are this customer's, so whatever is still not free to them is what someone else has.
+  if (held.count !== existing.length) throw seatsTakenError(tripId, await seatsNotFree(tx, linkedId, existing, available));
 }
 
 /** Lets go of what holdLinkedSeats took. Only these numbers: the same customer may hold other seats on the linked trip for its own leg. */

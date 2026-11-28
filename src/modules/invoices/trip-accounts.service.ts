@@ -379,6 +379,7 @@ export class TripAccountsService {
         id: trip.id,
         tripCode: trip.tripCode,
         journeyCode: journeyCodeOf(trip),
+        origin: trip.origin,
         destination: trip.destination,
         departureTime: trip.departureTime,
         tripStatus: trip.tripStatus,
@@ -822,5 +823,19 @@ export class TripAccountsService {
     if (!category) throw new NotFoundException('هذا البند غير موجود');
     if (AUTOMATIC_GROUPS.includes(category.group)) throw new ConflictException('هذا البند يُحسب تلقائيًا ولا يمكن إيقافه');
     return this.prisma.accountCategory.update({ where: { id }, data: { isActive: dto.isActive } });
+  }
+
+  /**
+   * Deletes a line for good. One already used on a trip's account or a custody expense stays, since those accounts must
+   * still add up; it can be stopped instead.
+   */
+  async deleteCategory(id: string) {
+    const category = await this.prisma.accountCategory.findUnique({ where: { id }, include: { _count: { select: { entries: true, custodyExpenses: true } } } });
+    if (!category) throw new NotFoundException('هذا البند غير موجود');
+    if (AUTOMATIC_GROUPS.includes(category.group)) throw new ConflictException('هذا البند يُحسب تلقائيًا ولا يمكن حذفه');
+    const used = category._count.entries + category._count.custodyExpenses;
+    if (used > 0) throw new ConflictException(`البند «${category.name}» مستخدم في ${used} ${used === 1 ? 'قيد' : 'قيود'} على الرحلات أو العهد، فلا يُحذف حتى تبقى الحسابات صحيحة. يمكنك إيقافه بدلًا من حذفه.`);
+    await this.prisma.accountCategory.delete({ where: { id } });
+    return { success: true };
   }
 }

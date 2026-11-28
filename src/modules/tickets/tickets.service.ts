@@ -1,3 +1,4 @@
+import { fillContractRent } from '../../common/utils/contract-rent.util';
 import { BadRequestException, ConflictException, ForbiddenException, HttpException, HttpStatus, Injectable, NotFoundException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import * as crypto from 'crypto';
@@ -461,6 +462,8 @@ export class TicketsService {
         where: { id: tripId },
         data: { liveStatus: status, liveStatusAt: now, currentBoardingPointId: pointId, ...(status === 'ARRIVED' && { tripStatus: 'COMPLETED' }) },
       });
+      // The finished trip goes onto its bus office's statement with its rent stored now, from the price table if none was entered.
+      if (status === 'ARRIVED') await fillContractRent(tx, { id: tripId });
       await tx.tripStatusUpdate.create({ data: { tripId, status, boardingPointId: pointId, pointName: point?.name, actorId: actor.userId, actorName: actorUser?.name } });
       this.realtime.tripChanged(tripId);
 

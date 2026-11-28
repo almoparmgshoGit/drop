@@ -59,6 +59,7 @@ class TierFramesDto {
 
 class TierSettingsDto {
   @IsOptional() @IsBoolean() enabled?: boolean;
+  @IsOptional() @IsNumber({ maxDecimalPlaces: 2 }) @Min(1) @Max(10) classicMultiplier?: number;
   @IsOptional() @IsInt() @Min(1) @Max(1000) silverTrips?: number;
   @IsOptional() @IsNumber({ maxDecimalPlaces: 2 }) @Min(1) @Max(10) silverMultiplier?: number;
   @IsOptional() @IsInt() @Min(2) @Max(1000) goldTrips?: number;

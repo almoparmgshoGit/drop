@@ -39,6 +39,8 @@ export const DEFAULT_PROGRAM = {
   },
   tiers: {
     enabled: false,
+    /** Every customer starts at Classic, from their first trip; its rate is usually ×1 but the admin may raise it. */
+    classicMultiplier: 1,
     silverTrips: 5,
     silverMultiplier: 1.25,
     goldTrips: 15,
@@ -188,7 +190,7 @@ export class LoyaltyService {
     const trips = await this.completedTrips(db, userId, new Date(Date.now() - TIER_WINDOW_DAYS * DAY_MS));
     if (!tiers.enabled) return { key: null, name: null, multiplier: 1, trips, nextKey: null, nextName: null, tripsToNext: null, frame: null, levels: [] };
     const levels = [
-      { key: 'CLASSIC' as TierKey, name: TIER_NAMES.CLASSIC, trips: 0, multiplier: 1, frame: tiers.frames.CLASSIC },
+      { key: 'CLASSIC' as TierKey, name: TIER_NAMES.CLASSIC, trips: 0, multiplier: tiers.classicMultiplier, frame: tiers.frames.CLASSIC },
       { key: 'SILVER' as TierKey, name: TIER_NAMES.SILVER, trips: tiers.silverTrips, multiplier: tiers.silverMultiplier, frame: tiers.frames.SILVER },
       { key: 'GOLD' as TierKey, name: TIER_NAMES.GOLD, trips: tiers.goldTrips, multiplier: tiers.goldMultiplier, frame: tiers.frames.GOLD },
     ];
