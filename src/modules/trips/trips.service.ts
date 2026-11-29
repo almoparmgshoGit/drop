@@ -507,6 +507,7 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
    * When the way back leaves unless staff chose: with a stay, the departure day plus the stay's nights (the package's, or the
    * trip's hotel's); without one, the first chance after the bus reaches the destination. Either way at the clock time of the
    * latest return on the same road, or the way there's own clock on a road with none, and never before the bus has arrived.
+   * A ذهاب وعودة trip comes back on its own return date and time.
    */
   private async defaultReverseDeparture(
     db: Prisma.TransactionClient,
@@ -517,6 +518,8 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
       orderBy: { departureTime: 'desc' },
       select: { departureTime: true },
     });
+    // A ذهاب وعودة trip's return date and time (arrivalTime) is when it comes back, so its R leaves then.
+    if (trip.direction === 'ROUND_TRIP' && trip.arrivalTime > reachesDestinationAt(trip)) return trip.arrivalTime;
     const clock = formatRiyadhTime(template?.departureTime ?? trip.departureTime);
     const nights = trip.package?.nights ?? trip.accommodations[0]?.nights ?? 0;
     const reaches = reachesDestinationAt(trip);
