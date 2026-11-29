@@ -75,6 +75,7 @@ const PUBLIC_DATA_TOPICS: Record<string, string> = {
   PackageService: 'Package',
   Service: 'Service',
   PromoOffer: 'Offer',
+  HomeBanner: 'Banner',
   Setting: 'Setting',
   PublicImage: 'Setting',
   LoyaltyRule: 'Loyalty',

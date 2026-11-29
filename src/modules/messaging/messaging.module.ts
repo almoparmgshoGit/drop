@@ -286,5 +286,6 @@ export class StationAlertsController {
 @Module({
   controllers: [WhatsAppWebhookController, WhatsAppAdminController, CampaignsController, StationAlertsController],
   providers: [WhatsAppAdminService, CampaignsService, DeliveryWorkerService],
+  exports: [CampaignsService],
 })
 export class MessagingModule {}

@@ -20,8 +20,9 @@ import { TicketCompensationService } from './services/ticket-compensation.servic
 import { CustomerLookupService } from './services/customer-lookup.service';
 import { PushService } from './services/push.service';
 import { WaitlistService } from './services/waitlist.service';
+import { BannerRewardsService } from './services/banner-rewards.service';
 
-const SHARED_SERVICES = [PrismaService, RealtimeService, RedisService, WalletService, BookingCancellationService, BookingEventsService, LoyaltyService, NotificationsService, RoomAllocationService, InvoiceLedgerService, PaymentLedgerService, AppSettingsService, IntegrationsService, RoutingService, WhatsAppService, StationAlertsService, TicketAlertsService, TicketCompensationService, CustomerLookupService, PushService, WaitlistService];
+const SHARED_SERVICES = [PrismaService, RealtimeService, RedisService, WalletService, BookingCancellationService, BookingEventsService, LoyaltyService, NotificationsService, RoomAllocationService, InvoiceLedgerService, PaymentLedgerService, AppSettingsService, IntegrationsService, RoutingService, WhatsAppService, StationAlertsService, TicketAlertsService, TicketCompensationService, CustomerLookupService, PushService, WaitlistService, BannerRewardsService];
 
 @Global()
 @Module({

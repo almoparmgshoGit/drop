@@ -352,6 +352,23 @@ enum PromoAction {
   URL
 }
 
+/// What a home banner points at; a booking started from it earns its reward only when it books that.
+enum BannerTarget {
+  TRIP
+  PACKAGE
+  PACKAGES
+  INCLUSIVE_TRIPS
+}
+
+/// What a booking started from a home banner earns.
+enum BannerReward {
+  NONE
+  PERCENT
+  FIXED
+  POINTS
+  PROMO_CREDIT
+}
+
 /// How often one phone sees the same offer.
 enum PromoFrequency {
   ONCE
@@ -1189,6 +1206,9 @@ model Booking {
   priceAdjustedByName   String?
   couponId              String?
   coupon                Coupon?              @relation(fields: [couponId], references: [id], onDelete: SetNull)
+  /// The home banner the customer booked from, when its reward was applied to this booking.
+  bannerId              String?
+  banner                HomeBanner?          @relation(fields: [bannerId], references: [id], onDelete: SetNull)
   boardingPointId       String?
   boardingPointName     String?
   boardingPointTime     String?
@@ -1249,6 +1269,7 @@ model Booking {
   @@index([createdById])
   @@index([cancelReviewedById])
   @@index([customPackageId])
+  @@index([bannerId])
 }
 
 /// The last booking number given out in each month (YYMM), shared by the app and the branches.
@@ -3163,6 +3184,49 @@ model PromoOffer {
   updatedAt    DateTime       @updatedAt
 
   @@index([isActive, priority])
+}
+
+/// An advertising banner on the app home screen. A booking started from it within its window earns its reward.
+/// Arabic wording lives in the columns; en/ur in `translations`.
+model HomeBanner {
+  id               String       @id @default(uuid())
+  title            String
+  body             String?
+  ctaLabel         String?
+  /// { en: { title, body, ctaLabel }, ur: { ... } }; a missing language falls back to Arabic.
+  translations     Json?
+  imageUrl         String
+  target           BannerTarget
+  /// The trip of a TRIP banner.
+  tripId           String?
+  /// The package of a PACKAGE banner, or the packages of a PACKAGES one.
+  packageIds       String[]     @default([])
+  /// Who sees it: the same filters as a marketing campaign; {} is everyone.
+  filters          Json         @default("{}")
+  rewardType       BannerReward @default(NONE)
+  /// Percent for PERCENT, SAR for FIXED and PROMO_CREDIT, points for POINTS.
+  rewardValue      Decimal      @default(0) @db.Decimal(10, 2)
+  /// How many days promotional credit stays usable; none keeps it.
+  creditValidDays  Int?
+  /// Rewarded bookings one customer may have from this banner; none is no limit.
+  perUserLimit     Int?         @default(1)
+  /// Rewarded bookings in all; none is no limit.
+  maxUses          Int?
+  usedCount        Int          @default(0)
+  startsAt         DateTime
+  endsAt           DateTime
+  /// Higher shows first.
+  priority         Int          @default(0)
+  isActive         Boolean      @default(true)
+  viewCount        Int          @default(0)
+  clickCount       Int          @default(0)
+  createdById      String?
+  createdByName    String?
+  createdAt        DateTime     @default(now())
+  updatedAt        DateTime     @updatedAt
+  bookings         Booking[]
+
+  @@index([isActive, endsAt])
 }
 
 /// One reminder sent to one booking before a stop; the key holds the stop and the repeat, so each goes once.

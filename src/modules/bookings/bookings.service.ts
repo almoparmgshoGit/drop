@@ -43,6 +43,7 @@ import { customPackageStay, isHotelPackageId, loadCustomPackage } from '../../co
 import { assertBookingOpened } from '../../common/utils/booking-opens.util';
 import { seatPricing } from '../../common/utils/dynamic-pricing.util';
 import { WaitlistService } from '../../common/services/waitlist.service';
+import { BannerBookingTrip, BannerRewardsService } from '../../common/services/banner-rewards.service';
 import { RoomCardsService } from '../room-cards/room-cards.module';
 import { APP_SALES_INCLUDE, AppSalesTrip, appOpenPoints, appStillSells, hasSetOff } from '../../common/utils/app-boarding.util';
 
@@ -244,6 +245,7 @@ export class BookingsService {
     private appSettings: AppSettingsService,
     private waitlist: WaitlistService,
     private roomCards: RoomCardsService,
+    private bannerRewards: BannerRewardsService,
   ) {}
 
   private assertBookable(
@@ -529,12 +531,10 @@ export class BookingsService {
     const legTransport = legs.map((leg, idx) => Math.round(leg.subtotal * legShares[idx]));
     const transportSubtotal = legTransport.reduce((sum, amount) => sum + amount, 0);
 
-    const coupon = dto.couponCode ? await this.resolveCoupon(db, userId, dto.couponCode) : null;
-    // A voucher bought with points is points spent, so like them it only comes off the tickets.
-    const transportOnlyCoupon = !!coupon?.ownerUserId;
+    let coupon = dto.couponCode ? await this.resolveCoupon(db, userId, dto.couponCode) : null;
     let discount = 0;
     if (coupon) {
-      const base = transportOnlyCoupon ? transportSubtotal : subtotal;
+      const base = coupon.ownerUserId ? transportSubtotal : subtotal;
       discount =
         coupon.type === 'PERCENT'
           ? Math.round((base * Number(coupon.value)) / 100)
@@ -543,6 +543,27 @@ export class BookingsService {
             : toHalalas(coupon.value) * seatCount;
       discount = Math.min(discount, base);
     }
+
+    // A home banner the customer booked from: its reward or the coupon, whichever is worth more to them, never both.
+    const program = await this.loyalty.getProgram(db);
+    const bannerCheck = dto.bannerId ? await this.resolveBanner(db, userId, dto, seated.map((row) => row.trip!)) : null;
+    let banner = bannerCheck?.banner ?? null;
+    let bannerValue = banner ? this.bannerRewards.value(banner, subtotal, program) : null;
+    let bannerReason = bannerCheck?.reason ?? null;
+    let couponReplaced = false;
+    if (banner && bannerValue) {
+      if (coupon && discount >= bannerValue.worth) {
+        banner = null;
+        bannerValue = null;
+        bannerReason = 'خصم الكوبون أفضل لك من هذا العرض، فطُبّق الكوبون';
+      } else {
+        couponReplaced = !!coupon;
+        coupon = null;
+        discount = bannerValue.discount;
+      }
+    }
+    // A voucher bought with points is points spent, so like them it only comes off the tickets.
+    const transportOnlyCoupon = !!coupon?.ownerUserId;
     const afterCoupon = subtotal - discount;
 
     const weights = legs.map((leg) => leg.subtotal);
@@ -553,7 +574,6 @@ export class BookingsService {
     );
 
     const user = await db.user.findUniqueOrThrow({ where: { id: userId }, select: { walletBalance: true, walletTransportBalance: true, loyaltyPoints: true } });
-    const program = await this.loyalty.getProgram(db);
     const redeemable = Math.min(afterCoupon, transportAfterCoupon.reduce((sum, amount) => sum + amount, 0));
     const redemption = this.loyalty.priceRedemption(program, user.loyaltyPoints, dto.pointsToRedeem ?? 0, redeemable);
     const total = afterCoupon - redemption.discount;
@@ -612,6 +632,8 @@ export class BookingsService {
 
     return {
       coupon,
+      banner,
+      bannerValue,
       housing,
       customStay,
       chosenStay,
@@ -645,7 +667,22 @@ export class BookingsService {
         seatCount,
         subtotal: toSar(subtotal),
         couponCode: coupon?.code ?? null,
-        couponDiscount: toSar(discount),
+        couponDiscount: coupon ? toSar(discount) : 0,
+        // The banner the customer came from: what it gives this booking, or why it gives nothing.
+        banner: dto.bannerId && (banner || bannerReason)
+          ? {
+              id: dto.bannerId,
+              title: banner?.title ?? bannerCheck?.title ?? null,
+              applied: !!banner,
+              rewardType: banner?.rewardType ?? null,
+              discount: toSar(bannerValue?.discount ?? 0),
+              points: bannerValue?.points ?? 0,
+              credit: toSar(bannerValue?.credit ?? 0),
+              creditValidDays: banner?.creditValidDays ?? null,
+              couponReplaced,
+              reason: banner ? null : bannerReason,
+            }
+          : null,
         loyalty: {
           enabled: program.enabled,
           balance: user.loyaltyPoints,
@@ -736,12 +773,13 @@ export class BookingsService {
   }
 
   /**
-   * A hotel the customer added to a transport booking, priced like the counter: checked in on the outbound's day for the
-   * nights chosen, or on return only, the nights before the trip back, checking out on its day.
+   * A hotel the customer added to a transport booking: on a round trip it runs from the outbound's day to the linked
+   * return's, the nights not the customer's to choose; one way, the nights chosen from the outbound's day; on return only,
+   * the nights chosen before the trip back, checking out on its day.
    */
   private async priceChosenStay(
     db: Prisma.TransactionClient,
-    stay: { hotelId: string; roomType: RoomType; nights: number; privateRooms?: number },
+    chosen: { hotelId: string; roomType: RoomType; nights?: number; privateRooms?: number },
     seated: { trip: HousingTerms & { package: unknown; departureTime: Date; hotelBookings: { hotelId: string }[] }; seats: string[] }[],
     { returnOnly = false, family = false } = {},
   ) {
@@ -750,6 +788,16 @@ export class BookingsService {
     if (seated.length > 1 && seated[1].trip.departureTime < seated[0].trip.departureTime) throw new BadRequestException('أرسل رحلة الذهاب أولًا ثم رحلة العودة');
     const persons = seated[0].seats.length;
     const tripDay = new Date(`${riyadhDate(seated[0].trip.departureTime)}T00:00:00Z`);
+    let stay: { hotelId: string; roomType: RoomType; nights: number; privateRooms?: number };
+    if (seated[1] && !returnOnly) {
+      const returnDay = new Date(`${riyadhDate(seated[1].trip.departureTime)}T00:00:00Z`);
+      const nights = Math.round((returnDay.getTime() - tripDay.getTime()) / (24 * 3_600_000));
+      if (nights < 1) throw new BadRequestException('رحلة العودة في نفس يوم الذهاب، فلا ليالي للسكن');
+      stay = { ...chosen, nights };
+    } else {
+      if (!chosen.nights) throw new BadRequestException('اختر عدد ليالي السكن');
+      stay = { ...chosen, nights: chosen.nights };
+    }
     const checkIn = returnOnly ? new Date(tripDay.getTime() - stay.nights * 24 * 3_600_000) : tripDay;
     const checkInDay = checkIn.toISOString().slice(0, 10);
     const checkOut = returnOnly ? tripDay : new Date(checkIn.getTime() + stay.nights * 24 * 3_600_000);
@@ -1050,6 +1098,7 @@ export class BookingsService {
                     ? { seatPrice: toSar(leg.unitPrice), seatBasePrice: toSar(leg.unitPrice) }
                     : { seatPrice: toSar(leg.pricing.price), seatBasePrice: toSar(leg.pricing.base) })),
                 couponId: quote.coupon?.id,
+                bannerId: quote.banner?.id,
                 boardingPointId: boardingPoint?.id,
                 boardingPointName: boardingPoint?.name,
                 boardingPointTime: boardingPoint?.time,
@@ -1120,6 +1169,10 @@ export class BookingsService {
               bookingId: created[0].id,
             });
           }
+          // Paid at checkout, so the banner's use is counted and its points or credit given now; a cancellation takes them back.
+          if (quote.banner && quote.bannerValue) {
+            await this.bannerRewards.grant(tx, quote.banner, { id: created[0].id, userId, bookingReference: created[0].reference, groupReference: group }, quote.bannerValue);
+          }
           // A customer who was waiting for these trips has their place in the queue closed: the seats are theirs now.
           await this.waitlist.markBooked(tx, userId, quote.pricedLegs.map((leg) => leg.trip.id));
           await this.notifications.toBookingOwners(tx, 'BOOKING_CONFIRMED', created.map((booking) => booking.id));
@@ -1143,6 +1196,16 @@ export class BookingsService {
       }
       throw err;
     }
+  }
+
+  /** The banner of a booking started from one, when it may reward this booking; otherwise why not. */
+  private async resolveBanner(db: Prisma.TransactionClient, userId: string, dto: QuoteDto, trips: BannerBookingTrip[]) {
+    const banner = await db.homeBanner.findUnique({ where: { id: dto.bannerId! } });
+    if (!banner || banner.rewardType === 'NONE') return { banner: null, reason: null, title: banner?.title ?? null };
+    const reason =
+      (await this.bannerRewards.eligibility(db, userId, banner)) ??
+      (this.bannerRewards.matchesTarget(banner, { trips, customPackageId: dto.customPackageId, transportOnly: dto.transportOnly }) ? null : 'هذا العرض لا يشمل هذا الحجز');
+    return reason ? { banner: null, reason, title: banner.title } : { banner, reason: null, title: banner.title };
   }
 
   private async resolveBoardingPoint(tx: Prisma.TransactionClient, leg: BookingLegDto, tripId: string) {

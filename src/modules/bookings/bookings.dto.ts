@@ -91,10 +91,12 @@ export class CustomerStayDto {
   @IsEnum(RoomType)
   roomType: RoomType;
 
+  /** Chosen one way and return only; on a round trip the stay runs from the outbound's day to the return's, whatever is sent. */
+  @IsOptional()
   @IsInt()
   @Min(1)
   @Max(60)
-  nights: number;
+  nights?: number;
 
   /** Private rooms for a group larger than one room holds; one by default. */
   @IsOptional()
@@ -146,6 +148,12 @@ export class QuoteDto {
   @IsString()
   @Length(1, 60)
   customPackageId?: string;
+
+  /** The home banner the customer started this booking from; its reward applies when the booking qualifies. */
+  @IsOptional()
+  @IsString()
+  @Length(1, 60)
+  bannerId?: string;
 
   /** A hotel the customer adds to a transport booking (transportOnly): it sits on the first leg, the outbound. */
   @IsOptional()

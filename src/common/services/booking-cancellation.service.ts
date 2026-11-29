@@ -11,6 +11,7 @@ import { WaitlistService } from './waitlist.service';
 import { hasOtherLeg, lockTripsWithLinked, releaseLinkedPlaces, releaseLinkedSeats, retakeReturnSeats, ridesBack, takeLinkedPlaces } from '../utils/linked-seats.util';
 import { halalas, netBookingFigures, paymentFigures, splitOriginalRefund } from '../utils/payment.util';
 import { cancelledTicketsTake, ticketCancelFigures } from '../utils/ticket-cancel.util';
+import { BannerRewardsService } from './banner-rewards.service';
 
 /**
  * Locks the booking's trip (and its linked trip) before the booking itself. Trip-wide actions such as cancelling a trip
@@ -53,6 +54,7 @@ export class BookingCancellationService {
     private invoices: InvoiceLedgerService,
     private ledger: PaymentLedgerService,
     private waitlist: WaitlistService,
+    private bannerRewards: BannerRewardsService,
   ) {}
 
   /** Frees the seats, refunds to the wallet and marks the booking cancelled. Run inside a transaction. */
@@ -150,6 +152,8 @@ export class BookingCancellationService {
     // Points were credited when it was paid; a cancelled booking keeps none, whatever share of the money it keeps.
     await this.loyalty.withdrawEarned(tx, booking.id, { cancelled: true });
     await this.releaseVoucher(tx, booking);
+    // A home banner's points or promotional credit go back once the whole booking is cancelled.
+    await this.bannerRewards.reverse(tx, booking);
 
     await this.events.record(tx, {
       bookingId: booking.id,
