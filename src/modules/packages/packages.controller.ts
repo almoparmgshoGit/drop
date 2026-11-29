@@ -2,7 +2,7 @@ import { Controller, Get, Post, Put, Delete, Param, Query, Body } from '@nestjs/
 import { ApiTags, ApiOperation, ApiBearerAuth, PartialType } from '@nestjs/swagger';
 import { IsArray, IsBoolean, IsDateString, IsEnum, IsInt, IsNumber, IsOptional, IsString, Length, Max, MaxLength, Min, ValidateIf } from 'class-validator';
 import { Type } from 'class-transformer';
-import { PackageKind, PackageStatus, RoomType } from '@prisma/client';
+import { PackageKind, PackageRepeat, PackageStatus, RoomType } from '@prisma/client';
 import { PackagesService } from './packages.service';
 import { Public, RequirePermission } from '../../common/decorators/auth.decorators';
 
@@ -122,6 +122,32 @@ export class CreatePackageDto {
   @IsArray()
   @IsString({ each: true })
   serviceIds?: string[];
+
+  /** A fixed package's repeat: the trips leaving on its weekday are put on it, each with its return. */
+  @IsOptional()
+  @IsEnum(PackageRepeat)
+  repeatEvery?: PackageRepeat;
+
+  /** 0 Sunday … 6 Saturday. */
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(6)
+  repeatWeekday?: number | null;
+
+  /** Monthly and yearly: 1 to 4, or 5 for the month's last such weekday. */
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(5)
+  repeatWeekOfMonth?: number | null;
+
+  /** Yearly: the month, 1 to 12. */
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(12)
+  repeatMonth?: number | null;
 }
 
 export class UpdatePackageDto extends PartialType(CreatePackageDto) {}
@@ -245,6 +271,14 @@ export class PackagesController {
   @ApiOperation({ summary: 'Put a trip on a fixed package with its return trip and nights, or change them' })
   async setDeparture(@Param('id') id: string, @Body() dto: PackageDepartureDto) {
     return this.packagesService.setDeparture(id, dto);
+  }
+
+  @Post(':id/repeat/apply')
+  @RequirePermission('packages.manage')
+  @ApiBearerAuth()
+  @ApiOperation({ summary: "Put the trips on the package's repeat days on it now, each with its return" })
+  async applyRepeat(@Param('id') id: string) {
+    return this.packagesService.applyRepeat(id);
   }
 
   @Delete(':id/departures/:tripId')

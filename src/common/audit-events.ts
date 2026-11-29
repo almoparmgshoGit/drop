@@ -110,6 +110,7 @@ export const AUDIT_EVENTS: Record<string, Event> = {
   'POST /hotels/bookings': on('hotels', 'حجز فندق لرحلة'),
   'POST /hotels/bookings/:id/rooms': on('hotels', 'تسكين ركاب في غرفة'),
   'POST /hotels/bookings/:id/rooms/bulk': on('hotels', 'توزيع ركاب على الغرف تلقائيًا'),
+  'PATCH /hotels/bookings/:id/room-numbers': on('hotels', 'إدخال أرقام الغرف على كشف التسكين'),
   'PATCH /hotels/passengers/:passengerId/profile': on('hotels', 'تحديد جنس وجنسية راكب للتسكين'),
   'POST /hotels/bookings/:id/inventory': on('hotels', 'إضافة غرف متاحة للحجز'),
   'POST /hotels/bookings/:id/cancel': on('hotels', 'إلغاء حجز فندق'),

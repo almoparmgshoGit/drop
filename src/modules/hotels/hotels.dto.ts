@@ -374,10 +374,17 @@ export class AssignRoomDto extends RoomFieldsDto {
 }
 
 export class PlannedRoomDto {
+  /** A room already in this hotel booking, by id, so a renumbered sheet cannot send guests to the wrong room. */
+  @IsOptional()
+  @IsString()
+  roomId?: string;
+
+  /** Left out for a new room the hotel has not numbered yet: it is listed as «غرفة <n>» until its number is typed. */
+  @IsOptional()
   @trimmed()
   @IsString()
   @Length(1, 30, { message: 'أدخل رقم الغرفة' })
-  roomNumber: string;
+  roomNumber?: string;
 
   @IsEnum(RoomType)
   roomType: RoomType;
@@ -423,7 +430,6 @@ export class RoomingOptionsDto {
 /** A whole plan from the automatic distribution, saved together or not at all. */
 export class BulkAssignRoomsDto {
   @IsArray()
-  @ArrayMinSize(1)
   @ArrayMaxSize(80)
   @ValidateNested({ each: true })
   @Type(() => PlannedRoomDto)
@@ -434,6 +440,36 @@ export class BulkAssignRoomsDto {
   @IsString()
   @MaxLength(300)
   roomNote?: string;
+
+  /** Passengers the plan takes out of their rooms and leaves waiting (moved back to «بانتظار التسكين»). */
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(300)
+  @IsString({ each: true })
+  release?: string[];
+}
+
+export class RoomNumberDto {
+  @IsString()
+  roomId: string;
+
+  /** The hotel's number; empty puts the room back to its sheet placeholder «غرفة <n>». */
+  @IsOptional()
+  @ValidateIf((_, value) => value !== null)
+  @trimmed()
+  @IsString()
+  @MaxLength(30)
+  number?: string | null;
+}
+
+/** Room numbers typed on the housing sheet once the hotel hands them out. */
+export class RoomNumbersDto {
+  @IsArray()
+  @ArrayMinSize(1)
+  @ArrayMaxSize(200)
+  @ValidateNested({ each: true })
+  @Type(() => RoomNumberDto)
+  rooms: RoomNumberDto[];
 }
 
 /** What housing needs to know about a passenger the booking left blank. Null clears it. */

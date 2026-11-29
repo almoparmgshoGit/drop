@@ -4,12 +4,14 @@ import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
 import { RequirePermission } from '../../common/decorators/auth.decorators';
 import { MAX_INVOICE_BYTES, MAX_INVOICES, UploadedInvoice } from '../cash/cash.service';
+import { FinancialIndicatorsService } from './financial-indicators.service';
 import { FixedExpensesService } from './fixed-expenses.service';
 import { RemittancesService } from './remittances.service';
 import {
   ApproveSettlementDto,
   ConfirmRemittanceDto,
   CreateRemittanceDto,
+  FinancialIndicatorsQuery,
   MatchRemittanceDto,
   MonthQuery,
   PaymentsQuery,
@@ -31,7 +33,10 @@ const download = (file: { data: Uint8Array; mimeType: string; size: number; file
 @Controller('settlement')
 @ApiBearerAuth()
 export class SettlementController {
-  constructor(private settlement: SettlementService) {}
+  constructor(
+    private settlement: SettlementService,
+    private indicators: FinancialIndicatorsService,
+  ) {}
 
   @Get('monthly')
   @RequirePermission('closings.view', 'owner.confirm')
@@ -62,6 +67,14 @@ export class SettlementController {
   @ApiOperation({ summary: "Each branch's revenue, costs and profit for a month, quarter or year, against the period before and last year" })
   performance(@Query() query: PerformanceQuery) {
     return this.settlement.performance(query.period, query.month);
+  }
+
+  @Get('financial-indicators')
+  @RequirePermission('performance.view', 'closings.view', 'owner.confirm')
+  @Throttle({ default: { limit: 20, ttl: 60_000 } })
+  @ApiOperation({ summary: 'The financial indicators report: income statement, operating ratios and break-even for a period' })
+  financialIndicators(@Query() query: FinancialIndicatorsQuery) {
+    return this.indicators.report(query.from, query.to);
   }
 
   @Get('owner')

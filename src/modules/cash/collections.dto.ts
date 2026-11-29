@@ -1,6 +1,6 @@
 import { CollectionMethod } from '@prisma/client';
 import { Transform, Type } from 'class-transformer';
-import { IsEnum, IsIn, IsInt, IsNumber, IsOptional, IsString, Length, Max, MaxLength, Min, ValidateIf } from 'class-validator';
+import { ArrayMaxSize, IsArray, IsEnum, IsIn, IsInt, IsNumber, IsOptional, IsString, Length, Max, MaxLength, Min, ValidateIf } from 'class-validator';
 
 const trimmed = () => Transform(({ value }) => (typeof value === 'string' ? value.trim() : value));
 
@@ -56,6 +56,14 @@ export class CollectPaymentDto {
   @IsString()
   @Length(8, 80)
   idempotencyKey: string;
+
+  /** The other legs of the same round trip, collected with this booking as one payment, outbound first. */
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(4)
+  @IsString({ each: true })
+  @Length(1, 60, { each: true })
+  alsoBookingIds?: string[];
 }
 
 export class FollowUpNoteDto {

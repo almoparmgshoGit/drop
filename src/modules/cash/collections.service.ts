@@ -27,6 +27,46 @@ const periodFilter = (period: CollectionPeriod, now: Date): Prisma.DateTimeFilte
   return undefined;
 };
 
+type ListRow = {
+  journey: string | null;
+  bookingIds: string[];
+  references: string[];
+  tripCodes: string[];
+  departureTimes: Date[];
+  price: number;
+  paid: number;
+  remaining: number;
+  hasPaidAnything: boolean;
+  followUpNote: string | null;
+  passengerCount: number;
+};
+
+/** The legs of one round trip read as a single row: the earliest leg leads, and the money is added up. */
+function mergeJourneys<T extends ListRow>(rows: T[]): T[] {
+  const merged: T[] = [];
+  const byJourney = new Map<string, T>();
+  for (const row of rows) {
+    const lead = row.journey ? byJourney.get(row.journey) : undefined;
+    if (!lead) {
+      const copy = { ...row };
+      merged.push(copy);
+      if (row.journey) byJourney.set(row.journey, copy);
+      continue;
+    }
+    lead.bookingIds = [...lead.bookingIds, ...row.bookingIds];
+    lead.references = [...lead.references, ...row.references];
+    lead.tripCodes = [...lead.tripCodes, ...row.tripCodes];
+    lead.departureTimes = [...lead.departureTimes, ...row.departureTimes];
+    lead.price = toSar(toHalalas(lead.price) + toHalalas(row.price));
+    lead.paid = toSar(toHalalas(lead.paid) + toHalalas(row.paid));
+    lead.remaining = toSar(toHalalas(lead.remaining) + toHalalas(row.remaining));
+    lead.hasPaidAnything ||= row.hasPaidAnything;
+    lead.followUpNote ??= row.followUpNote;
+    lead.passengerCount = Math.max(lead.passengerCount, row.passengerCount);
+  }
+  return merged;
+}
+
 @Injectable()
 export class CollectionsService {
   constructor(
@@ -57,10 +97,12 @@ export class CollectionsService {
         select: {
           id: true,
           bookingReference: true,
+          groupReference: true,
+          customPackageId: true,
           totalPrice: true,
           branchId: true,
           user: { select: { phone: true, name: true } },
-          trip: { select: { id: true, tripCode: true, departureTime: true } },
+          trip: { select: { id: true, tripCode: true, departureTime: true, packageId: true } },
           passengers: { where: { cancelled: false }, select: { fullName: true, phone: true }, orderBy: { seatNumber: 'asc' } },
           payment: { select: { amount: true, walletAmount: true, status: true, followUpNote: true } },
           collections: { select: { amount: true } },
@@ -78,14 +120,20 @@ export class CollectionsService {
         const passenger = booking.passengers[0];
         return {
           id: booking.id,
+          bookingIds: [booking.id],
           reference: booking.bookingReference,
+          references: [booking.bookingReference],
+          // A round trip's legs are collected as one; a package's legs stay apart.
+          journey: booking.groupReference && !booking.customPackageId && !booking.trip.packageId ? booking.groupReference : null,
           passengerName: passenger?.fullName ?? booking.user.name,
           passengerCount: booking.passengers.length,
           phone: passenger?.phone ?? booking.user.phone,
           branchId: booking.branchId,
           tripCode: booking.trip.tripCode,
+          tripCodes: [booking.trip.tripCode],
           tripId: booking.trip.id,
           departureTime: booking.trip.departureTime,
+          departureTimes: [booking.trip.departureTime],
           price: Number(booking.totalPrice),
           paid: toSar(toHalalas(booking.totalPrice) - figures.remaining),
           remaining: toSar(figures.remaining),
@@ -106,18 +154,19 @@ export class CollectionsService {
       remaining: toSar(rows.filter((row) => row.tripId === nextDeparture.tripId).reduce((sum, row) => sum + toHalalas(row.remaining), 0)),
     };
 
+    const journeys = mergeJourneys(rows);
     const page = query.page ?? 1;
     return {
       summary: {
         remaining: toSar(remaining),
-        count: rows.length,
+        count: journeys.length,
         collected: toSar(collected),
         rate: total > 0 ? Math.round((collected / total) * 1000) / 10 : null,
         nearest: nearest ?? null,
         overdueCount: overdue.filter((row) => paymentFigures(row.payment, row.collections).remaining > 0).length,
       },
-      items: rows.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE),
-      total: rows.length,
+      items: journeys.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE).map(({ journey, ...row }) => row),
+      total: journeys.length,
       page,
     };
   }
@@ -125,7 +174,55 @@ export class CollectionsService {
   async collect(actor: CashActor, bookingId: string, dto: CollectPaymentDto) {
     await this.assertBookingVisible(actor, bookingId);
     if (dto.method === 'CASH') await this.cash.assertBranchAccess(actor, dto.branchId!);
-    return this.prisma.$transaction((tx) => this.collectInTx(tx, actor, { ...dto, bookingId }), TX_OPTIONS);
+    const { alsoBookingIds, ...input } = dto;
+    const others = [...new Set(alsoBookingIds ?? [])].filter((id) => id !== bookingId);
+    if (others.length === 0) return this.prisma.$transaction((tx) => this.collectInTx(tx, actor, { ...input, bookingId }), TX_OPTIONS);
+    for (const id of others) await this.assertBookingVisible(actor, id);
+    return this.prisma.$transaction((tx) => this.collectJourneyInTx(tx, actor, [bookingId, ...others], input), TX_OPTIONS);
+  }
+
+  /** One payment for a round trip's legs: it settles the outbound first, then the return, each leg recording its own share. */
+  private async collectJourneyInTx(tx: Prisma.TransactionClient, actor: CashActor, bookingIds: string[], input: Omit<CollectPaymentDto, 'alsoBookingIds'>) {
+    const legs = await tx.booking.findMany({
+      where: { id: { in: bookingIds } },
+      select: { id: true, groupReference: true, customPackageId: true, trip: { select: { departureTime: true, packageId: true } } },
+    });
+    const group = legs[0]?.groupReference;
+    if (legs.length !== bookingIds.length || !group || legs.some((leg) => leg.groupReference !== group || leg.customPackageId || leg.trip.packageId)) {
+      throw new BadRequestException('هذه الحجوزات ليست ذهابًا وعودة لرحلة واحدة');
+    }
+    legs.sort((a, b) => a.trip.departureTime.getTime() - b.trip.departureTime.getTime());
+
+    // A repeated submit finds a share already recorded under its key and records nothing more.
+    const repeated = await tx.bookingCollection.findFirst({ where: { idempotencyKey: { startsWith: `${actor.userId}:${input.idempotencyKey}:` } } });
+    if (repeated) return repeated;
+
+    const owed: number[] = [];
+    for (const leg of legs) {
+      const booking = await tx.booking.findUniqueOrThrow({ where: { id: leg.id }, include: { payment: true, collections: { select: { amount: true } } } });
+      const figures = paymentFigures(booking.payment, booking.collections);
+      owed.push(COLLECTIBLE.includes(booking.status) && booking.payment && !figures.isPaid ? figures.remaining : 0);
+    }
+    const total = owed.reduce((sum, value) => sum + value, 0);
+    const amount = toHalalas(input.amount);
+    if (total === 0) throw new ConflictException('لا يوجد مبلغ مستحق على هذا الحجز');
+    if (amount <= 0 || amount > total) throw new BadRequestException(`المبلغ المستحق على الرحلة ذهابًا وعودة ${formatSar(toSar(total))}`);
+
+    let left = amount;
+    let first: Awaited<ReturnType<CollectionsService['collectInTx']>> | null = null;
+    for (const [index, leg] of legs.entries()) {
+      const share = Math.min(left, owed[index]);
+      if (share === 0) continue;
+      left -= share;
+      const collection = await this.collectInTx(tx, actor, { ...input, bookingId: leg.id, amount: toSar(share), idempotencyKey: `${input.idempotencyKey}:${index}`, quiet: true });
+      first ??= collection;
+    }
+    // The customer hears of the payment once, with what is still owed on the whole journey.
+    await this.notifications.toBookingOwners(tx, 'PAYMENT_COLLECTED', [legs[0].id], {
+      amount: formatSar(input.amount),
+      remainingAmount: formatSar(toSar(total - amount)),
+    });
+    return first!;
   }
 
   /** Records money against a booking inside the caller's transaction, for screens that take payment as part of a larger action. */

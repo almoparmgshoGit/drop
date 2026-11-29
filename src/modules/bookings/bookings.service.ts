@@ -99,6 +99,7 @@ const BOOKING_INCLUDE = {
       hotelRoom: {
         select: {
           number: true,
+          numbered: true,
           type: true,
           hotelBooking: {
             select: {
@@ -160,10 +161,18 @@ function describeForCustomer(action: string, before: any, after: any): string | 
 const SAFE_USER_SELECT = { select: { id: true, name: true, phone: true } };
 
 /** The internal reason, the reviewer's id and the retry key stay with staff; the app reads the customer's note as the review note. */
+/**
+ * A room still waiting for the hotel's number is only a line on the office's sheet («غرفة 3»): the customer sees their
+ * room once its real number is typed, and until then reads that rooms are coming.
+ */
+const withoutPlaceholderRoom = <P extends { hotelRoom?: { numbered?: boolean } | null }>(passenger: P): P =>
+  passenger.hotelRoom && passenger.hotelRoom.numbered === false ? { ...passenger, hotelRoom: null } : passenger;
+
 function toCustomerBooking<T extends { cancelReviewNote: string | null; cancelCustomerNote: string | null }>(booking: T) {
   // A manual price shows to the customer as its amount; why and by whom stays with staff.
   const { cancelCustomerNote, cancelReviewedById: _reviewer, idempotencyKey: _key, loyaltyPlan: _plan, createdById: _creator, createdByName: _creatorName, priceAdjustmentReason: _why, priceAdjustedById: _adjuster, priceAdjustedByName: _adjusterName, ...rest } = booking as T & { cancelReviewedById?: unknown; idempotencyKey?: unknown; loyaltyPlan?: unknown; createdById?: unknown; createdByName?: unknown; priceAdjustmentReason?: unknown; priceAdjustedById?: unknown; priceAdjustedByName?: unknown };
-  return { ...rest, cancelReviewNote: cancelCustomerNote };
+  const passengers = (rest as { passengers?: { hotelRoom?: { numbered?: boolean } | null }[] }).passengers;
+  return { ...rest, ...(passengers && { passengers: passengers.map(withoutPlaceholderRoom) }), cancelReviewNote: cancelCustomerNote };
 }
 
 export const toHalalas = (sar: number | Prisma.Decimal) => Math.round(Number(sar) * 100);
@@ -515,7 +524,7 @@ export class BookingsService {
     const seatCount = legs.reduce((sum, leg) => sum + leg.seats.length, 0);
     // Points, the wallet and vouchers bought with points pay for transport only, never the stay: this is each leg's ticket part.
     const legShares = legs.map((leg) =>
-      transportShare({ subtotal: leg.subtotal / 100, housingAmount: leg.housingAmount / 100, seats: leg.seats.length, trip: { price: leg.trip.price, packageId: leg.trip.packageId } }),
+      transportShare({ subtotal: leg.subtotal / 100, housingAmount: leg.housingAmount / 100, seats: leg.seats.length, trip: leg.trip }),
     );
     const legTransport = legs.map((leg, idx) => Math.round(leg.subtotal * legShares[idx]));
     const transportSubtotal = legTransport.reduce((sum, amount) => sum + amount, 0);
@@ -594,7 +603,7 @@ export class BookingsService {
     const plans = await Promise.all(pricedLegs.map((leg) => this.loyalty.earnPlan(db, userId, program, leg.trip, leg.seats.length)));
     // Points are earned on the tickets alone, so the hotel's part of each leg is left out, the same rule as crediting at payment.
     const willEarn = pricedLegs.reduce((sum, leg, idx) => {
-      const share = transportShare({ subtotal: leg.subtotal / 100, housingAmount: leg.housingAmount / 100, seats: leg.seats.length, trip: { price: leg.trip.price, packageId: leg.trip.packageId } });
+      const share = transportShare({ subtotal: leg.subtotal / 100, housingAmount: leg.housingAmount / 100, seats: leg.seats.length, trip: leg.trip });
       // A leg's total is exactly what it brings in, online and from the wallet, so this is what payment will credit.
       return sum + earnedPoints(leg.total, share, plans[idx]);
     }, 0);
@@ -1218,7 +1227,7 @@ export class BookingsService {
 
     const cancellationEstimate = booking.userId === userId ? await this.cancellationEstimate(booking) : null;
     const roommates = await this.roommatesOf(booking.id);
-    const withBoarding = booking.passengers.map((p) => ({
+    const withBoarding = booking.passengers.map(withoutPlaceholderRoom).map((p) => ({
       ...p,
       boardedByName: p.ticket?.isBoarded ? boardedBy.get(p.ticket.ticketNumber) ?? null : null,
       roommates: roommates.get(p.id) ?? [],

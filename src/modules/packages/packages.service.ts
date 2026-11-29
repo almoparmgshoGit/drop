@@ -5,6 +5,7 @@ import { formatRiyadhTime, riyadhDate, riyadhDayRange } from '../../common/utils
 import { seatPricing } from '../../common/utils/dynamic-pricing.util';
 import { assertTripFitsPackage, packageWindowProblem } from '../../common/utils/package-window.util';
 import { RoomAllocationService } from '../../common/services/room-allocation.service';
+import { normalizeRepeat, repeatHitsDay, type PackageRepeatRule } from '../../common/utils/package-repeat.util';
 import { PACKAGE_MAX_PERSONS, PackagePrices, packagePriceTiers } from '../../common/utils/package-price.util';
 import { appTripWhere, bookingTypeWhere, PUBLIC_TRIP_INCLUDE, toPublicTrip } from '../trips/trips.service';
 import { CreatePackageDto, CustomJourneyQuery, CustomPreviewDto, PackageDepartureDto, PackageSearchQuery, UpdatePackageDto } from './packages.controller';
@@ -402,6 +403,7 @@ export class PackagesService {
         endDate: dto.endDate ? new Date(dto.endDate) : null,
         status: dto.status || 'DRAFT',
         terms: dto.terms,
+        ...normalizeRepeat(dto),
         images: dto.images?.length ? { create: dto.images.map((url) => ({ url })) } : undefined,
         services: dto.serviceIds?.length ? { create: dto.serviceIds.map((serviceId) => ({ serviceId })) } : undefined,
       },
@@ -457,9 +459,21 @@ export class PackagesService {
         await tx.packageService.deleteMany({ where: { packageId: id } });
         await tx.packageService.createMany({ data: dto.serviceIds.map((serviceId) => ({ packageId: id, serviceId })) });
       }
+      // The repeat is saved whole: a change to any of its fields is checked with the others as saved.
+      const repeatChanged = dto.repeatEvery !== undefined || dto.repeatWeekday !== undefined || dto.repeatWeekOfMonth !== undefined || dto.repeatMonth !== undefined;
+      const repeat = repeatChanged
+        ? normalizeRepeat({
+            repeatEvery: dto.repeatEvery ?? existing.repeatEvery,
+            repeatWeekday: dto.repeatWeekday !== undefined ? dto.repeatWeekday : existing.repeatWeekday,
+            repeatWeekOfMonth: dto.repeatWeekOfMonth !== undefined ? dto.repeatWeekOfMonth : existing.repeatWeekOfMonth,
+            repeatMonth: dto.repeatMonth !== undefined ? dto.repeatMonth : existing.repeatMonth,
+          })
+        : null;
+      if (isCustom && repeat && repeat.repeatEvery !== 'NONE') throw new BadRequestException('التكرار للباقات الثابتة فقط');
       return tx.package.update({
         where: { id },
         data: {
+          ...repeat,
           name: dto.name,
           description: dto.description,
           ...(isCustom ? customData('CUSTOM', custom) : { price: dto.price, price2: dto.price2, price3: dto.price3, price4: dto.price4 }),
@@ -521,6 +535,11 @@ export class PackagesService {
       }
 
       await tx.trip.update({ where: { id: outbound.id }, data: { packageId, packageReturnTripId: inbound.id } });
+      // Put back by hand, so the repeat may keep it again.
+      const skips = await tx.package.findUnique({ where: { id: packageId }, select: { repeatSkipTripIds: true } });
+      if (skips?.repeatSkipTripIds.includes(outbound.id)) {
+        await tx.package.update({ where: { id: packageId }, data: { repeatSkipTripIds: skips.repeatSkipTripIds.filter((tripId) => tripId !== outbound.id) } });
+      }
       // The stay's length, kept with the hotel's dates as the trip form keeps them. A trip without a stay has no nights.
       const nights = dto.nights;
       if (nights !== undefined && outbound.accommodations.length && nights !== outbound.accommodations[0].nights) {
@@ -536,10 +555,123 @@ export class PackagesService {
   async removeDeparture(packageId: string, tripId: string) {
     const trip = await this.prisma.trip.findUnique({ where: { id: tripId }, select: { packageId: true } });
     if (!trip || trip.packageId !== packageId) throw new NotFoundException('الرحلة غير مرتبطة بهذه الباقة');
-    await this.prisma.trip.update({ where: { id: tripId }, data: { packageId: null, packageReturnTripId: null } });
+    const pkg = await this.prisma.package.findUnique({ where: { id: packageId }, select: { repeatSkipTripIds: true } });
+    await this.prisma.$transaction([
+      this.prisma.trip.update({ where: { id: tripId }, data: { packageId: null, packageReturnTripId: null } }),
+      // Taken off by hand: the package's repeat never puts it back.
+      this.prisma.package.update({ where: { id: packageId }, data: { repeatSkipTripIds: [...new Set([...(pkg?.repeatSkipTripIds ?? []), tripId])] } }),
+    ]);
     return { success: true };
   }
+
+  /** Runs every repeating fixed package's repeat, for the periodic sweep. */
+  async applyAllRepeats(now = new Date()) {
+    const packages = await this.prisma.package.findMany({ where: { kind: 'FIXED', repeatEvery: { not: 'NONE' }, status: { not: 'ARCHIVED' } }, select: { id: true } });
+    let assigned = 0;
+    for (const pkg of packages) assigned += (await this.applyRepeat(pkg.id, now)).assigned.length;
+    return assigned;
+  }
+
+  /**
+   * Puts on a repeating fixed package the trips leaving on its repeat days, each with its way back, the way its latest
+   * departure is set up: the same route, the outbound nearest its hour, its own return (R twin) or the one the same number
+   * of days later nearest its hour, and the same nights. A day that already has a departure of the package is left as it is,
+   * and so is a trip the office took off by hand, one with bookings, another bus of a trip, or one outside the package's dates.
+   */
+  async applyRepeat(packageId: string, now = new Date()) {
+    const pkg = await this.prisma.package.findUnique({
+      where: { id: packageId },
+      select: {
+        id: true, kind: true, status: true, startDate: true, endDate: true,
+        repeatEvery: true, repeatWeekday: true, repeatWeekOfMonth: true, repeatMonth: true, repeatSkipTripIds: true,
+        trips: {
+          where: { packageReturnTripId: { not: null } },
+          select: { ...REPEAT_TRIP_SELECT, accommodations: { select: { nights: true } }, packageReturn: { select: REPEAT_TRIP_SELECT } },
+          orderBy: { departureTime: 'desc' },
+        },
+      },
+    });
+    if (!pkg) throw new NotFoundException('الباقة غير موجودة');
+    const result = { assigned: [] as string[], failed: [] as { tripCode: string; reason: string }[], problem: null as string | null };
+    const rule: PackageRepeatRule = pkg;
+    if (pkg.kind !== 'FIXED' || rule.repeatEvery === 'NONE' || pkg.status === 'ARCHIVED') return result;
+    const template = pkg.trips.find((trip) => trip.packageReturn);
+    if (!template?.packageReturn) {
+      result.problem = 'أسند للباقة رحلة ذهاب وعودة واحدة على الأقل، فيُكرَّر على مثالها';
+      return result;
+    }
+    const back = template.packageReturn;
+    const gapDays = dayNumber(riyadhDate(back.departureTime)) - dayNumber(riyadhDate(template.departureTime));
+    const nights = template.accommodations[0]?.nights;
+    const taken = new Set(pkg.trips.map((trip) => riyadhDate(trip.departureTime)));
+    const skip = new Set(pkg.repeatSkipTripIds);
+    const open: Prisma.TripWhereInput = { packageId: null, tripStatus: { in: ['DRAFT', 'PUBLISHED'] }, convoyLeadId: null };
+    const [outbounds, returns] = await Promise.all([
+      this.prisma.trip.findMany({
+        where: {
+          ...open,
+          reverseOfTripId: null,
+          NOT: { tripCode: { startsWith: 'R' } },
+          origin: { equals: template.origin.trim(), mode: 'insensitive' },
+          destination: { equals: template.destination.trim(), mode: 'insensitive' },
+          departureTime: { gt: now },
+          bookings: { none: { status: { not: 'CANCELLED' } } },
+        },
+        select: REPEAT_TRIP_SELECT,
+        orderBy: { departureTime: 'asc' },
+      }),
+      this.prisma.trip.findMany({
+        where: { ...open, departureTime: { gt: now }, origin: { equals: back.origin.trim(), mode: 'insensitive' }, destination: { equals: back.destination.trim(), mode: 'insensitive' } },
+        select: { ...REPEAT_TRIP_SELECT, reverseOfTripId: true },
+        orderBy: { departureTime: 'asc' },
+      }),
+    ]);
+    const byDay = new Map<string, typeof outbounds>();
+    for (const trip of outbounds) {
+      const day = riyadhDate(trip.departureTime);
+      if (skip.has(trip.id) || taken.has(day) || !repeatHitsDay(rule, day) || packageWindowProblem(pkg, trip.departureTime)) continue;
+      byDay.set(day, [...(byDay.get(day) ?? []), trip]);
+    }
+    for (const [day, candidates] of byDay) {
+      const outbound = nearestTime(candidates, template.departureTime);
+      const after = returns.filter((trip) => trip.departureTime > outbound.arrivalTime);
+      const twin = after.find((trip) => trip.reverseOfTripId === outbound.id || trip.tripCode === returnTwinCode(outbound.tripCode));
+      const sameGap = after.filter((trip) => dayNumber(riyadhDate(trip.departureTime)) - dayNumber(day) === gapDays);
+      const inbound = twin ?? (sameGap.length ? nearestTime(sameGap, back.departureTime) : null);
+      if (!inbound) {
+        result.failed.push({ tripCode: outbound.tripCode, reason: 'لا توجد رحلة عودة مناسبة لها' });
+        continue;
+      }
+      try {
+        await this.setDeparture(pkg.id, { outboundTripId: outbound.id, returnTripId: inbound.id, ...(nights !== undefined && { nights }) });
+        result.assigned.push(outbound.tripCode);
+      } catch (err) {
+        result.failed.push({ tripCode: outbound.tripCode, reason: (err as Error).message });
+      }
+    }
+    return result;
+  }
 }
+
+const REPEAT_TRIP_SELECT = { id: true, tripCode: true, origin: true, destination: true, departureTime: true, arrivalTime: true } satisfies Prisma.TripSelect;
+
+/** Days since the epoch of a YYYY-MM-DD day, to count the days between two. */
+const dayNumber = (day: string) => Math.round(Date.parse(`${day}T00:00:00Z`) / DAY_MS);
+
+/** Minutes past midnight in Riyadh. */
+const riyadhMinutes = (date: Date) => {
+  const shifted = new Date(date.getTime() + 3 * 60 * 60 * 1000);
+  return shifted.getUTCHours() * 60 + shifted.getUTCMinutes();
+};
+
+/** The trip leaving at the time of day nearest the example's. */
+const nearestTime = <T extends { departureTime: Date }>(trips: T[], example: Date) =>
+  trips.reduce((best, trip) =>
+    Math.abs(riyadhMinutes(trip.departureTime) - riyadhMinutes(example)) < Math.abs(riyadhMinutes(best.departureTime) - riyadhMinutes(example)) ? trip : best,
+  );
+
+/** The number a trip's way back carries: D007-12/2026 comes back on R007-12/2026. */
+const returnTwinCode = (tripCode: string) => (/^D\d/.test(tripCode) ? `R${tripCode.slice(1)}` : `${tripCode}-R`);
 
 const ADMIN_DEPARTURE_SELECT = {
   id: true,

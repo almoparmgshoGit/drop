@@ -1,6 +1,8 @@
 import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { halalas, paymentFigures } from '../utils/payment.util';
-import { BookingStatus, LoyaltyTransactionType, Prisma } from '@prisma/client';
+import { BookingStatus, HousingPriceMode, HousingPricePeriod, LoyaltyTransactionType, Prisma } from '@prisma/client';
+import { includesHousing } from '../utils/booking-types.util';
+import { HousingTerms, includedBedValue } from '../utils/housing-price.util';
 import * as crypto from 'crypto';
 import { formatSar, NotificationsService } from './notifications.service';
 import { PrismaService } from './prisma.service';
@@ -68,15 +70,38 @@ function mergeFrames(base: TierFrames, changes?: Partial<Record<TierKey, Partial
 
 type Money = Prisma.Decimal | number | null;
 
+/** The trip fields that tell how much of a seat price is the stay. */
+type ShareTrip = {
+  price: Money;
+  packageId: string | null;
+  bookingType?: string;
+  housingPriceMode?: HousingPriceMode;
+  housingPrice?: Money;
+  housingPricePeriod?: HousingPricePeriod;
+  accommodations?: { nights: number | null }[];
+};
+
 /**
  * The part of a booking's price that is its transport tickets, from 0 to 1: points are earned on the bus, not the hotel.
- * A stay sold on top is its housingAmount; a package's price holds its stay, so only the trip's own seat price counts from it.
+ * A stay sold on top is its housingAmount; a package's price holds its stay, so only the trip's own seat price counts from it;
+ * and a trip whose seat price includes the stay (INCLUDED_IN_BASE) carries the bed's value inside each seat, which is taken off too.
  */
-export function transportShare(booking: { subtotal: Money; housingAmount: Money; seats: number; trip: { price: Money; packageId: string | null } }) {
+export function transportShare(booking: { subtotal: Money; housingAmount: Money; seats: number; trip: ShareTrip }) {
   const subtotal = Math.round(Number(booking.subtotal ?? 0) * 100);
   if (subtotal <= 0) return 1;
+  const { trip } = booking;
   let transport = subtotal - Math.round(Number(booking.housingAmount ?? 0) * 100);
-  if (booking.trip.packageId) transport = Math.min(transport, Math.round(Number(booking.trip.price ?? 0) * 100) * booking.seats);
+  if (trip.packageId) {
+    transport = Math.min(transport, Math.round(Number(trip.price ?? 0) * 100) * booking.seats);
+  } else if (trip.bookingType && includesHousing(trip.bookingType) && trip.housingPriceMode === 'INCLUDED_IN_BASE') {
+    // Such a trip cannot be booked without its stay, so every seat on it paid for a bed.
+    const nights = trip.accommodations?.[0]?.nights ?? 1;
+    const bed = includedBedValue(
+      { housingPrice: trip.housingPrice ?? null, housingPriceMode: trip.housingPriceMode, housingPricePeriod: trip.housingPricePeriod ?? 'PER_STAY' } as HousingTerms,
+      nights,
+    );
+    transport -= Math.round(bed * 100) * booking.seats;
+  }
   return Math.min(1, Math.max(0, transport / subtotal));
 }
 type Db = Prisma.TransactionClient;
@@ -117,7 +142,17 @@ const EARN_SELECT = {
   housingAmount: true,
   refundAmount: true,
   externalRefunded: true,
-  trip: { select: { price: true, packageId: true } },
+  trip: {
+    select: {
+      price: true,
+      packageId: true,
+      bookingType: true,
+      housingPriceMode: true,
+      housingPrice: true,
+      housingPricePeriod: true,
+      accommodations: { select: { nights: true } },
+    },
+  },
   payment: { select: { amount: true, walletAmount: true, status: true } },
   collections: { select: { amount: true } },
   _count: { select: { passengers: true } },

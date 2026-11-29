@@ -21,6 +21,7 @@ import {
   UpdateHotelDto,
   UpdateRoomingProfileDto,
   RoomingOptionsDto,
+  RoomNumbersDto,
 } from './hotels.dto';
 import { HotelsService } from './hotels.service';
 
@@ -105,6 +106,13 @@ class HotelsController {
   @ApiOperation({ summary: 'Save a whole room plan at once; one refused room keeps every passenger where they were' })
   assignRooms(@Req() req, @Param('id') id: string, @Body() dto: BulkAssignRoomsDto) {
     return this.hotels.assignRooms(req.user, id, dto, req.ip);
+  }
+
+  @Patch('bookings/:id/room-numbers')
+  @RequirePermission('hotels.book')
+  @ApiOperation({ summary: "Type the hotel's room numbers on the housing sheet; an empty number puts a room back to «غرفة n»" })
+  setRoomNumbers(@Req() req, @Param('id') id: string, @Body() dto: RoomNumbersDto) {
+    return this.hotels.setRoomNumbers(req.user, id, dto, req.ip);
   }
 
   @Post(':id/rooming-options')

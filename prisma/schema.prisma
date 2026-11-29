@@ -58,6 +58,14 @@ enum PackageKind {
   CUSTOM
 }
 
+/// How a fixed package repeats: on the same weekday, never the same date.
+enum PackageRepeat {
+  NONE
+  WEEKLY
+  MONTHLY
+  YEARLY
+}
+
 enum WalletTransactionType {
   VOUCHER_TOPUP
   CREDIT_ADDED
@@ -636,7 +644,7 @@ model Trip {
   /// Minutes freed seats stay held for the first in the trip's waiting list before passing on.
   /// Empty follows the settings' waitlistOfferMinutes.
   waitlistOfferMinutes       Int?
-  reverseDepartureAt        DateTime?
+  reverseDepartureAt         DateTime?
   reversePrice               Decimal?              @db.Decimal(10, 2)
   /// When staff were told the trip reached its opening percent, so they are told once.
   reverseReadyAnnouncedAt    DateTime?
@@ -875,41 +883,51 @@ model Accommodation {
 }
 
 model Package {
-  id               String           @id @default(uuid())
-  name             String
-  description      String?
+  id                String           @id @default(uuid())
+  name              String
+  description       String?
   /// What one person pays for the whole package. A package is sold to one to four people, each size at its own total.
-  price            Decimal          @db.Decimal(10, 2)
+  price             Decimal          @db.Decimal(10, 2)
   /// The total for two people together, not each.
-  price2           Decimal          @db.Decimal(10, 2)
+  price2            Decimal          @db.Decimal(10, 2)
   /// The total for three people together.
-  price3           Decimal          @db.Decimal(10, 2)
+  price3            Decimal          @db.Decimal(10, 2)
   /// The total for four people together, the most one package booking takes.
-  price4           Decimal          @db.Decimal(10, 2)
-  nights           Int              @default(1)
-  type             String           @default("OMRA")
-  startDate        DateTime?
-  endDate          DateTime?
-  status           PackageStatus    @default(DRAFT)
-  terms            String?
-  createdAt        DateTime         @default(now())
-  updatedAt        DateTime         @updatedAt
-  trips            Trip[]
-  images           PackageImage[]
-  services         PackageService[]
-  kind             PackageKind      @default(FIXED)
+  price4            Decimal          @db.Decimal(10, 2)
+  nights            Int              @default(1)
+  type              String           @default("OMRA")
+  startDate         DateTime?
+  endDate           DateTime?
+  status            PackageStatus    @default(DRAFT)
+  terms             String?
+  createdAt         DateTime         @default(now())
+  updatedAt         DateTime         @updatedAt
+  trips             Trip[]
+  images            PackageImage[]
+  services          PackageService[]
+  kind              PackageKind      @default(FIXED)
   /// A custom package's route: the outbound runs origin to destination and the return back.
-  origin           String?
-  destination      String?
-  hotelId          String?
-  hotel            Hotel?           @relation(fields: [hotelId], references: [id], onDelete: Restrict)
+  origin            String?
+  destination       String?
+  hotelId           String?
+  hotel             Hotel?           @relation(fields: [hotelId], references: [id], onDelete: Restrict)
   /// What one bed in a shared room costs a person a night.
-  nightlyBedPrice  Decimal?         @db.Decimal(10, 2)
+  nightlyBedPrice   Decimal?         @db.Decimal(10, 2)
   /// What a private room costs a night, whoever shares it.
-  nightlyRoomPrice Decimal?         @db.Decimal(10, 2)
+  nightlyRoomPrice  Decimal?         @db.Decimal(10, 2)
   /// The customer picks any outbound leaving at this hour or later, in Riyadh time.
-  minDepartureHour Int              @default(17)
-  bookings         Booking[]
+  minDepartureHour  Int              @default(17)
+  bookings          Booking[]
+  /// A fixed package's repeat: the trips leaving on its weekday are put on it with their returns, like its first departure.
+  repeatEvery       PackageRepeat    @default(NONE)
+  /// 0 Sunday … 6 Saturday, in Riyadh.
+  repeatWeekday     Int?
+  /// Monthly and yearly: which of the month's weekdays, 1 to 4, or 5 for the last one.
+  repeatWeekOfMonth Int?
+  /// Yearly: the month, 1 to 12.
+  repeatMonth       Int?
+  /// Trips the office took off the package by hand, so the repeat never puts them back.
+  repeatSkipTripIds String[]         @default([])
 }
 
 model PackageImage {
@@ -1583,32 +1601,32 @@ model Hotel {
 }
 
 model HotelBooking {
-  id                String             @id @default(uuid())
-  number            Int                @unique @default(autoincrement())
-  tripId            String
-  trip              Trip               @relation(fields: [tripId], references: [id], onDelete: Restrict)
-  hotelId           String
-  hotel             Hotel              @relation(fields: [hotelId], references: [id], onDelete: Restrict)
-  checkIn           DateTime           @db.Date
-  checkOut          DateTime           @db.Date
-  nightlyRate       Decimal            @db.Decimal(10, 2)
+  id                 String             @id @default(uuid())
+  number             Int                @unique @default(autoincrement())
+  tripId             String
+  trip               Trip               @relation(fields: [tripId], references: [id], onDelete: Restrict)
+  hotelId            String
+  hotel              Hotel              @relation(fields: [hotelId], references: [id], onDelete: Restrict)
+  checkIn            DateTime           @db.Date
+  checkOut           DateTime           @db.Date
+  nightlyRate        Decimal            @db.Decimal(10, 2)
   /// Copied from the hotel with the rate, so later contract changes leave this stay's cost alone.
-  rateUnit          HotelRateUnit      @default(ROOM)
+  rateUnit           HotelRateUnit      @default(ROOM)
   /// The private-room cost copied from the hotel with nightlyRate; null = private rooms cost nightlyRate too.
-  privateNightlyRate Decimal?          @db.Decimal(10, 2)
-  extraCost         Decimal            @default(0) @db.Decimal(10, 2)
-  supplierReference String?
-  mealPlan          String?
-  notes             String?
-  status            HotelBookingStatus @default(CONFIRMED)
+  privateNightlyRate Decimal?           @db.Decimal(10, 2)
+  extraCost          Decimal            @default(0) @db.Decimal(10, 2)
+  supplierReference  String?
+  mealPlan           String?
+  notes              String?
+  status             HotelBookingStatus @default(CONFIRMED)
   /// The hotel gave a tax invoice, so its VAT can be reclaimed.
-  hasTaxInvoice     Boolean            @default(false)
-  cancelReason      String?
-  createdById       String?
-  createdAt         DateTime           @default(now())
-  updatedAt         DateTime           @updatedAt
-  rooms             HotelRoom[]
-  complaints        HotelComplaint[]
+  hasTaxInvoice      Boolean            @default(false)
+  cancelReason       String?
+  createdById        String?
+  createdAt          DateTime           @default(now())
+  updatedAt          DateTime           @updatedAt
+  rooms              HotelRoom[]
+  complaints         HotelComplaint[]
 
   @@unique([tripId, hotelId])
   @@index([hotelId])
@@ -1623,6 +1641,10 @@ model HotelRoom {
   capacity       Int                @default(4)
   /// The hotel floor, so the automatic rooming can give the lowest ones to families and elderly travellers.
   floor          Int?
+  /// False while the room waits for the hotel's number: its number is then the sheet's placeholder «غرفة <seq>».
+  numbered       Boolean            @default(true)
+  /// The room's place on the trip's housing sheet (غرفة 1، 2…), kept when its real number is typed.
+  seq            Int?
   occupants      BookingPassenger[]
 
   @@unique([hotelBookingId, number])
@@ -3701,26 +3723,26 @@ model FixedExpenseAttachment {
 /// The card a housed traveler sees in the app with their room: a background and layers (text with variables, QR, images, shapes) placed by staff.
 /// hotelId null is the general design, used for every hotel without an active design of its own. One active design per hotel and one general.
 model RoomCardTemplate {
-  id              String   @id @default(uuid())
+  id              String    @id @default(uuid())
   name            String
   hotelId         String?
-  hotel           Hotel?   @relation(fields: [hotelId], references: [id], onDelete: Cascade)
-  isActive        Boolean  @default(false)
+  hotel           Hotel?    @relation(fields: [hotelId], references: [id], onDelete: Cascade)
+  isActive        Boolean   @default(false)
   /// The room type this design is for; null: both private and shared rooms. The most specific active design wins:
   /// the hotel's for this type, the hotel's for both, the general one for this type, then the general one for both.
   roomType        RoomType?
   /// Width over height of the card.
-  ratio           Float    @default(0.8)
-  background      String   @default("#0F2A5C")
+  ratio           Float     @default(0.8)
+  background      String    @default("#0F2A5C")
   backgroundImage String?
   /// The layers, bottom first; positions and sizes are fractions of the card so it scales to any screen.
-  elements        Json     @default("[]")
+  elements        Json      @default("[]")
   /// The back the card turns over to in the app: { background, backgroundImage, elements }, same size as the front.
   /// null: the default back (the room's guests list in the front's colours, defaultBack in room-cards.module.ts).
   back            Json?
   updatedByName   String?
-  createdAt       DateTime @default(now())
-  updatedAt       DateTime @updatedAt
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
 
   @@index([hotelId, roomType, isActive])
 }

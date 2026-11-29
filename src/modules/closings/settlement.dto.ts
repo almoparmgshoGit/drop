@@ -17,6 +17,15 @@ export class MonthQuery {
   month?: string;
 }
 
+/** A period of Riyadh days, both included. */
+export class FinancialIndicatorsQuery {
+  @Matches(DATE, { message: 'التاريخ غير صحيح' })
+  from: string;
+
+  @Matches(DATE, { message: 'التاريخ غير صحيح' })
+  to: string;
+}
+
 export class PerformanceQuery extends MonthQuery {
   @IsOptional()
   @IsIn(['MONTH', 'QUARTER', 'YEAR'])

@@ -4,6 +4,7 @@ import { CashModule } from '../cash/cash.module';
 import { TripAccountsService } from '../invoices/trip-accounts.service';
 import { ClosingsController, GeneralExpensesController } from './closings.controller';
 import { ClosingsService } from './closings.service';
+import { FinancialIndicatorsService } from './financial-indicators.service';
 import { FixedExpensesService } from './fixed-expenses.service';
 import { GeneralExpensesService } from './general-expenses.service';
 import { RemittancesService } from './remittances.service';
@@ -18,6 +19,6 @@ import { SettlementService } from './settlement.service';
   imports: [CashModule],
   controllers: [ClosingsController, GeneralExpensesController, SettlementController, RemittancesController, FixedExpensesController],
   // Both depend only on the shared services, so they are provided here rather than exported from their own modules.
-  providers: [ClosingsService, GeneralExpensesService, TripAccountsService, BusAccountsService, FixedExpensesService, RemittancesService, SettlementService],
+  providers: [ClosingsService, GeneralExpensesService, TripAccountsService, BusAccountsService, FixedExpensesService, RemittancesService, SettlementService, FinancialIndicatorsService],
 })
 export class ClosingsModule {}

@@ -32,7 +32,13 @@ import {
   UpdateHotelDto,
   UpdateRoomingProfileDto,
   RoomingOptionsDto,
+  RoomNumbersDto,
 } from './hotels.dto';
+import { tripClosing } from '../closings/period-lock';
+
+/** A room waiting for the hotel's number is listed by its place on the sheet. Typed numbers may not look like one. */
+export const ROOM_PLACEHOLDER = 'غرفة';
+const placeholderNumber = (seq: number) => `${ROOM_PLACEHOLDER} ${seq}`;
 
 /** What the hotel shows customers, its services and photos, which every staff view of a hotel carries for its edit form. */
 const HOTEL_PROFILE = { services: SERVICE_SELECT, images: GALLERY_SELECT } as const;
@@ -823,7 +829,7 @@ export class HotelsService {
           orderBy: { number: 'asc' },
           include: {
             hotel: { select: { id: true, name: true, city: true, roomingOptions: true } },
-            rooms: { orderBy: { number: 'asc' }, select: { id: true, number: true, type: true, capacity: true, floor: true, _count: { select: { occupants: true } } } },
+            rooms: { orderBy: { number: 'asc' }, select: { id: true, number: true, numbered: true, seq: true, type: true, capacity: true, floor: true, _count: { select: { occupants: true } } } },
           },
         },
         bookings: {
@@ -855,7 +861,7 @@ export class HotelsService {
                 notes: true,
                 // A cancelled ticket holds no bed: it stays out of the rooming list, though the owner's details still come from position.
                 cancelled: true,
-                hotelRoom: { select: { id: true, number: true, type: true, hotelBookingId: true } },
+                hotelRoom: { select: { id: true, number: true, numbered: true, seq: true, type: true, hotelBookingId: true } },
               },
             },
           },
@@ -863,6 +869,7 @@ export class HotelsService {
       },
     });
     if (!trip) throw new NotFoundException('Trip not found');
+    const closing = await tripClosing(this.prisma, tripId);
 
     const canSeeRates = actor.permissions.includes('hotels.rates');
     const passengers = trip.bookings
@@ -912,6 +919,12 @@ export class HotelsService {
         suggestedHotel: trip.accommodations[0]?.name ?? trip.bookings.find((booking) => booking.stayHotel)?.stayHotel?.name ?? null,
         suggestedNights: trip.accommodations[0]?.nights ?? 1,
         sharedRoomCapacity: trip.sharedRoomCapacity,
+        /** Why rooming is read-only here: a finished trip, or one whose accounts were closed. Null while it can change. */
+        lockedReason: ['COMPLETED', 'CANCELLED'].includes(trip.tripStatus)
+          ? 'الرحلة منتهية أو ملغاة، فالتسكين للعرض فقط'
+          : closing
+            ? `الرحلة مغلقة ماليًا (${closing.label})، فالتسكين للعرض فقط`
+            : null,
       },
       hotelBookings: trip.hotelBookings.map((b) => {
         return {
@@ -926,8 +939,8 @@ export class HotelsService {
           mealPlan: b.mealPlan,
           notes: b.notes,
           rooms: b.rooms
-            .map((r) => ({ id: r.id, number: r.number, type: r.type, capacity: r.capacity, floor: r.floor, occupants: r._count.occupants }))
-            .sort((x, y) => (parseInt(x.number, 10) || 0) - (parseInt(y.number, 10) || 0)),
+            .map((r) => ({ id: r.id, number: r.number, numbered: r.numbered, seq: r.seq, type: r.type, capacity: r.capacity, floor: r.floor, occupants: r._count.occupants }))
+            .sort((x, y) => (x.seq ?? Infinity) - (y.seq ?? Infinity) || (parseInt(x.number, 10) || 0) - (parseInt(y.number, 10) || 0)),
           ...(canSeeRates && { nightlyRate: money(b.nightlyRate), privateNightlyRate: b.privateNightlyRate === null ? null : money(b.privateNightlyRate), rateUnit: b.rateUnit, extraCost: money(b.extraCost), cost: bookingCost(b) }),
         };
       }),
@@ -1039,6 +1052,8 @@ export class HotelsService {
     if (trip.tripStatus === 'COMPLETED' || trip.tripStatus === 'CANCELLED') {
       throw new ConflictException('لا يمكن تعديل سكن رحلة منتهية أو ملغاة');
     }
+    const closing = await tripClosing(tx, tripId);
+    if (closing) throw new ConflictException(`الرحلة مغلقة ماليًا (${closing.label})، فالتسكين للعرض فقط حتى يُلغى اعتماد التقفيل`);
   }
 
   /** Assigns one or more passengers to a room inside a transaction that also records each change. */
@@ -1048,7 +1063,8 @@ export class HotelsService {
     hotelBookingId: string,
     dto: {
       passengerIds: string[];
-      roomNumber: string;
+      /** Left out for a new room the hotel has not numbered yet. */
+      roomNumber?: string;
       roomType: RoomType;
       capacity?: number;
       floor?: number;
@@ -1056,6 +1072,8 @@ export class HotelsService {
       keepRoomType?: boolean;
       roomNote?: string;
       allowMixedGender?: boolean;
+      /** Where each passenger was before a plan took them out, for the booking's record. */
+      previousRooms?: Map<string, { number: string; type: RoomType }>;
     },
     ip?: string,
   ) {
@@ -1089,15 +1107,26 @@ export class HotelsService {
     const statuses = await tx.booking.findMany({ where: { id: { in: bookingIds } }, select: { status: true } });
     if (statuses.some((b) => !HOUSED_STATUSES.includes(b.status))) throw new ConflictException('أحد الحجوزات ملغى');
 
-    const number = dto.roomNumber;
+    // A new room without the hotel's number takes the next place on the sheet: «غرفة <n>».
+    const nextSeq = async () => ((await tx.hotelRoom.aggregate({ where: { hotelBookingId }, _max: { seq: true } }))._max.seq ?? 0) + 1;
+    const seqForNew = dto.roomNumber ? null : await nextSeq();
+    const number = dto.roomNumber ?? placeholderNumber(seqForNew!);
+    const placeholderRoom = dto.roomNumber
+      ? await tx.hotelRoom.findFirst({ where: { hotelBookingId, number, numbered: false }, select: { id: true } })
+      : null;
+    if (dto.roomNumber?.startsWith(ROOM_PLACEHOLDER) && !placeholderRoom) {
+      throw new BadRequestException(`اكتب رقم الغرفة كما أعطاه الفندق، لا «${ROOM_PLACEHOLDER} …»`);
+    }
+    const isNumbered = !!dto.roomNumber && !placeholderRoom;
     const blocked = await this.rooms.blockedNumbers(tx, hotelBooking.hotelId, hotelBooking.checkIn, hotelBooking.checkOut);
-    if (blocked.has(number)) throw new ConflictException(`الغرفة ${number} خارج الخدمة في تواريخ هذا الحجز`);
+    if (isNumbered && blocked.has(number)) throw new ConflictException(`الغرفة ${number} خارج الخدمة في تواريخ هذا الحجز`);
     // Another trip's stay at the same hotel on overlapping nights may already hold this physical room.
     // One writer per hotel, so two trips cannot each place guests in the same room at the same time.
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`hotel-rooms:${hotelBooking.hotelId}`}))`;
-    const elsewhere = await tx.hotelRoom.findFirst({
+    const elsewhere = !isNumbered ? null : await tx.hotelRoom.findFirst({
       where: {
         number,
+        numbered: true,
         occupants: { some: {} },
         hotelBooking: {
           id: { not: hotelBookingId },
@@ -1121,7 +1150,9 @@ export class HotelsService {
     }
     const room = existing
       ? await tx.hotelRoom.update({ where: { id: existing.id }, data: { type: dto.roomType, capacity: dto.capacity ?? existing.capacity, ...(dto.floor !== undefined && { floor: dto.floor }) } })
-      : await tx.hotelRoom.create({ data: { hotelBookingId, number, type: dto.roomType, capacity: dto.capacity ?? dto.newRoomCapacity ?? DEFAULT_ROOM_CAPACITY, floor: dto.floor ?? null } });
+      : await tx.hotelRoom.create({
+          data: { hotelBookingId, number, numbered: isNumbered, seq: seqForNew ?? (await nextSeq()), type: dto.roomType, capacity: dto.capacity ?? dto.newRoomCapacity ?? DEFAULT_ROOM_CAPACITY, floor: dto.floor ?? null },
+        });
 
     const stayingOccupants = (existing?.occupants ?? []).filter((o) => !passengerIds.includes(o.id));
     // A private room is the booking's own, so nobody from another booking may share it.
@@ -1145,15 +1176,21 @@ export class HotelsService {
         bookingId: passenger.booking.id,
         action: 'ROOM_ASSIGNED',
         actorId,
-        before: passenger.hotelRoom ? { room: passenger.hotelRoom.number, roomType: passenger.hotelRoom.type } : undefined,
+        before: (() => {
+          const was = passenger.hotelRoom ?? dto.previousRooms?.get(passenger.id);
+          return was ? { room: was.number, roomType: was.type } : undefined;
+        })(),
         after: { passenger: passenger.fullName, hotel: hotelBooking.hotel.name, room: number, roomType: dto.roomType },
         ip,
       });
-      await this.notifications.toBookingOwners(tx, 'ROOM_ASSIGNED', [passenger.booking.id], { passengerName: passenger.fullName, hotelName: hotelBooking.hotel.name, roomNumber: number });
+      // A room still waiting for the hotel's number is told to the customer once it has one (setRoomNumbers).
+      if (room.numbered) {
+        await this.notifications.toBookingOwners(tx, 'ROOM_ASSIGNED', [passenger.booking.id], { passengerName: passenger.fullName, hotelName: hotelBooking.hotel.name, roomNumber: number });
+      }
     }
     for (const bookingId of bookingIds) await tx.booking.update({ where: { id: bookingId }, data: { updatedAt: new Date() } });
     const arrived = passengers.filter((p) => p.hotelRoom?.id !== room.id).map((p) => p.id);
-    await this.tellRoommates(tx, room.id, number, hotelBooking.hotel.name, arrived);
+    if (room.numbered) await this.tellRoommates(tx, room.id, number, hotelBooking.hotel.name, arrived);
     await this.removeEmptyRooms(tx, passengers.map((p) => p.hotelRoom?.id).filter((id): id is string => !!id && id !== room.id));
   }
 
@@ -1206,8 +1243,25 @@ export class HotelsService {
     }
   }
 
-  private removeEmptyRooms(tx: Prisma.TransactionClient, roomIds: string[]) {
-    return this.rooms.tidyEmptyRooms(tx, roomIds);
+  private async removeEmptyRooms(tx: Prisma.TransactionClient, roomIds: string[]) {
+    if (roomIds.length === 0) return;
+    const stays = await tx.hotelRoom.findMany({ where: { id: { in: roomIds } }, select: { hotelBookingId: true } });
+    await this.rooms.tidyEmptyRooms(tx, roomIds);
+    for (const stayId of new Set(stays.map((stay) => stay.hotelBookingId))) await this.compactSheet(tx, stayId);
+  }
+
+  /**
+   * Keeps the sheet's rooms numbered 1, 2, 3… with no gaps once a room empties out. A room waiting for the hotel's number
+   * is renamed with its place («غرفة 2»); a numbered room keeps its number and only moves up the list.
+   */
+  private async compactSheet(tx: Prisma.TransactionClient, hotelBookingId: string) {
+    const rooms = await tx.hotelRoom.findMany({ where: { hotelBookingId }, orderBy: [{ seq: 'asc' }, { number: 'asc' }], select: { id: true, seq: true, numbered: true } });
+    const moves = rooms.map((room, idx) => ({ room, seq: idx + 1 })).filter(({ room, seq }) => room.seq !== seq);
+    // Through temporary names, so «غرفة 3» can become «غرفة 2» while another room still holds that name.
+    for (const { room } of moves) if (!room.numbered) await tx.hotelRoom.update({ where: { id: room.id }, data: { number: `~${room.id}` } });
+    for (const { room, seq } of moves) {
+      await tx.hotelRoom.update({ where: { id: room.id }, data: { seq, ...(!room.numbered && { number: placeholderNumber(seq) }) } });
+    }
   }
 
   async assignRoom(actor: HotelActor, hotelBookingId: string, dto: AssignRoomDto, ip?: string) {
@@ -1220,19 +1274,162 @@ export class HotelsService {
    * trip, a mixed shared room) leaves every passenger where they were, and the employee fixes the plan and saves again.
    */
   async assignRooms(actor: HotelActor, hotelBookingId: string, dto: BulkAssignRoomsDto, ip?: string) {
-    const numbers = dto.rooms.map((room) => room.roomNumber);
+    // A room sent by id is read as it is called now, so a sheet renumbered since the plan was drawn still finds it.
+    const roomIds = dto.rooms.map((room) => room.roomId).filter((id): id is string => !!id);
+    if (roomIds.length > 0) {
+      const known = await this.prisma.hotelRoom.findMany({ where: { id: { in: roomIds }, hotelBookingId }, select: { id: true, number: true, type: true } });
+      const byId = new Map(known.map((room) => [room.id, room]));
+      if (roomIds.some((id) => !byId.has(id))) throw new ConflictException('إحدى غرف الخطة لم تعد موجودة، حدّث الصفحة وأعد التوزيع');
+      dto.rooms = dto.rooms.map((room) => (room.roomId ? { ...room, roomNumber: byId.get(room.roomId)!.number, roomType: byId.get(room.roomId)!.type } : room));
+    }
+    const numbers = dto.rooms.map((room) => room.roomNumber).filter((number): number is string => !!number);
     const repeated = numbers.find((number, idx) => numbers.indexOf(number) !== idx);
     if (repeated) throw new BadRequestException(`الغرفة ${repeated} مكررة في الخطة`);
     const everyone = dto.rooms.flatMap((room) => room.passengerIds);
+    const release = [...new Set(dto.release ?? [])];
     if (new Set(everyone).size !== everyone.length) throw new BadRequestException('أحد المسافرين في أكثر من غرفة في الخطة');
+    if (release.some((id) => everyone.includes(id))) throw new BadRequestException('أحد المسافرين في غرفة وبانتظار التسكين معًا في الخطة');
+    if (everyone.length + release.length === 0) throw new BadRequestException('لا يوجد تغيير في التسكين');
     if (everyone.length > MAX_PLANNED_PASSENGERS) throw new BadRequestException(`الحد الأقصى ${MAX_PLANNED_PASSENGERS} مسافرًا في المرة الواحدة`);
 
     await this.prisma.$transaction(async (tx) => {
-      for (const room of dto.rooms) {
-        await this.assignInTx(tx, actor.userId, hotelBookingId, { ...room, roomNote: dto.roomNote }, ip);
+      const stay = await tx.hotelBooking.findUnique({ where: { id: hotelBookingId }, include: { trip: { select: { bookingType: true, tripStatus: true } } } });
+      if (!stay) throw new NotFoundException('حجز الفندق غير موجود');
+      if (stay.status !== 'CONFIRMED') throw new ConflictException('حجز الفندق ملغى');
+      await this.assertTripOpen(tx, stay.tripId, stay.trip);
+
+      // Everyone the plan moves leaves their old room first, so two rooms can swap guests without either overflowing.
+      const moving = await tx.bookingPassenger.findMany({
+        where: { id: { in: [...everyone, ...release] }, hotelRoomId: { not: null } },
+        select: {
+          id: true,
+          fullName: true,
+          bookingId: true,
+          booking: { select: { tripId: true } },
+          hotelRoom: { select: { id: true, number: true, type: true, hotelBookingId: true, hotelBooking: { select: { hotel: { select: { name: true } } } } } },
+        },
+      });
+      if (moving.some((p) => p.booking.tripId !== stay.tripId)) throw new BadRequestException('أحد المسافرين ليس على هذه الرحلة');
+      const target = new Map(dto.rooms.flatMap((room) => room.passengerIds.map((id) => [id, room.roomNumber] as const)));
+      const leaving = moving.filter(
+        (p) => release.includes(p.id) || !(p.hotelRoom!.hotelBookingId === hotelBookingId && target.get(p.id) === p.hotelRoom!.number),
+      );
+      for (const bookingId of [...new Set(leaving.map((p) => p.bookingId))].sort()) await this.events.lock(tx, bookingId);
+      const previousRooms = new Map(leaving.map((p) => [p.id, { number: p.hotelRoom!.number, type: p.hotelRoom!.type }]));
+      if (leaving.length > 0) await tx.bookingPassenger.updateMany({ where: { id: { in: leaving.map((p) => p.id) } }, data: { hotelRoomId: null } });
+
+      for (const p of leaving.filter((q) => release.includes(q.id))) {
+        const hotelName = p.hotelRoom!.hotelBooking.hotel.name;
+        await tx.bookingPassenger.update({ where: { id: p.id }, data: { roomNote: null } });
+        await tx.booking.update({ where: { id: p.bookingId }, data: { updatedAt: new Date() } });
+        await this.events.record(tx, { bookingId: p.bookingId, action: 'ROOM_UNASSIGNED', actorId: actor.userId, before: { passenger: p.fullName, hotel: hotelName, room: p.hotelRoom!.number }, ip });
+        await this.notifications.toBookingOwners(tx, 'ROOM_UNASSIGNED', [p.bookingId], { passengerName: p.fullName, hotelName, roomNumber: p.hotelRoom!.number });
       }
+      for (const room of dto.rooms.filter((r) => r.passengerIds.length > 0)) {
+        await this.assignInTx(tx, actor.userId, hotelBookingId, { ...room, roomNote: dto.roomNote, previousRooms }, ip);
+      }
+      // A room everyone left stops existing, so it stops counting toward the hotel's bill.
+      await this.removeEmptyRooms(tx, [...new Set(leaving.map((p) => p.hotelRoom!.id))]);
     }, BULK_TX_OPTIONS);
-    return { rooms: dto.rooms.length, passengers: everyone.length };
+    return { rooms: dto.rooms.length, passengers: everyone.length, released: release.length };
+  }
+
+  /**
+   * The hotel's numbers typed on the housing sheet. A room keeps its place on the sheet; an empty number puts it back to
+   * «غرفة <n>». The same number twice in a stay, a room out of service, or one another trip holds on these nights is refused.
+   */
+  async setRoomNumbers(actor: HotelActor, hotelBookingId: string, dto: RoomNumbersDto, ip?: string) {
+    const typed = dto.rooms.map((room) => ({ roomId: room.roomId, number: room.number?.trim() || null }));
+    const numbers = typed.map((room) => room.number).filter((number): number is string => !!number);
+    const repeated = numbers.find((number, idx) => numbers.indexOf(number) !== idx);
+    if (repeated) throw new BadRequestException(`الرقم ${repeated} مكتوب لغرفتين، ولا يتكرر رقم في نفس الفندق والليلة`);
+    const looksLikePlaceholder = numbers.find((number) => number.startsWith(ROOM_PLACEHOLDER));
+    if (looksLikePlaceholder) throw new BadRequestException(`اكتب رقم الغرفة كما أعطاه الفندق، لا «${looksLikePlaceholder}»`);
+
+    const changed = await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT "id" FROM "HotelBooking" WHERE "id" = ${hotelBookingId} FOR UPDATE`;
+      const stay = await tx.hotelBooking.findUnique({
+        where: { id: hotelBookingId },
+        include: {
+          hotel: { select: { name: true } },
+          trip: { select: { bookingType: true, tripStatus: true } },
+          rooms: { select: { id: true, number: true, numbered: true, seq: true, occupants: { select: { id: true, fullName: true, bookingId: true } } } },
+        },
+      });
+      if (!stay) throw new NotFoundException('حجز الفندق غير موجود');
+      if (stay.status !== 'CONFIRMED') throw new ConflictException('حجز الفندق ملغى');
+      await this.assertTripOpen(tx, stay.tripId, stay.trip);
+      const byId = new Map(stay.rooms.map((room) => [room.id, room]));
+      if (typed.some((room) => !byId.has(room.roomId))) throw new NotFoundException('إحدى الغرف ليست في حجز هذا الفندق');
+
+      let seq = Math.max(0, ...stay.rooms.map((room) => room.seq ?? 0));
+      const updates = typed
+        .map(({ roomId, number }) => {
+          const room = byId.get(roomId)!;
+          if (number === null) {
+            if (!room.numbered) return null;
+            const place = room.seq ?? ++seq;
+            return { room, number: placeholderNumber(place), numbered: false, seq: place };
+          }
+          return number === room.number && room.numbered ? null : { room, number, numbered: true, seq: room.seq ?? ++seq };
+        })
+        .filter((update): update is NonNullable<typeof update> => !!update);
+      // What every room is called after this save, so a number can move from one room to another in the same save.
+      const after = new Map(stay.rooms.map((room) => [room.id, room.number]));
+      updates.forEach((update) => after.set(update.room.id, update.number));
+      const clash = [...after.values()].find((number, idx, all) => all.indexOf(number) !== idx);
+      if (clash) throw new ConflictException(`الرقم ${clash} مستخدم لغرفة أخرى في نفس الفندق والليلة`);
+
+      const typedNumbers = updates.filter((u) => u.numbered).map((u) => u.number);
+      if (typedNumbers.length > 0) {
+        const blocked = await this.rooms.blockedNumbers(tx, stay.hotelId, stay.checkIn, stay.checkOut);
+        const out = typedNumbers.find((number) => blocked.has(number));
+        if (out) throw new ConflictException(`الغرفة ${out} خارج الخدمة في تواريخ هذا الحجز`);
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`hotel-rooms:${stay.hotelId}`}))`;
+        const elsewhere = await tx.hotelRoom.findFirst({
+          where: {
+            number: { in: typedNumbers },
+            numbered: true,
+            occupants: { some: {} },
+            hotelBooking: { id: { not: hotelBookingId }, hotelId: stay.hotelId, status: 'CONFIRMED', checkIn: { lt: stay.checkOut }, checkOut: { gt: stay.checkIn } },
+          },
+          select: { number: true, hotelBooking: { select: { trip: { select: { tripCode: true } } } } },
+        });
+        if (elsewhere) throw new ConflictException(`الغرفة ${elsewhere.number} مشغولة في نفس التواريخ لرحلة أخرى (${elsewhere.hotelBooking.trip.tripCode})`);
+      }
+
+      // Through temporary names first, so two rooms can trade numbers without tripping the one-number-per-stay rule.
+      for (const update of updates) await tx.hotelRoom.update({ where: { id: update.room.id }, data: { number: `~${update.room.id}` } });
+      for (const update of updates) {
+        await tx.hotelRoom.update({ where: { id: update.room.id }, data: { number: update.number, numbered: update.numbered, seq: update.seq } });
+        // Roommates from other bookings hear who shares the room once it has the hotel's number.
+        if (update.numbered && !update.room.numbered) {
+          await this.tellRoommates(tx, update.room.id, update.number, stay.hotel.name, update.room.occupants.map((o) => o.id));
+        }
+        for (const bookingId of [...new Set(update.room.occupants.map((o) => o.bookingId))].sort()) {
+          await this.events.lock(tx, bookingId);
+          const guests = update.room.occupants.filter((o) => o.bookingId === bookingId);
+          await tx.booking.update({ where: { id: bookingId }, data: { updatedAt: new Date() } });
+          await this.events.record(tx, {
+            bookingId,
+            action: 'ROOM_ASSIGNED',
+            actorId: actor.userId,
+            reason: 'رقم الغرفة من الفندق',
+            before: { room: update.room.number },
+            after: { passenger: guests.map((o) => o.fullName).join('، '), hotel: stay.hotel.name, room: update.number },
+            ip,
+          });
+          // The customer hears the hotel's number, never the sheet's placeholder.
+          if (update.numbered) {
+            for (const guest of guests) {
+              await this.notifications.toBookingOwners(tx, 'ROOM_ASSIGNED', [bookingId], { passengerName: guest.fullName, hotelName: stay.hotel.name, roomNumber: update.number });
+            }
+          }
+        }
+      }
+      return updates.length;
+    }, BULK_TX_OPTIONS);
+    return { changed };
   }
 
   /** Only the known options are stored, so the page always reads back what it sent. */

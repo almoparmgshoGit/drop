@@ -1,4 +1,5 @@
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { tripClosing } from '../closings/period-lock';
 import { BookingStatus, Prisma } from '@prisma/client';
 import { NotificationsService } from '../../common/services/notifications.service';
 import { PrismaService } from '../../common/services/prisma.service';
@@ -60,7 +61,7 @@ const MANIFEST_BOOKING_SELECT = {
       nationalId: true,
       notes: true,
       seatNumber: true,
-      hotelRoom: { select: { id: true, number: true, type: true, hotelBooking: { select: { hotel: { select: { name: true } } } } } },
+      hotelRoom: { select: { id: true, number: true, numbered: true, seq: true, type: true, hotelBookingId: true, hotelBooking: { select: { hotel: { select: { name: true } } } } } },
       ticket: { select: { isBoarded: true, boardedAt: true, returnBoardedAt: true, noShowAt: true, returnNoShowAt: true } },
     },
   },
@@ -182,6 +183,10 @@ export class ManifestsService {
           roomType: isReturning ? null : p.hotelRoom?.type ?? null,
           roomLabel: isReturning ? null : p.hotelRoom?.number ?? null,
           roomId: isReturning ? null : p.hotelRoom?.id ?? null,
+          /** False while the room waits for the hotel's number, so roomLabel is its sheet placeholder «غرفة n». */
+          roomNumbered: isReturning ? null : p.hotelRoom?.numbered ?? null,
+          roomSeq: isReturning ? null : p.hotelRoom?.seq ?? null,
+          roomStayId: isReturning ? null : p.hotelRoom?.hotelBookingId ?? null,
           hotelName: isReturning ? null : p.hotelRoom?.hotelBooking.hotel.name ?? null,
           boardingPointName: isReturning ? null : booking.boardingPointName,
           isBoarded: isReturning ? !!p.ticket?.returnBoardedAt : p.ticket?.isBoarded ?? false,
@@ -214,6 +219,7 @@ export class ManifestsService {
       .sort((a, b) => Number(a.seatNumber) - Number(b.seatNumber));
 
     const housed = passengers.filter((p) => p.isHoused);
+    const closing = await tripClosing(this.prisma, tripId);
     const rooms = (type: 'SHARED' | 'PRIVATE') => new Set(housed.filter((p) => p.roomType === type).map((p) => p.roomId)).size;
     const sharedBeds = housed.filter((p) => p.roomChoice === 'SHARED').length;
     const privateByBooking = Object.values(
@@ -263,6 +269,12 @@ export class ManifestsService {
       },
       housing: {
         hasHousing: housed.length > 0 || includesHousing(trip.bookingType),
+        /** Housing is read-only once the trip is over or its accounts were closed. */
+        lockedReason: ['COMPLETED', 'CANCELLED'].includes(trip.tripStatus)
+          ? 'الرحلة منتهية أو ملغاة، فالتسكين للعرض فقط'
+          : closing
+            ? `الرحلة مغلقة ماليًا (${closing.label})، فالتسكين للعرض فقط`
+            : null,
         persons: housed.length,
         sharedBeds,
         privateBeds: privateByBooking.reduce((total, people) => total + people, 0),
@@ -275,6 +287,9 @@ export class ManifestsService {
         sharedRooms: rooms('SHARED'),
         privateRooms: rooms('PRIVATE'),
         unassigned: housed.filter((p) => !p.roomType).length,
+        // A shared booking waits for a bed in a shared room (بلا سرير); only a private booking waits for a whole room (بلا غرفة).
+        withoutBed: housed.filter((p) => !p.roomType && p.roomChoice !== 'PRIVATE').length,
+        withoutRoom: new Set(housed.filter((p) => !p.roomType && p.roomChoice === 'PRIVATE').map((p) => p.bookingId)).size,
         wasted: wastedBeds(trip.hotelBookings.map((stay) => ({ hotelName: stay.hotel.name, rooms: stay.rooms }))),
         stays: trip.hotelBookings.map((stay) => ({
           hotelName: stay.hotel.name,
