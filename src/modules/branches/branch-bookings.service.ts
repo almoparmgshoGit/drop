@@ -710,6 +710,8 @@ export class BranchBookingsService {
         const groupReference = `GRP-${randomCode(10)}`;
         const now = new Date();
         const created: { id: string; total: number }[] = [];
+        // The seats each leg of this journey took, so its return leg does not count its own outbound's seats as taken.
+        const journeySeats = new Map<string, string[]>();
 
         for (const [index, leg] of quote.legs.entries()) {
           const available = holdAvailableTo(actor.userId, now);
@@ -730,7 +732,8 @@ export class BranchBookingsService {
           await takeTripCapacity(tx, leg.trip.id, leg.trip.tripCode, passengers.length);
           // A ذهاب فقط gets off at the destination, so it takes nothing on a round trip's reverse.
           const comesBack = ridesBack(dto.kind);
-          if (picked.length > 0) await takeLinkedSeats(tx, leg.trip.id, picked, available, { returnsOnOtherLeg: quote.legs.length > 1, ridesBack: comesBack });
+          if (picked.length > 0) await takeLinkedSeats(tx, leg.trip.id, picked, available, { returnsOnOtherLeg: quote.legs.length > 1, ridesBack: comesBack, journeySeats });
+          journeySeats.set(leg.trip.id, picked);
           // Those saved without a seat still ride the linked trip of a round trip, so they take a place there by count.
           await takeLinkedPlaces(tx, leg.trip.id, passengers.length - picked.length, { hasOtherLeg: quote.legs.length > 1, ridesBack: comesBack });
 

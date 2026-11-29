@@ -954,6 +954,8 @@ export class BookingsService {
           const group = `GRP-${randomCode(10)}`;
           const now = new Date();
           const created: { id: string; reference: string }[] = [];
+          // The seats each leg of this journey took, so its return leg does not count its own outbound's seats as taken.
+          const journeySeats = new Map<string, string[]>();
 
           for (const [legIndex, leg] of quote.pricedLegs.entries()) {
             await this.assertSeatRules(leg.trip, leg.seats, category, genders);
@@ -971,7 +973,8 @@ export class BookingsService {
             // Stored on the booking, so every screen reads what was bought here rather than what the trip offers.
             const hasStay = !asTransport[legIndex] && (!!quote.customStay || !!quote.housing[legIndex]?.choice);
             const kind = rowKind(legIndex, hasStay, !!leg.trip.package);
-            await takeLinkedSeats(tx, leg.trip.id, leg.seats, holdAvailableTo(userId, now), { returnsOnOtherLeg: quote.pricedLegs.length > 1, ridesBack: ridesBack(kind) });
+            await takeLinkedSeats(tx, leg.trip.id, leg.seats, holdAvailableTo(userId, now), { returnsOnOtherLeg: quote.pricedLegs.length > 1, ridesBack: ridesBack(kind), journeySeats });
+            journeySeats.set(leg.trip.id, leg.seats);
 
             const boardingPoint = await this.resolveBoardingPoint(tx, leg.leg, leg.trip.id);
             // Under way, the bus picks the customer up only at a point ahead of it, so one must be chosen (the quote checked it is ahead).

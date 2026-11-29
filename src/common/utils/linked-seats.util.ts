@@ -292,7 +292,7 @@ export async function takeLinkedSeats(
   tripId: string,
   seatNumbers: string[],
   available: Prisma.SeatWhereInput,
-  options: { returnsOnOtherLeg?: boolean; ridesBack?: boolean } = {},
+  options: { returnsOnOtherLeg?: boolean; ridesBack?: boolean; journeySeats?: Map<string, string[]> } = {},
 ): Promise<number> {
   // A way-there passenger who comes back elsewhere, or not at all (ذهاب فقط), leaves the seat on the reverse for sale.
   if (options.returnsOnOtherLeg || options.ridesBack === false) {
@@ -301,6 +301,11 @@ export async function takeLinkedSeats(
   }
   const linkedId = await linkedTripId(tx, tripId);
   if (!linkedId) return 0;
+  // The same journey's own leg on the linked trip already holds these numbers there (D003 seat 5 out, R003 seat 5 back):
+  // the traveller is the same, so that is no conflict and there is nothing more to take.
+  const ownThere = new Set(options.journeySeats?.get(linkedId) ?? []);
+  seatNumbers = seatNumbers.filter((seat) => !ownThere.has(seat));
+  if (seatNumbers.length === 0) return 0;
   const existing = await tx.seat.findMany({ where: { tripId: linkedId, seatNumber: { in: seatNumbers } }, select: { seatNumber: true } });
   if (existing.length === 0) return 0;
   // Read before taking them, while the taken ones still tell apart from the ones sold before.
