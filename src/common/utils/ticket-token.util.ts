@@ -44,7 +44,13 @@ const paperSignature = (reference: string, secret: string) =>
  */
 export const signPaperCode = (reference: string, secret: string) => `${reference}.${paperSignature(reference, secret)}`;
 
-/** Returns the booking reference only when the signature matches. */
+/**
+ * What a branch ticket's printed code carries: the journey's reference, shared by its outbound and return bookings, so the
+ * one code on either invoice boards the traveller both ways. A booking alone keeps its own reference.
+ */
+export const paperReferenceOf = (booking: { bookingReference: string; groupReference?: string | null }) => booking.groupReference ?? booking.bookingReference;
+
+/** Returns the reference (a journey's or a booking's) only when the signature matches. */
 export function verifyPaperCode(code: string, secret: string): string | null {
   const separator = String(code ?? '').lastIndexOf('.');
   if (separator <= 0) return null;

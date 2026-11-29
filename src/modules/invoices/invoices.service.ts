@@ -1,5 +1,5 @@
 import { ConfigService } from '@nestjs/config';
-import { signPaperCode } from '../../common/utils/ticket-token.util';
+import { paperReferenceOf, signPaperCode } from '../../common/utils/ticket-token.util';
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { InvoiceLedgerService } from '../../common/services/invoice-ledger.service';
@@ -366,7 +366,7 @@ export class InvoicesService {
         : serviceHasStay(booking.serviceType) ? (roomType ? ROOM_LABELS[roomType] : 'يُحدد لاحقًا') : 'لا يوجد سكن',
       branchName: booking.branch?.name ?? null,
       // Only where it can board anyone. Everything else prints the plain reference, which only finds the booking.
-      boardingCode: booking.source === 'BRANCH' && booking.status !== 'CANCELLED' ? signPaperCode(booking.bookingReference, this.config.getOrThrow('TICKET_SIGNING_SECRET')) : null,
+      boardingCode: booking.source === 'BRANCH' && booking.status !== 'CANCELLED' ? signPaperCode(paperReferenceOf(booking), this.config.getOrThrow('TICKET_SIGNING_SECRET')) : null,
       // How the booking's price was reached, so two bookings of the same trip at different prices can be told apart.
       breakdown: {
         transport: sar(halalas(booking.subtotal) - halalas(booking.housingAmount)),

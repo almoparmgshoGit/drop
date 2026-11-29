@@ -20,7 +20,7 @@ import { returningBookingIds } from '../../common/utils/linked-seats.util';
 import { paymentFigures } from '../../common/utils/payment.util';
 import { TICKET_BOARDING_TRIP_SELECT, ticketBoarding } from '../../common/utils/ticket-boarding.util';
 import { inTravelOrder } from '../../common/utils/trip-route.util';
-import { signPaperCode, verifyPaperCode, verifyTicketToken } from '../../common/utils/ticket-token.util';
+import { paperReferenceOf, signPaperCode, verifyPaperCode, verifyTicketToken } from '../../common/utils/ticket-token.util';
 import { PROFILE_ACCOUNT_SELECT, PROFILE_PASSENGER_SELECT, passengerProfiles } from '../../common/utils/passenger-profile.util';
 
 interface Actor {
@@ -168,7 +168,7 @@ const OFFLINE_TICKET_SELECT = {
   returnBoardedAt: true,
   returnBoardedOffline: true,
   passenger: { select: { fullName: true, seatNumber: true } },
-  booking: { select: { bookingReference: true, source: true, boardingPointName: true, boardingPointTime: true, ...RIDE_STATE_SELECT } },
+  booking: { select: { bookingReference: true, groupReference: true, source: true, boardingPointName: true, boardingPointTime: true, ...RIDE_STATE_SELECT } },
 } satisfies Prisma.TicketSelect;
 
 @Injectable()
@@ -731,11 +731,15 @@ export class TicketsService {
     await this.assertAssigned(actor, tripId);
     const reference = verifyPaperCode(code, this.config.getOrThrow('TICKET_SIGNING_SECRET'));
     if (!reference) return { result: 'INVALID' };
-    // Tickets from the app board with their own signed code only.
-    const booking = await this.prisma.booking.findFirst({
-      where: { bookingReference: reference, source: 'BRANCH' },
-      select: { tickets: { select: { ticketNumber: true, status: true }, orderBy: { ticketNumber: 'asc' } } },
+    // Tickets from the app board with their own signed code only. The code names the journey (its outbound and return
+    // bookings) or, printed before that, one booking: the booking of this journey on the trip being boarded is the one
+    // that boards; if none is on this trip, the first answers (another trip, or riding back on its outbound).
+    const legs = await this.prisma.booking.findMany({
+      where: { source: 'BRANCH', OR: [{ groupReference: reference }, { bookingReference: reference }] },
+      orderBy: { createdAt: 'asc' },
+      select: { tripId: true, tickets: { select: { ticketNumber: true, status: true }, orderBy: { ticketNumber: 'asc' } } },
     });
+    const booking = legs.find((leg) => leg.tripId === tripId) ?? legs[0];
     if (!booking?.tickets.length) return { result: 'INVALID' };
 
     let boarded: { result: ScanResult; ticket?: any } | null = null;
@@ -816,7 +820,9 @@ export class TicketsService {
         remaining: paymentFigures(ticket.booking.payment, ticket.booking.collections).remaining / 100,
         tokenHash: offlineHash(ticket.signedToken),
         // One printed barcode boards everyone on a branch ticket.
-        paperHash: ticket.booking.source === 'BRANCH' ? offlineHash(signPaperCode(ticket.booking.bookingReference, secret)) : null,
+        paperHash: ticket.booking.source === 'BRANCH' ? offlineHash(signPaperCode(paperReferenceOf(ticket.booking), secret)) : null,
+        // The code printed before a journey shared one, still accepted offline.
+        paperHashLegacy: ticket.booking.source === 'BRANCH' && ticket.booking.groupReference ? offlineHash(signPaperCode(ticket.booking.bookingReference, secret)) : null,
       };
     };
 
