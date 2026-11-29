@@ -1091,6 +1091,25 @@ model BusOfficePayment {
   @@index([officeId, month])
 }
 
+/// A payment to a hotel against the month its stays checked in (كشف حساب الفنادق). Voided payments stay as history.
+model HotelPayment {
+  id          String    @id @default(uuid())
+  hotelId     String
+  hotel       Hotel     @relation(fields: [hotelId], references: [id], onDelete: Restrict)
+  month       String
+  amount      Decimal   @db.Decimal(10, 2)
+  method      String
+  reference   String?
+  notes       String?
+  paidAt      DateTime  @db.Date
+  createdById String?
+  voidedAt    DateTime?
+  voidReason  String?
+  createdAt   DateTime  @default(now())
+
+  @@index([hotelId, month])
+}
+
 /// Kept off Trip so these costs cannot reach the customer-facing trip responses.
 model TripBusCost {
   tripId            String   @id
@@ -1596,6 +1615,7 @@ model Hotel {
   ratings               HotelRating[]
   /// Room card designs made for this hotel only; without an active one the general design is used.
   roomCardTemplates     RoomCardTemplate[]
+  payments              HotelPayment[]
   /// The automatic rooming's options last used for this hotel, so every employee opens with them.
   roomingOptions        Json?
 }

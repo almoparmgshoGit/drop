@@ -17,6 +17,8 @@ import {
   CrewAssignRoomDto,
   HotelsOverviewQuery,
   HotelStatementQuery,
+  CreateHotelPaymentDto,
+  VoidHotelPaymentDto,
   ResolveHotelComplaintDto,
   UpdateHotelDto,
   UpdateRoomingProfileDto,
@@ -64,6 +66,20 @@ class HotelsController {
   @ApiOperation({ summary: 'Occupied rooms of ended trips across hotels, filtered by hotel, city, trip and check-in days' })
   accountStatement(@Query() query: HotelStatementQuery) {
     return this.hotels.accountStatement(query);
+  }
+
+  @Post('payments/:paymentId/void')
+  @RequirePermission('hotels.accounts')
+  @ApiOperation({ summary: 'Void a payment to a hotel; it stays on the statement as history' })
+  voidPayment(@Param('paymentId') paymentId: string, @Body() dto: VoidHotelPaymentDto) {
+    return this.hotels.voidHotelPayment(paymentId, dto.reason);
+  }
+
+  @Post(':id/payments')
+  @RequirePermission('hotels.accounts')
+  @ApiOperation({ summary: "Record a payment against a hotel's check-in month" })
+  addPayment(@Req() req, @Param('id') id: string, @Body() dto: CreateHotelPaymentDto) {
+    return this.hotels.addHotelPayment(req.user.userId, id, dto);
   }
 
   @Get(':id/statement')

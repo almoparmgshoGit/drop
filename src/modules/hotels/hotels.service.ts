@@ -27,6 +27,7 @@ import {
   UpdateHotelBookingDto,
   CreateHotelComplaintDto,
   CreateHotelDto,
+  CreateHotelPaymentDto,
   CreateRoomBlockDto,
   CreateTravelerComplaintDto,
   UpdateHotelDto,
@@ -41,6 +42,8 @@ export const ROOM_PLACEHOLDER = 'غرفة';
 const placeholderNumber = (seq: number) => `${ROOM_PLACEHOLDER} ${seq}`;
 
 /** What the hotel shows customers, its services and photos, which every staff view of a hotel carries for its edit form. */
+type StatementFilters = { month?: string; from?: string; to?: string; hotel?: string; city?: string; trip?: string; scope?: 'ended' | 'all' };
+
 const HOTEL_PROFILE = { services: SERVICE_SELECT, images: GALLERY_SELECT } as const;
 
 const TX_OPTIONS = { maxWait: 10_000, timeout: 30_000 };
@@ -56,6 +59,16 @@ const ageOn = (birthDate: Date | null, on: Date) => {
   return beforeBirthday ? years - 1 : years;
 };
 const DAY_MS = 24 * 60 * 60 * 1000;
+/** Every YYYY-MM from first to last, both included. */
+const monthsBetween = (first: string, last: string) => {
+  const [year, month] = first.split('-').map(Number);
+  const months: string[] = [];
+  for (let index = 0; ; index += 1) {
+    const key = new Date(Date.UTC(year, month - 1 + index, 1)).toISOString().slice(0, 7);
+    if (key > last) return months;
+    months.push(key);
+  }
+};
 const RIYADH_OFFSET_MS = 3 * 60 * 60 * 1000;
 const DEFAULT_ROOM_CAPACITY = 4;
 export const HOUSED_STATUSES: BookingStatus[] = ['CONFIRMED', 'BOARDED', 'PENDING_CANCELLATION_REVIEW'];
@@ -540,10 +553,82 @@ export class HotelsService {
   }
 
   /**
-   * The hotels' statement (كشف حساب الفنادق): the occupied rooms of each stay checking in between from and to, by
-   * default only once its trip has ended (trip completed or check-out day reached), narrowed by hotel, city and trip.
+   * The hotels' statement (كشف حساب الفنادق). With one hotel chosen it also lists the payments recorded against each
+   * month the period touches, and that month's own due, paid and remaining, which a new payment is checked against.
    */
-  async accountStatement(query: { month?: string; from?: string; to?: string; hotel?: string; city?: string; trip?: string; scope?: 'ended' | 'all' } = {}) {
+  async accountStatement(query: StatementFilters = {}) {
+    const statement = await this.buildStatement(query);
+    if (!statement.hotel) return { ...statement, monthly: [], payments: [] };
+    const hotelId = statement.hotel.id;
+    const months = monthsBetween(statement.from.slice(0, 7), statement.to.slice(0, 7));
+    const [dues, payments] = await Promise.all([
+      Promise.all(months.map((month) => this.hotelMonthDue(hotelId, month))),
+      this.prisma.hotelPayment.findMany({ where: { hotelId, month: { in: months } }, orderBy: [{ paidAt: 'asc' }, { createdAt: 'asc' }] }),
+    ]);
+    const monthly = months.map((month, index) => {
+      const paid = payments.filter((p) => p.month === month && !p.voidedAt).reduce((sum, p) => sum + halalas(p.amount), 0);
+      return { month, due: dues[index] / 100, paid: paid / 100, remaining: (dues[index] - paid) / 100 };
+    });
+    const paid = monthly.reduce((sum, m) => sum + m.paid, 0);
+    const remaining = monthly.reduce((sum, m) => sum + m.remaining, 0);
+    return {
+      ...statement,
+      monthly,
+      payments: payments.map((p) => ({ ...p, amount: money(p.amount) })),
+      summary: { ...statement.summary, paid: Math.round(paid * 100) / 100, remaining: Math.round(remaining * 100) / 100 },
+    };
+  }
+
+  /**
+   * What a hotel is owed for a check-in month, in halalas: the ended stays' room bills and extras less what the trip
+   * accounts prepaid. Recorded payments come off this.
+   */
+  private async hotelMonthDue(hotelId: string, month: string) {
+    const { summary } = await this.buildStatement({ hotel: hotelId, month, scope: 'ended' });
+    return Math.round(summary.balance * 100);
+  }
+
+  async addHotelPayment(actorId: string, hotelId: string, dto: CreateHotelPaymentDto) {
+    const paidAt = new Date(`${dto.paidAt}T00:00:00.000Z`);
+    if (paidAt.toISOString().slice(0, 10) !== dto.paidAt) throw new BadRequestException('تاريخ السداد غير صحيح');
+    return this.prisma.$transaction(async (tx) => {
+      // One payment per hotel at a time, so two employees cannot both settle the same balance.
+      const [hotel] = await tx.$queryRaw<{ id: string }[]>`SELECT "id" FROM "Hotel" WHERE "id" = ${hotelId} FOR UPDATE`;
+      if (!hotel) throw new NotFoundException('الفندق غير موجود');
+      const [due, active] = await Promise.all([
+        this.hotelMonthDue(hotelId, dto.month),
+        tx.hotelPayment.findMany({ where: { hotelId, month: dto.month, voidedAt: null }, select: { amount: true } }),
+      ]);
+      const paid = active.reduce((sum, p) => sum + halalas(p.amount), 0);
+      if (halalas(dto.amount) > due - paid) {
+        throw new ConflictException(`المبلغ يتجاوز المتبقي لهذا الشهر (${Math.max(0, due - paid) / 100} ر.س)`);
+      }
+      return tx.hotelPayment.create({
+        data: {
+          hotelId,
+          month: dto.month,
+          amount: dto.amount,
+          method: dto.method,
+          paidAt,
+          reference: dto.reference || null,
+          notes: dto.notes || null,
+          createdById: actorId,
+        },
+      });
+    }, TX_OPTIONS);
+  }
+
+  async voidHotelPayment(id: string, reason: string) {
+    const { count } = await this.prisma.hotelPayment.updateMany({ where: { id, voidedAt: null }, data: { voidedAt: new Date(), voidReason: reason } });
+    if (count === 0) throw new ConflictException('السداد غير موجود أو ملغى مسبقًا');
+    return { success: true };
+  }
+
+  /**
+   * The statement itself: the occupied rooms of each stay checking in between from and to, by default only once its
+   * trip has ended (trip completed or check-out day reached), narrowed by hotel, city and trip.
+   */
+  private async buildStatement(query: StatementFilters = {}) {
     const hotelId = query.hotel?.trim() || undefined;
     const city = query.city?.trim() || undefined;
     const tripFilter = query.trip?.trim() || undefined;

@@ -573,10 +573,11 @@ export class PackagesService {
   }
 
   /**
-   * Puts on a repeating fixed package the trips leaving on its repeat days, each with its way back, the way its latest
-   * departure is set up: the same route, the outbound nearest its hour, its own return (R twin) or the one the same number
-   * of days later nearest its hour, and the same nights. A day that already has a departure of the package is left as it is,
-   * and so is a trip the office took off by hand, one with bookings, another bus of a trip, or one outside the package's dates.
+   * Puts on a repeating fixed package, on each of its repeat days, the trips that keep its latest departure's schedule, not
+   * its trip numbers: the outbound on the same route leaving at the same hour, and the way back leaving the same number of
+   * days later at the same hour as that departure's return, with the same nights. A day with no trip at that hour is left
+   * out, and so is a day that already has a departure of the package, a trip the office took off by hand, one with
+   * bookings, another bus of a trip, or one outside the package's dates.
    */
   async applyRepeat(packageId: string, now = new Date()) {
     const pkg = await this.prisma.package.findUnique({
@@ -622,7 +623,7 @@ export class PackagesService {
       }),
       this.prisma.trip.findMany({
         where: { ...open, departureTime: { gt: now }, origin: { equals: back.origin.trim(), mode: 'insensitive' }, destination: { equals: back.destination.trim(), mode: 'insensitive' } },
-        select: { ...REPEAT_TRIP_SELECT, reverseOfTripId: true },
+        select: REPEAT_TRIP_SELECT,
         orderBy: { departureTime: 'asc' },
       }),
     ]);
@@ -632,16 +633,27 @@ export class PackagesService {
       if (skip.has(trip.id) || taken.has(day) || !repeatHitsDay(rule, day) || packageWindowProblem(pkg, trip.departureTime)) continue;
       byDay.set(day, [...(byDay.get(day) ?? []), trip]);
     }
+    // The schedule, not the trip number: the outbound leaves at the template's hour, and its way back the same number of
+    // days later at the template return's hour.
+    const outboundMinute = riyadhMinutes(template.departureTime);
+    const backMinute = riyadhMinutes(back.departureTime);
+    const usedReturns = new Set<string>();
     for (const [day, candidates] of byDay) {
-      const outbound = nearestTime(candidates, template.departureTime);
-      const after = returns.filter((trip) => trip.departureTime > outbound.arrivalTime);
-      const twin = after.find((trip) => trip.reverseOfTripId === outbound.id || trip.tripCode === returnTwinCode(outbound.tripCode));
-      const sameGap = after.filter((trip) => dayNumber(riyadhDate(trip.departureTime)) - dayNumber(day) === gapDays);
-      const inbound = twin ?? (sameGap.length ? nearestTime(sameGap, back.departureTime) : null);
+      const outbound = candidates.find((trip) => riyadhMinutes(trip.departureTime) === outboundMinute);
+      if (!outbound) continue; // No trip at that hour that day: nothing to repeat.
+      const inbound = returns.find(
+        (trip) =>
+          !usedReturns.has(trip.id) &&
+          !skip.has(trip.id) &&
+          trip.departureTime > outbound.arrivalTime &&
+          dayNumber(riyadhDate(trip.departureTime)) - dayNumber(day) === gapDays &&
+          riyadhMinutes(trip.departureTime) === backMinute,
+      );
       if (!inbound) {
-        result.failed.push({ tripCode: outbound.tripCode, reason: 'لا توجد رحلة عودة مناسبة لها' });
+        result.failed.push({ tripCode: outbound.tripCode, reason: `لا توجد رحلة عودة يوم ${riyadhDayAfter(day, gapDays)} الساعة ${clock(backMinute)}` });
         continue;
       }
+      usedReturns.add(inbound.id);
       try {
         await this.setDeparture(pkg.id, { outboundTripId: outbound.id, returnTripId: inbound.id, ...(nights !== undefined && { nights }) });
         result.assigned.push(outbound.tripCode);
@@ -664,14 +676,11 @@ const riyadhMinutes = (date: Date) => {
   return shifted.getUTCHours() * 60 + shifted.getUTCMinutes();
 };
 
-/** The trip leaving at the time of day nearest the example's. */
-const nearestTime = <T extends { departureTime: Date }>(trips: T[], example: Date) =>
-  trips.reduce((best, trip) =>
-    Math.abs(riyadhMinutes(trip.departureTime) - riyadhMinutes(example)) < Math.abs(riyadhMinutes(best.departureTime) - riyadhMinutes(example)) ? trip : best,
-  );
+/** HH:MM of minutes past midnight. */
+const clock = (minutes: number) => `${String(Math.floor(minutes / 60)).padStart(2, '0')}:${String(minutes % 60).padStart(2, '0')}`;
 
-/** The number a trip's way back carries: D007-12/2026 comes back on R007-12/2026. */
-const returnTwinCode = (tripCode: string) => (/^D\d/.test(tripCode) ? `R${tripCode.slice(1)}` : `${tripCode}-R`);
+/** The YYYY-MM-DD day a number of days after another. */
+const riyadhDayAfter = (day: string, days: number) => new Date((dayNumber(day) + days) * DAY_MS).toISOString().slice(0, 10);
 
 const ADMIN_DEPARTURE_SELECT = {
   id: true,

@@ -64,6 +64,7 @@ export const PERMISSION_GROUPS = [
       { key: 'hotels.view', label: 'عرض الفنادق والتسكين والشكاوى' },
       { key: 'hotels.book', label: 'حجز الغرف وتسكين الركاب وتسجيل الشكاوى' },
       { key: 'hotels.rates', label: 'عرض أسعار التعاقد والتكاليف' },
+      { key: 'hotels.accounts', label: 'تسجيل سداد مستحقات الفنادق وإلغاؤه' },
       { key: 'hotels.manage', label: 'إضافة الفنادق وتعديلها وإلغاء حجوزاتها وإغلاق الشكاوى وإخراج الغرف من الخدمة' },
       { key: 'hotels.delete', label: 'حذف الفنادق نهائيًا' },
     ],

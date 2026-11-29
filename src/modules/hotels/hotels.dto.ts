@@ -646,3 +646,41 @@ export class HotelStatementQuery extends HotelsOverviewQuery {
   @IsIn(['ended', 'all'])
   scope?: 'ended' | 'all';
 }
+
+export const HOTEL_PAYMENT_METHODS = ['CASH', 'TRANSFER', 'CHEQUE'] as const;
+
+/** A payment to a hotel against one check-in month of its statement. */
+export class CreateHotelPaymentDto {
+  @Matches(/^\d{4}-(0[1-9]|1[0-2])$/, { message: 'صيغة الشهر غير صحيحة' })
+  month: string;
+
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0.01, { message: 'المبلغ يجب أن يكون أكبر من صفر' })
+  @Max(10000000)
+  amount: number;
+
+  @IsIn(HOTEL_PAYMENT_METHODS)
+  method: string;
+
+  @Matches(/^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/, { message: 'صيغة تاريخ السداد غير صحيحة' })
+  paidAt: string;
+
+  @IsOptional()
+  @trimmed()
+  @IsString()
+  @MaxLength(60)
+  reference?: string;
+
+  @IsOptional()
+  @trimmed()
+  @IsString()
+  @MaxLength(300)
+  notes?: string;
+}
+
+export class VoidHotelPaymentDto {
+  @trimmed()
+  @IsString()
+  @Length(3, 300, { message: 'سبب الإلغاء إلزامي' })
+  reason: string;
+}
