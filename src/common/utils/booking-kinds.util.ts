@@ -49,6 +49,14 @@ export const serviceHasStay = (serviceType: string | null | undefined) => HOTEL_
 export const serviceHasVisits = (serviceType: string | null | undefined) => VISIT_SERVICES.includes(serviceType as BookingServiceType);
 
 /**
+ * Whether a booking was sold as a package: a fixed package, or one the customer built, or the counter's package sold without
+ * its stay. The kinds named PACKAGE_* with a stay are any journey with a stay, transport + stay included, so they alone
+ * do not make a package.
+ */
+export const isPackageBooking = (booking: { kind?: string | null; packageId?: string | null; customPackageId?: string | null }) =>
+  !!booking.packageId || !!booking.customPackageId || booking.kind === 'PACKAGE_ROUND_NO_STAY';
+
+/**
  * The one label for a booking's type, built from what is stored on the booking, so the bookings list, the booking's
  * page, the manifest, the invoice and the app all say the same thing: "نقل مع سكن · ذهاب فقط", with "باقة ·" before a package.
  * A ذهاب فقط on a round trip stays ذهاب فقط: it does not ride back (see ridesBack in linked-seats.util).
@@ -56,11 +64,13 @@ export const serviceHasVisits = (serviceType: string | null | undefined) => VISI
 export function bookingTypeLabel(booking: {
   serviceType?: BookingServiceType | string | null;
   kind?: BookingKind | string | null;
+  packageId?: string | null;
+  customPackageId?: string | null;
   // Any trip the caller selected; only its direction is read, and a caller without one gets the kind's own words.
   trip?: { direction?: string | null; [field: string]: unknown } | null;
 }) {
   const service = BOOKING_SERVICE_LABELS[(booking.serviceType ?? 'TRANSPORT_ONLY') as BookingServiceType] ?? BOOKING_SERVICE_LABELS.TRANSPORT_ONLY;
   const kind = booking.kind as BookingKind | null | undefined;
   const direction = kind ? BOOKING_KIND_DIRECTIONS[kind] : null;
-  return [kind?.startsWith('PACKAGE_') ? 'باقة' : null, service, direction].filter(Boolean).join(' · ');
+  return [isPackageBooking(booking) ? 'باقة' : null, service, direction].filter(Boolean).join(' · ');
 }

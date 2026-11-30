@@ -363,7 +363,7 @@ export class SettlementService {
 
     const [sessions, lastClosed, openCustodies, lastSettled, run, staff, unprofiled, bankWaiting, remittanceWaiting, unremittedHere, fixedCount, online] = await Promise.all([
       this.prisma.cashSession.findMany({ where: { businessDate: days }, select: { branchId: true, status: true, businessDate: true } }),
-      Promise.all(branches.map((branch) => this.prisma.cashSession.findFirst({ where: { branchId: branch.id, status: 'CLOSED', businessDate: { lte: days.lte } }, orderBy: { businessDate: 'desc' }, select: { businessDate: true, difference: true, closeNote: true } }).then((row) => ({ branch, row })))),
+      Promise.all(branches.map((branch) => this.prisma.cashSession.findFirst({ where: { branchId: branch.id, kind: 'MAIN', status: 'CLOSED', businessDate: { lte: days.lte } }, orderBy: { businessDate: 'desc' }, select: { businessDate: true, difference: true, closeNote: true } }).then((row) => ({ branch, row })))),
       this.prisma.custody.findMany({ where: { status: 'OPEN', issuedAt: { lt: range.lt } }, select: { number: true } }),
       this.prisma.custody.findFirst({ where: { status: 'SETTLED', settledAt: range }, orderBy: { settledAt: 'desc' }, select: { number: true } }),
       this.prisma.payrollRun.findUnique({ where: { month }, select: { status: true } }),

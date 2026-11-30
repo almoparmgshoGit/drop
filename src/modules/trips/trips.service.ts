@@ -49,6 +49,7 @@ import { approvedLeaveWhere, crewClashResources, scheduleOverlapWhere } from '..
 import { oneBusPerConvoy } from '../../common/utils/convoy.util';
 import { linkedReturnWhere, returnTwinCode } from '../../common/utils/linked-return.util';
 import { APP_SALES_STATUS_UPDATES, AppSalesTrip, appOpenPoints, appSellingWindowWhere, appStillSells, hasSetOff } from '../../common/utils/app-boarding.util';
+import { inTravelOrder, minutesAfterDeparture } from '../../common/utils/trip-route.util';
 
 const DEFAULT_TRIP_DURATION_MS = 8 * 60 * 60 * 1000;
 const COMPLETION_SWEEP_MS = 5 * 60 * 1000;
@@ -226,6 +227,35 @@ function withAppOpenPoints<T extends AppSalesTrip>(trip: T, now = Date.now()) {
   return { ...rest, boardingPoints: open, isEnRoute, isBookingClosed: isEnRoute && open.length === 0 };
 }
 
+type AreaPoint = { time: string; area?: string | null };
+const pointArea = (point: AreaPoint) => point.area?.trim() || null;
+
+/**
+ * A bus may pick up from more than one departure area on its way to the same destination. Seen from the city the customer
+ * searched from, the trip shows that area's gathering points only, and from an extra area it leaves from that area, at
+ * its first point's time. With nothing searched, or a city the trip does not stop in, the trip is left as it is.
+ */
+export function forDepartureArea<T extends { origin: string; departureTime: Date; boardingPoints: AreaPoint[]; isEnRoute?: boolean }>(trip: T, from?: string) {
+  const wanted = from?.trim().toLowerCase();
+  if (!wanted || !trip.boardingPoints.some(pointArea)) return trip;
+  const closed = (points: AreaPoint[]) => (trip.isEnRoute === undefined ? {} : { isBookingClosed: trip.isEnRoute && points.length === 0 });
+  if (trip.origin.toLowerCase().includes(wanted)) {
+    const own = trip.boardingPoints.filter((point) => !pointArea(point));
+    return { ...trip, boardingPoints: own, ...closed(own) };
+  }
+  const area = trip.boardingPoints.map(pointArea).find((name) => name?.toLowerCase().includes(wanted));
+  if (!area) return trip;
+  const points = trip.boardingPoints.filter((point) => pointArea(point) === area);
+  const first = inTravelOrder(points)[0];
+  const departureTime = first ? new Date(trip.departureTime.getTime() + minutesAfterDeparture(first.time, trip.departureTime) * 60_000) : trip.departureTime;
+  // The customer's road starts at their area: the stops before it, and the area's own stop, are not on it.
+  const stops = (trip as { itineraryStops?: { title: string; sortOrder?: number }[] }).itineraryStops;
+  const sorted = stops ? [...stops].sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0)) : undefined;
+  const at = sorted?.findIndex((stop) => stop.title.trim() === area) ?? -1;
+  const itinerary = sorted && at >= 0 ? { itineraryStops: sorted.slice(at + 1) } : {};
+  return { ...trip, origin: area, mainOrigin: trip.origin, departureArea: area, departureStation: null, departureTime, boardingPoints: points, ...itinerary, ...closed(points) };
+}
+
 type PricedTrip = HousingTerms & {
   price: Prisma.Decimal;
   bookingType: string;
@@ -291,24 +321,28 @@ const reachesDestinationAt = (trip: OutboundTimes) =>
 const sameMembers = (a: string[], b: string[]) => a.length === b.length && a.every((id) => b.includes(id));
 
 /**
- * Transport alone is sold on every trip whose stay can be left out: plain transport, and trips with a hotel that are not part of a
- * package and price the stay on top of the seat. A seat that already includes the stay has no price without it. Any other type matches itself.
+ * Transport alone is sold on every trip whose stay can be left out: plain transport, and trips with a hotel that price the stay
+ * on top of the seat. A seat that already includes the stay has no price without it. Any other type matches itself. A trip on a
+ * fixed package is found here too: outside the packages tab it sells as an ordinary trip, as if it were on no package.
  */
-const SEAT_SELLS_ALONE: Prisma.TripWhereInput = { OR: [{ bookingType: 'TRANSPORT_ONLY' }, { bookingType: 'WITH_HOTEL', packageId: null, housingPriceMode: { not: 'INCLUDED_IN_BASE' } }] };
+const SEAT_SELLS_ALONE: Prisma.TripWhereInput = { OR: [{ bookingType: 'TRANSPORT_ONLY' }, { bookingType: 'WITH_HOTEL', housingPriceMode: { not: 'INCLUDED_IN_BASE' } }] };
 
 export const bookingTypeWhere = (bookingType: string): Prisma.TripWhereInput =>
   bookingType === 'TRANSPORT_ONLY'
     ? SEAT_SELLS_ALONE
     : // The app's transport + stay: any seat sold alone, to which the customer adds a hotel, and a trip whose price includes its own.
       bookingType === 'WITH_STAY'
-      ? { OR: [SEAT_SELLS_ALONE, { bookingType: 'WITH_HOTEL', packageId: null, housingPriceMode: 'INCLUDED_IN_BASE' }] }
-      : // The app's transport + stay tab books a trip and its stay directly; a package's trips are booked from the packages tab.
-      bookingType === 'WITH_HOTEL'
-      ? { bookingType, packageId: null }
+      ? { OR: [SEAT_SELLS_ALONE, { bookingType: 'WITH_HOTEL', housingPriceMode: 'INCLUDED_IN_BASE' }] }
       : { bookingType };
 
-/** A package's trips go on sale with it: while the package is a draft or archived, its trips stay out of the app. */
-const ON_SALE_PACKAGE: Prisma.TripWhereInput = { OR: [{ packageId: null }, { package: { status: 'PUBLISHED' } }] };
+/** Sold as a package, a trip goes on sale with it: while the package is a draft or archived, the packages tab leaves it out. */
+const ON_SALE_PACKAGE: Prisma.TripWhereInput = { package: { status: 'PUBLISHED' } };
+
+/**
+ * A trip as the app sells it outside the packages tab: an ordinary trip at its own type and price, even when it is on a
+ * fixed package, so the package's price and stay are left out of it.
+ */
+const asOrdinaryTrip = <T extends { packageId: string | null; package?: unknown }>(trip: T): T => ({ ...trip, packageId: null, package: null });
 
 /** The trips a customer can find and book in the app, narrowed to what they searched for. */
 export function appTripWhere(filters: Pick<TripSearchFilters, 'origin' | 'destination' | 'date'>, { enRoute = false, showClosed = false } = {}): Prisma.TripWhereInput {
@@ -322,19 +356,22 @@ export function appTripWhere(filters: Pick<TripSearchFilters, 'origin' | 'destin
     salesClosedAt: null,
     ...(!enRoute && { liveStatus: 'NOT_STARTED', departureTime: { gt: now } }),
     AND: [
-      ON_SALE_PACKAGE,
       bookingOpenedWhere(now),
       ...(enRoute
         ? [
             showClosed
               ? // The search also shows a trip whose bus has left every point, marked closed, until it arrives.
-                { OR: [appSellingWindowWhere(now), { packageId: null, liveStatus: { in: ['AT_POINT', 'ON_ROAD', 'STOPPED'] as TripLiveStatus[] }, arrivalTime: { gt: now } }] }
+                { OR: [appSellingWindowWhere(now), { liveStatus: { in: ['AT_POINT', 'ON_ROAD', 'STOPPED'] as TripLiveStatus[] }, arrivalTime: { gt: now } }] }
               : appSellingWindowWhere(now),
           ]
         : []),
     ],
   };
-  if (filters.origin) where.origin = { contains: filters.origin, mode: 'insensitive' };
+  // A bus picking up from extra departure areas is found from any of them as well as from its own origin.
+  if (filters.origin) {
+    const from = { contains: filters.origin, mode: 'insensitive' } as const;
+    (where.AND as Prisma.TripWhereInput[]).push({ OR: [{ origin: from }, { boardingPoints: { some: { area: from } } }] });
+  }
   if (filters.destination) where.destination = { contains: filters.destination, mode: 'insensitive' };
   if (filters.date) {
     const range = riyadhDayRange(filters.date);
@@ -1125,7 +1162,7 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
         seats: { createMany: { data: seatNumbers.map((seatNumber) => ({ seatNumber })) } },
         images: { create: source.images.map(({ url }) => ({ url })) },
         // Clock times keep their distance from the departure, so a copy at another hour gathers at the matching hour.
-        boardingPoints: { create: source.boardingPoints.map(({ name, time, address, lat, lng }) => ({ name, time: shiftClock(time, source.departureTime, departure), address, lat, lng })) },
+        boardingPoints: { create: source.boardingPoints.map(({ name, time, address, lat, lng, area }) => ({ name, time: shiftClock(time, source.departureTime, departure), address, lat, lng, area })) },
         itineraryStops: {
           create: source.itineraryStops.map(({ title, time, desc, kind, sortOrder }) => ({ title, time: shiftClock(time, source.departureTime, departure), desc, kind, sortOrder })),
         },
@@ -1222,22 +1259,25 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
     const where = appTripWhere(filters, { enRoute: !filters.packageId, showClosed: !filters.packageId });
     if (filters.busType) where.busType = filters.busType;
     if (filters.bookingType) (where.AND as Prisma.TripWhereInput[]).push(bookingTypeWhere(filters.bookingType));
-    if (filters.packageId) where.packageId = filters.packageId;
+    if (filters.packageId) {
+      where.packageId = filters.packageId;
+      (where.AND as Prisma.TripWhereInput[]).push(ON_SALE_PACKAGE);
+    }
 
     const now = Date.now();
-    const trips = (
-      await this.prisma.trip.findMany({
-        where,
-        orderBy: { departureTime: 'asc' },
-        take: 100,
-        include: { ...PUBLIC_TRIP_INCLUDE, statusUpdates: APP_SALES_STATUS_UPDATES },
-      })
-    ).filter((trip) => !trip.packageId || trip.liveStatus === 'NOT_STARTED');
+    const found = await this.prisma.trip.findMany({
+      where,
+      orderBy: { departureTime: 'asc' },
+      take: 100,
+      include: { ...PUBLIC_TRIP_INCLUDE, statusUpdates: APP_SALES_STATUS_UPDATES },
+    });
+    // Asked for a package, its trips as the package sells them; otherwise every trip, one on a package too, as an ordinary trip.
+    const trips = filters.packageId ? found.filter((trip) => trip.liveStatus === 'NOT_STARTED') : found.map(asOrdinaryTrip);
     // With transport + stay, a seat sold alone is priced alone and the customer adds a hotel; a trip including its stay keeps its offer.
     const seatAlone = (trip: { housingPriceMode: string }) =>
       filters.bookingType === 'TRANSPORT_ONLY' || (filters.bookingType === 'WITH_STAY' && trip.housingPriceMode !== 'INCLUDED_IN_BASE');
     const shown = oneBusPerConvoy(trips);
-    if (!filters.pairedReturn) return shown.map((trip) => toPublicTrip(withSeatPrice(withAppOpenPoints(trip, now), seatAlone(trip))));
+    if (!filters.pairedReturn) return shown.map((trip) => toPublicTrip(forDepartureArea(withSeatPrice(withAppOpenPoints(trip, now), seatAlone(trip)), filters.origin)));
 
     // A round trip on transport comes back on the trip linked to its outbound (D001 → R001), never on a day the customer picks:
     // each outbound carries that trip back, and one without a trip back on sale is left to the one-way search.
@@ -1247,7 +1287,7 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
           where: {
             AND: [
               appTripWhere({ origin: trip.destination, destination: trip.origin }),
-              { packageId: null, departureTime: { gt: trip.departureTime } },
+              { departureTime: { gt: trip.departureTime } },
               ...(filters.bookingType ? [bookingTypeWhere(filters.bookingType)] : []),
               linkedReturnWhere(trip),
             ],
@@ -1256,14 +1296,14 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
           include: { ...PUBLIC_TRIP_INCLUDE, statusUpdates: APP_SALES_STATUS_UPDATES },
         });
         // The buses of one convoy are sold in order, as in any search; the first convoy found is the trip back.
-        const back = oneBusPerConvoy(backs).find((row) => (row.convoyLeadId ?? row.id) === (backs[0]?.convoyLeadId ?? backs[0]?.id));
+        const back = oneBusPerConvoy(backs.map(asOrdinaryTrip)).find((row) => (row.convoyLeadId ?? row.id) === (backs[0]?.convoyLeadId ?? backs[0]?.id));
         return back ? { trip, back } : null;
       }),
     );
     return paired
       .filter((row) => row !== null)
       .map(({ trip, back }) => ({
-        ...toPublicTrip(withSeatPrice(withAppOpenPoints(trip, now), seatAlone(trip))),
+        ...toPublicTrip(forDepartureArea(withSeatPrice(withAppOpenPoints(trip, now), seatAlone(trip)), filters.origin)),
         pairedReturn: toPublicTrip(withSeatPrice(withAppOpenPoints(back, now), seatAlone(back))),
       }));
   }
@@ -1284,18 +1324,25 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
           destination: true,
           bookingType: true,
           packageId: true,
+          package: { select: { status: true } },
           housingPriceMode: true,
           liveStatus: true,
           arrivalTime: true,
           currentBoardingPointId: true,
           ...CREW_WINDOW_SELECT,
-          boardingPoints: { select: { id: true, name: true, time: true, lat: true, lng: true } },
+          boardingPoints: { select: { id: true, name: true, time: true, lat: true, lng: true, area: true } },
           statusUpdates: APP_SALES_STATUS_UPDATES,
         },
         orderBy: { departureTime: 'asc' },
         take: 2000,
       })
-    ).filter((trip) => (trip.packageId ? !hasSetOff(trip, now) : appStillSells(trip, now)));
+    );
+    // Every trip sells as an ordinary trip while a point ahead of its bus is open; one on a published package is also on the
+    // packages tab, until its bus sets off.
+    const listed = [
+      ...trips.filter((trip) => appStillSells(trip, now)).map((trip) => ({ trip, isPackage: false })),
+      ...trips.filter((trip) => trip.packageId && trip.package?.status === 'PUBLISHED' && !hasSetOff(trip, now)).map((trip) => ({ trip, isPackage: true })),
+    ];
     // A package the customer builds runs on transport trips, so its route is on the packages tab though no trip belongs to it.
     const customPackages = await this.prisma.package.findMany({
       where: { kind: 'CUSTOM', status: 'PUBLISHED', origin: { not: null }, destination: { not: null }, hotel: { isActive: true } },
@@ -1304,23 +1351,29 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
     const typeCounts = new Map<string, number>();
     const origins = new Map<string, { lat: number; lng: number; points: number }>();
     const routes = new Map<string, { origin: string; destination: string; bookingType: string; isPackage: boolean }>();
-    for (const trip of trips) {
-      // Counted as the tab finds it: a package's hotel trip belongs to the packages tab, not transport + stay.
-      if (!(trip.bookingType === 'WITH_HOTEL' && trip.packageId)) typeCounts.set(trip.bookingType, (typeCounts.get(trip.bookingType) ?? 0) + 1);
-      const place = origins.get(trip.origin) ?? { lat: 0, lng: 0, points: 0 };
-      for (const point of trip.boardingPoints) {
-        if (point.lat === null || point.lng === null) continue;
-        place.lat += point.lat;
-        place.lng += point.lng;
-        place.points += 1;
+    for (const { trip, isPackage } of listed) {
+      // Counted as the tab finds it: the packages tab is not one of the trip types.
+      if (!isPackage) typeCounts.set(trip.bookingType, (typeCounts.get(trip.bookingType) ?? 0) + 1);
+      // A bus picking up from extra departure areas is offered from each of them too, each with its own points.
+      const areas = isPackage ? [] : [...new Set(trip.boardingPoints.map((point) => point.area?.trim()).filter((area): area is string => !!area))];
+      for (const start of [trip.origin, ...areas]) {
+        const place = origins.get(start) ?? { lat: 0, lng: 0, points: 0 };
+        for (const point of trip.boardingPoints) {
+          if (point.lat === null || point.lng === null) continue;
+          if ((start === trip.origin ? !!point.area?.trim() : point.area?.trim() !== start) && areas.length > 0) continue;
+          place.lat += point.lat;
+          place.lng += point.lng;
+          place.points += 1;
+        }
+        origins.set(start, place);
+        routes.set(`${start}|${trip.destination}|${trip.bookingType}|${isPackage}`, { origin: start, destination: trip.destination, bookingType: trip.bookingType, isPackage });
+        // A trip whose stay is added on top of the seat also sells the seat alone, so its route is on the transport tab too,
+        // as the transport search finds it (bookingTypeWhere). One whose stay is in the price is sold with the stay only.
+        if (trip.bookingType === 'WITH_HOTEL' && !isPackage && trip.housingPriceMode !== 'INCLUDED_IN_BASE') {
+          routes.set(`${start}|${trip.destination}|TRANSPORT_ONLY|false`, { origin: start, destination: trip.destination, bookingType: 'TRANSPORT_ONLY', isPackage: false });
+        }
       }
-      origins.set(trip.origin, place);
-      const isPackage = !!trip.packageId;
-      routes.set(`${trip.origin}|${trip.destination}|${trip.bookingType}|${isPackage}`, { origin: trip.origin, destination: trip.destination, bookingType: trip.bookingType, isPackage });
-      // A trip whose stay is added on top of the seat also sells the seat alone, so its route is on the transport tab too,
-      // as the transport search finds it (bookingTypeWhere). One whose stay is in the price is sold with the stay only.
       if (trip.bookingType === 'WITH_HOTEL' && !isPackage && trip.housingPriceMode !== 'INCLUDED_IN_BASE') {
-        routes.set(`${trip.origin}|${trip.destination}|TRANSPORT_ONLY|false`, { origin: trip.origin, destination: trip.destination, bookingType: 'TRANSPORT_ONLY', isPackage: false });
         typeCounts.set('TRANSPORT_ONLY', (typeCounts.get('TRANSPORT_ONLY') ?? 0) + 1);
       }
     }
@@ -1330,7 +1383,7 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
     return {
       // In the order staff know them, and only the ones a customer can book today.
       types: BOOKING_TYPES.filter((type) => typeCounts.has(type)).map((type) => ({ key: type, label: BOOKING_TYPE_LABELS[type] ?? type, trips: typeCounts.get(type) })),
-      hasPackages: trips.some((trip) => trip.packageId) || customPackages.length > 0,
+      hasPackages: listed.some((row) => row.isPackage) || customPackages.length > 0,
       // The centre of a city's gathering points, so the app can tell which city a customer is in; null when none has a map pin.
       origins: [...origins.entries()].map(([name, place]) => ({
         name,
@@ -1486,14 +1539,16 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
     return withoutRentFor(actor, withSeatPrice(trip));
   }
 
-  async getTripById(id: string) {
-    const trip = await this.prisma.trip.findFirst({
-      where: { id, tripStatus: 'PUBLISHED', channelApp: true, liveStatus: { in: ['NOT_STARTED', 'ON_ROAD', 'AT_POINT', 'STOPPED'] }, ...ON_SALE_PACKAGE },
+  /** A trip's page; with packageId, as that fixed package sells it, otherwise as an ordinary trip even when it is on a package. */
+  async getTripById(id: string, from?: string, packageId?: string) {
+    const found = await this.prisma.trip.findFirst({
+      where: { id, tripStatus: 'PUBLISHED', channelApp: true, liveStatus: { in: ['NOT_STARTED', 'ON_ROAD', 'AT_POINT', 'STOPPED'] }, ...(packageId && { packageId, ...ON_SALE_PACKAGE }) },
       include: { ...PUBLIC_TRIP_INCLUDE, statusUpdates: APP_SALES_STATUS_UPDATES },
     });
-    // Under way, the trip is shown with the points ahead of the bus, or marked closed once it has left them all; a package's trips only before it sets off.
-    if (!trip || (trip.liveStatus !== 'NOT_STARTED' && trip.packageId)) throw new NotFoundException('Trip not found');
-    return toPublicTrip(withSeatPrice(withAppOpenPoints(trip)));
+    // Under way, the trip is shown with the points ahead of the bus, or marked closed once it has left them all; as a package only before it sets off.
+    if (!found || (packageId && found.liveStatus !== 'NOT_STARTED')) throw new NotFoundException('Trip not found');
+    const trip = packageId ? found : asOrdinaryTrip(found);
+    return toPublicTrip(forDepartureArea(withSeatPrice(withAppOpenPoints(trip)), from));
   }
 
   private async assertAssignableStaff(db: Prisma.TransactionClient, userIds: string[] = []) {
@@ -1991,7 +2046,7 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
   }
 
   private toBoardingPoint(bp: CreateTripDto['boardingPoints'][number]) {
-    return { name: bp.name, time: bp.time, address: bp.address || '', lat: bp.lat ?? null, lng: bp.lng ?? null };
+    return { name: bp.name, time: bp.time, address: bp.address || '', lat: bp.lat ?? null, lng: bp.lng ?? null, area: bp.area?.trim() || null };
   }
 
   private toItineraryStop(st: CreateTripDto['itineraryStops'][number], sortOrder: number) {

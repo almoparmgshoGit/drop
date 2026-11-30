@@ -3,7 +3,7 @@ import { FilesInterceptor } from '@nestjs/platform-express';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
 import { RequirePermission } from '../../common/decorators/auth.decorators';
-import { CloseSessionDto, IssueCustodyDto, OpenSessionDto, PageQuery, SaveBranchDto, SettleCustodyDto, UpdateBranchDto, VoidCustodyExpenseDto } from './cash.dto';
+import { CloseSessionDto, IssueCustodyDto, OpenCashierBoxDto, OpenSessionDto, PageQuery, SaveBranchDto, SettleCustodyDto, UpdateBranchDto, VoidCustodyExpenseDto } from './cash.dto';
 import { CustodyExpensesService } from './custody-expenses.service';
 import { CashService, MAX_INVOICE_BYTES, MAX_INVOICES, UploadedInvoice } from './cash.service';
 
@@ -63,6 +63,20 @@ export class CashController {
   @ApiOperation({ summary: "Open today's drawer" })
   openSession(@Req() req, @Param('branchId') branchId: string, @Body() dto: OpenSessionDto) {
     return this.cash.openSession(req.user, branchId, dto);
+  }
+
+  @Get('branches/:branchId/cashiers')
+  @RequirePermission('cash.operate')
+  @ApiOperation({ summary: "The branch's booking employees the manager can open a cashier box for" })
+  cashierCandidates(@Req() req, @Param('branchId') branchId: string) {
+    return this.cash.cashierCandidates(req.user, branchId);
+  }
+
+  @Post('branches/:branchId/cashier-boxes')
+  @RequirePermission('cash.operate')
+  @ApiOperation({ summary: "Open a cashier's own box with a float taken out of the main box" })
+  openCashierBox(@Req() req, @Param('branchId') branchId: string, @Body() dto: OpenCashierBoxDto) {
+    return this.cash.openCashierBox(req.user, branchId, dto);
   }
 
   @Post('sessions/:id/close')

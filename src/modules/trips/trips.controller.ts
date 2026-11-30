@@ -220,8 +220,10 @@ export class TripsController {
   @Public()
   @Get(':id')
   @ApiOperation({ summary: 'Get published trip details' })
-  async getTripById(@Param('id') id: string) {
-    return this.tripsService.getTripById(id);
+  async getTripById(@Param('id') id: string, @Query('from') from?: string, @Query('packageId') packageId?: string) {
+    // The city the customer searched from: on a bus picking up from several areas, they see their area's points only.
+    // From the packages tab, the trip as that package sells it; otherwise as an ordinary trip.
+    return this.tripsService.getTripById(id, typeof from === 'string' ? from.slice(0, 100) : undefined, typeof packageId === 'string' && packageId ? packageId.slice(0, 60) : undefined);
   }
 
   @Post()

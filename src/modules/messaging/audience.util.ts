@@ -155,7 +155,7 @@ export function audienceWhere(filters: AudienceFilters, isMarketing: boolean, no
 
   if (filters.bookingTypes?.length) and.push({ OR: filters.bookingTypes.map((type) => BOOKING_TYPE_WHERE[type]) });
   if (filters.housing) and.push({ roomChoice: filters.housing });
-  if (filters.packagesOnly) and.push({ OR: [{ kind: { in: PACKAGE_KINDS } }, { trip: { packageId: { not: null } } }] });
+  if (filters.packagesOnly) and.push({ OR: [{ kind: { in: PACKAGE_KINDS } }, { packageId: { not: null } }] });
   if (filters.payment === 'PAID') and.push({ payment: { status: 'PAID' } });
   if (filters.payment === 'OWING') and.push({ payment: { status: { not: 'PAID' } } });
   if (filters.bookingSources?.length) and.push({ source: { in: filters.bookingSources } });

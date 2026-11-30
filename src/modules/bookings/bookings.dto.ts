@@ -149,6 +149,15 @@ export class QuoteDto {
   @Length(1, 60)
   customPackageId?: string;
 
+  /**
+   * The fixed package being booked, from the packages tab: the first leg is one of its trips and the second its return.
+   * Without it, a trip on a package is booked as an ordinary trip at its own price.
+   */
+  @IsOptional()
+  @IsString()
+  @Length(1, 60)
+  packageId?: string;
+
   /** The home banner the customer started this booking from; its reward applies when the booking qualifies. */
   @IsOptional()
   @IsString()
@@ -189,6 +198,12 @@ export class HoldSeatsDto {
   @IsOptional()
   @IsEnum(BookingCategory)
   category?: BookingCategory;
+
+  /** Held for this fixed package (its group size); without it, as an ordinary trip. */
+  @IsOptional()
+  @IsString()
+  @Length(1, 60)
+  packageId?: string;
 }
 
 export class ReleaseHoldDto {

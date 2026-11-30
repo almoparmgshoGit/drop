@@ -107,6 +107,8 @@ export class CancellationsService {
           cancelRequestedAt: true,
           cancelReviewedAt: true,
           kind: true,
+          packageId: true,
+          customPackageId: true,
           serviceType: true,
           user: { select: { name: true } },
           trip: { select: { origin: true, destination: true, departureTime: true, bookingType: true } },

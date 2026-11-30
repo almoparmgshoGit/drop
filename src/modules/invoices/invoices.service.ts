@@ -305,6 +305,8 @@ export class InvoicesService {
             tripId: true,
             roomChoice: true,
             kind: true,
+            packageId: true,
+            customPackageId: true,
             serviceType: true,
             subtotal: true,
             housingAmount: true,

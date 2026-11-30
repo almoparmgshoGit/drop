@@ -429,7 +429,7 @@ export class ClosingsService {
     const sessions = await this.prisma.cashSession.findMany({
       where: { businessDate: scope.days },
       orderBy: [{ businessDate: 'asc' }, { openedAt: 'asc' }],
-      select: { id: true, branchId: true, status: true, openingBalance: true, countedCash: true, difference: true, branch: { select: { name: true } } },
+      select: { id: true, branchId: true, kind: true, status: true, openingBalance: true, countedCash: true, difference: true, branch: { select: { name: true } } },
     });
     const movements = sessions.length
       ? await this.prisma.cashMovement.groupBy({ by: ['sessionId', 'type'], where: { sessionId: { in: sessions.map((session) => session.id) } }, _sum: { amount: true }, _count: true })
@@ -458,7 +458,8 @@ export class ClosingsService {
       if (session.status === 'OPEN') entry.open += 1;
       else {
         entry.differences += money(session.difference);
-        entry.lastCounted = money(session.countedCash);
+        // A cashier's box hands its count to the main box, so the branch's count is the main box's.
+        if (session.kind === 'MAIN') entry.lastCounted = money(session.countedCash);
       }
       for (const row of movements.filter((movement) => movement.sessionId === session.id)) {
         const amount = money(row._sum.amount);

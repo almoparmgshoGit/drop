@@ -170,7 +170,7 @@ export class PackagesService {
       this.hotelsForPackages(),
       // Every route with transport trips on sale: the customer builds a package on any of them that has a hotel.
       this.prisma.trip.findMany({
-        where: { ...appTripWhere({}), packageId: null, availableSeats: { gt: 0 }, departureTime: { gt: now, lt: until }, AND: [...(appTripWhere({}).AND as Prisma.TripWhereInput[]), bookingTypeWhere('TRANSPORT_ONLY')] },
+        where: { ...appTripWhere({}), availableSeats: { gt: 0 }, departureTime: { gt: now, lt: until }, AND: [...(appTripWhere({}).AND as Prisma.TripWhereInput[]), bookingTypeWhere('TRANSPORT_ONLY')] },
         distinct: ['origin', 'destination'],
         select: { origin: true, destination: true },
       }),
@@ -193,7 +193,6 @@ export class PackagesService {
         ...base,
         origin: { equals: from, mode: 'insensitive' },
         destination: { equals: to, mode: 'insensitive' },
-        packageId: null,
         availableSeats: { gt: 0 },
         departureTime: { gt: now, lt: until },
         AND: [...(base.AND as Prisma.TripWhereInput[]), bookingTypeWhere('TRANSPORT_ONLY')],
@@ -242,8 +241,7 @@ export class PackagesService {
         ...base,
         origin: { equals: from, mode: 'insensitive' },
         destination: { equals: to, mode: 'insensitive' },
-        // A package's own trips are sold with it; the builder runs on transport trips only.
-        packageId: null,
+        // The builder runs on transport trips, a fixed package's too: outside its package a trip sells as an ordinary one.
         availableSeats: { gte: persons },
         maxSeatsPerBooking: { gte: persons },
         departureTime: { gt: now, lt: until },
@@ -356,7 +354,7 @@ export class PackagesService {
   }
 
   async getAllPackagesAdmin() {
-    return this.prisma.package.findMany({
+    const packages = await this.prisma.package.findMany({
       include: {
         images: true,
         services: { include: { service: true } },
@@ -367,16 +365,28 @@ export class PackagesService {
             ...ADMIN_DEPARTURE_SELECT,
             availableSeats: true,
             totalSeats: true,
+            // What decides whether the packages tab shows it, so the page can say why a package is not in the app.
+            channelApp: true,
+            salesClosedAt: true,
+            liveStatus: true,
+            bookingOpensAt: true,
             packageReturn: { select: ADMIN_DEPARTURE_SELECT },
             accommodations: { select: { nights: true } },
           },
           orderBy: { departureTime: 'asc' },
         },
         hotel: { select: { id: true, name: true, city: true } },
-        _count: { select: { bookings: true } },
+        _count: { select: { bookings: true, fixedBookings: true } },
       },
       orderBy: { createdAt: 'desc' },
     });
+    const now = new Date();
+    return packages.map(({ _count, ...pkg }) => ({
+      ...pkg,
+      // Bookings sold as the package: a built package's or a fixed package's.
+      _count: { bookings: _count.bookings + _count.fixedBookings },
+      appProblem: pkg.kind === 'FIXED' ? fixedPackageAppProblem(pkg, now) : null,
+    }));
   }
 
   private assertDateOrder(startDate: Date | null, endDate: Date | null) {
@@ -493,7 +503,7 @@ export class PackagesService {
     const pkg = await this.prisma.package.findUnique({ where: { id } });
     if (!pkg) throw new NotFoundException('Package not found');
     const linkedTrips = await this.prisma.trip.count({ where: { packageId: id } });
-    const bookings = await this.prisma.booking.count({ where: { customPackageId: id } });
+    const bookings = await this.prisma.booking.count({ where: { OR: [{ customPackageId: id }, { packageId: id }] } });
     if (bookings > 0) throw new ConflictException('لا يمكن حذف باقة لها حجوزات، يمكنك أرشفتها بدلًا من ذلك');
     if (linkedTrips > 0) {
       throw new ConflictException('لا يمكن حذف باقة مرتبطة برحلات، يمكنك أرشفتها بدلًا من ذلك');
@@ -681,6 +691,37 @@ const clock = (minutes: number) => `${String(Math.floor(minutes / 60)).padStart(
 
 /** The YYYY-MM-DD day a number of days after another. */
 const riyadhDayAfter = (day: string, days: number) => new Date((dayNumber(day) + days) * DAY_MS).toISOString().slice(0, 10);
+
+/**
+ * Why a fixed package is not on the app's packages tab, or null when it is: the tab lists a published package with at least
+ * one trip the app sells now (published, on the app channel, open for booking and not yet set off), the same rules as
+ * getPublishedPackages. The reason named is the one that holds back the package's nearest trips.
+ */
+function fixedPackageAppProblem(
+  pkg: {
+    status: string;
+    trips: { tripStatus: string; channelApp: boolean; salesClosedAt: Date | null; liveStatus: string; bookingOpensAt: Date | null; departureTime: Date }[];
+  },
+  now: Date,
+): string | null {
+  if (pkg.status === 'DRAFT') return 'الباقة مسودة: انشرها لتظهر في التطبيق';
+  if (pkg.status === 'ARCHIVED') return 'الباقة مؤرشفة: أعد نشرها لتظهر في التطبيق';
+  if (pkg.trips.length === 0) return 'لم تُسند لها أي رحلة: أسند رحلة ذهاب وعودة';
+  const ahead = pkg.trips.filter((trip) => trip.departureTime > now && trip.liveStatus === 'NOT_STARTED' && trip.tripStatus !== 'CANCELLED');
+  if (ahead.length === 0) return 'كل رحلاتها انطلقت أو انتهت أو أُلغيت: أسند رحلات قادمة';
+  const problemOf = (trip: (typeof ahead)[number]) =>
+    trip.tripStatus !== 'PUBLISHED'
+      ? 'رحلاتها القادمة غير منشورة (مسودة): انشرها من صفحة الرحلات'
+      : !trip.channelApp
+        ? 'رحلاتها القادمة غير معروضة في التطبيق: فعّل قناة التطبيق في الرحلة'
+        : trip.salesClosedAt
+          ? 'أُغلق الحجز في رحلاتها القادمة'
+          : trip.bookingOpensAt && trip.bookingOpensAt > now
+            ? `يُفتح الحجز في رحلتها القادمة يوم ${riyadhDate(trip.bookingOpensAt)}، وتظهر في التطبيق من وقتها`
+            : null;
+  if (ahead.some((trip) => problemOf(trip) === null)) return null;
+  return problemOf(ahead[0]);
+}
 
 const ADMIN_DEPARTURE_SELECT = {
   id: true,

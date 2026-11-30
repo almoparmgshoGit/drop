@@ -110,7 +110,8 @@ const roundToRiyal = (halalas: number) => Math.round(halalas / 100) * 100;
  */
 export function seatPricing(trip: PricedSeatTrip, now = new Date()): SeatPricing {
   const base = Math.round(Number(trip.price) * 100);
-  const rules = trip.packageId ? null : parsePricingRules(trip.pricingRules ?? null);
+  // A package booking is priced by the package, never from here; the seat price of an ordinary trip follows its rules even when it is on a package.
+  const rules = parsePricingRules(trip.pricingRules ?? null);
   if (!rules || !rules.enabled) return { base, price: base, dynamic: false, adjustments: [] };
 
   const adjustments: PricingAdjustment[] = [];

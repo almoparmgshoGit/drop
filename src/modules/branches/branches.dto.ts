@@ -237,6 +237,15 @@ export class JourneyQuoteDto {
   withVisits?: boolean;
 
   /**
+   * The fixed package being sold, from the counter's fixed packages: the outbound is one of its trips. Without it, a trip on
+   * a package is sold as an ordinary trip at its own price.
+   */
+  @IsOptional()
+  @IsString()
+  @MaxLength(60)
+  packageId?: string;
+
+  /**
    * Sent by the bookings register: a round trip there comes back only on the outbound's linked return trip.
    * The package booking screen leaves it out and may pair any trip back.
    */

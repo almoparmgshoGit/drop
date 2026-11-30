@@ -99,10 +99,11 @@ export class CollectionsService {
           bookingReference: true,
           groupReference: true,
           customPackageId: true,
+          packageId: true,
           totalPrice: true,
           branchId: true,
           user: { select: { phone: true, name: true } },
-          trip: { select: { id: true, tripCode: true, departureTime: true, packageId: true } },
+          trip: { select: { id: true, tripCode: true, departureTime: true } },
           passengers: { where: { cancelled: false }, select: { fullName: true, phone: true }, orderBy: { seatNumber: 'asc' } },
           payment: { select: { amount: true, walletAmount: true, status: true, followUpNote: true } },
           collections: { select: { amount: true } },
@@ -124,7 +125,7 @@ export class CollectionsService {
           reference: booking.bookingReference,
           references: [booking.bookingReference],
           // A round trip's legs are collected as one; a package's legs stay apart.
-          journey: booking.groupReference && !booking.customPackageId && !booking.trip.packageId ? booking.groupReference : null,
+          journey: booking.groupReference && !booking.customPackageId && !booking.packageId ? booking.groupReference : null,
           passengerName: passenger?.fullName ?? booking.user.name,
           passengerCount: booking.passengers.length,
           phone: passenger?.phone ?? booking.user.phone,
@@ -185,10 +186,10 @@ export class CollectionsService {
   private async collectJourneyInTx(tx: Prisma.TransactionClient, actor: CashActor, bookingIds: string[], input: Omit<CollectPaymentDto, 'alsoBookingIds'>) {
     const legs = await tx.booking.findMany({
       where: { id: { in: bookingIds } },
-      select: { id: true, groupReference: true, customPackageId: true, trip: { select: { departureTime: true, packageId: true } } },
+      select: { id: true, groupReference: true, customPackageId: true, packageId: true, trip: { select: { departureTime: true } } },
     });
     const group = legs[0]?.groupReference;
-    if (legs.length !== bookingIds.length || !group || legs.some((leg) => leg.groupReference !== group || leg.customPackageId || leg.trip.packageId)) {
+    if (legs.length !== bookingIds.length || !group || legs.some((leg) => leg.groupReference !== group || leg.customPackageId || leg.packageId)) {
       throw new BadRequestException('هذه الحجوزات ليست ذهابًا وعودة لرحلة واحدة');
     }
     legs.sort((a, b) => a.trip.departureTime.getTime() - b.trip.departureTime.getTime());
@@ -233,7 +234,7 @@ export class CollectionsService {
   ) {
     if (input.method === 'CASH' && !input.branchId) throw new BadRequestException('اختر صندوق الفرع الذي يستلم النقد');
     // Branch before booking, the same order as every other drawer write, so these cannot deadlock.
-    const drawer = input.method === 'CASH' ? await this.cash.openDrawer(tx, input.branchId!) : null;
+    const drawer = input.method === 'CASH' ? await this.cash.openDrawer(tx, input.branchId!, actor) : null;
     await this.events.lock(tx, input.bookingId);
 
     const idempotencyKey = input.idempotencyKey ? `${actor.userId}:${input.idempotencyKey}` : null;

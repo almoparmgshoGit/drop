@@ -83,6 +83,12 @@ class BoardingPointDto {
   @Min(-180)
   @Max(180)
   lng?: number;
+
+  /** The extra departure area (city) the point is in; left out for a point in the trip's own origin. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  area?: string;
 }
 
 class ItineraryStopDto {

@@ -88,6 +88,18 @@ export class OpenSessionDto {
   note?: string;
 }
 
+/** A cashier's own box, opened by the branch manager with a float taken out of the main box. */
+export class OpenCashierBoxDto {
+  @IsString()
+  @Length(1, 64)
+  holderId: string;
+
+  @IsNumber({ maxDecimalPlaces: 2 }, { message: 'مبلغ الفكة غير صحيح' })
+  @Min(0, { message: 'مبلغ الفكة لا يكون سالبًا' })
+  @Max(MAX_AMOUNT)
+  openingBalance: number;
+}
+
 export class CloseSessionDto {
   @IsNumber({ maxDecimalPlaces: 2 }, { message: 'النقد الفعلي غير صحيح' })
   @Min(0, { message: 'النقد الفعلي لا يكون سالبًا' })

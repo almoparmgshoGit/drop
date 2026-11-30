@@ -24,7 +24,7 @@ import { CollectionsService } from '../cash/collections.service';
 import { CreateJourneyDto, CustomerDto, JourneyQuoteDto, TripSearchQuery } from './branches.dto';
 import { identityData, idTypeOfNumber } from '../../common/utils/identity.util';
 import { cityTripWhere, servedCity } from '../../common/utils/branch-city.util';
-import { PACKAGE_MAX_PERSONS, PACKAGE_PRICE_SELECT, packageGroupTotal, packagePriceTiers } from '../../common/utils/package-price.util';
+import { PACKAGE_MAX_PERSONS, PACKAGE_PRICE_SELECT, packageGroupTotal, packagePriceTiers, soldAs } from '../../common/utils/package-price.util';
 import { seatPricing } from '../../common/utils/dynamic-pricing.util';
 import { assertBookingOpened, bookingOpenedWhere } from '../../common/utils/booking-opens.util';
 import { compareSeats, seatLabel } from '../../common/utils/seat-label.util';
@@ -71,6 +71,7 @@ const JOURNEY_TRIP = {
   privateRoomPriceBasis: true,
   housingPricePeriod: true,
   packageId: true,
+  packageReturnTripId: true,
   package: { select: { ...PACKAGE_PRICE_SELECT, status: true } },
   hotelBookings: { where: { status: 'CONFIRMED' as const }, select: { hotelId: true } },
   convoyLeadId: true,
@@ -128,13 +129,10 @@ export class BranchBookingsService {
     const branches = await this.prisma.branch.findMany({
       where: { isActive: true, ...(!anyBranch && { id: me?.branchId ?? '' }) },
       orderBy: { name: 'asc' },
-      select: { id: true, name: true, code: true },
+      select: { id: true, name: true, code: true, managerId: true },
     });
-    const drawers = await this.prisma.cashSession.findMany({
-      where: { branchId: { in: branches.map((branch) => branch.id) }, status: 'OPEN' },
-      select: { branchId: true, businessDate: true },
-    });
-    const today = riyadhDate(new Date());
+    // The cashier's own box, or the main box for its manager: nobody takes cash into someone else's.
+    const ready = await this.cash.drawersReady(actor, branches);
     return {
       employeeName: me?.name ?? null,
       ownBranchId: me?.branchId ?? null,
@@ -142,10 +140,10 @@ export class BranchBookingsService {
       canOverridePrice: actor.permissions.includes('bookings.price_override'),
       canTakePayment: actor.permissions.includes('collections.collect'),
       vatRate: await this.invoices.vatRate(this.prisma),
-      branches: branches.map((branch) => ({
+      branches: branches.map(({ managerId: _managerId, ...branch }) => ({
         ...branch,
-        // A drawer left open from an earlier day cannot take cash until it is closed.
-        drawerOpen: drawers.some((drawer) => drawer.branchId === branch.id && drawer.businessDate.toISOString().slice(0, 10) === today),
+        // A box left open from an earlier day cannot take cash until it is closed.
+        drawerOpen: ready.has(branch.id),
       })),
     };
   }
@@ -160,12 +158,16 @@ export class BranchBookingsService {
       salesClosedAt: null,
       departureTime: { gt: now },
       // The counter sells only what the app could: a trip waiting for its opening day stays out of the picker.
-      AND: [{ OR: [{ packageId: null }, { package: { status: 'PUBLISHED' as const } }] }, bookingOpenedWhere(now), ...(city ? [cityTripWhere(city)] : [])],
+      // A trip on a package sells here as an ordinary trip too; the fixed packages list asks for a published package itself.
+      AND: [bookingOpenedWhere(now), ...(city ? [cityTripWhere(city)] : [])],
     };
   }
 
-  /** Trips as the counter lists them: one bus per convoy, the linked trip the other way, the hotel and the price. */
-  private async counterTrips(where: Prisma.TripWhereInput, take = 100) {
+  /**
+   * Trips as the counter lists them: one bus per convoy, the linked trip the other way, the hotel and the price. Priced as
+   * their package only for the fixed packages list; anywhere else a trip on a package is an ordinary trip.
+   */
+  private async counterTrips(where: Prisma.TripWhereInput, take = 100, asPackage = false) {
     const items = await this.prisma.trip.findMany({
         where,
         orderBy: { departureTime: 'asc' },
@@ -191,10 +193,13 @@ export class BranchBookingsService {
           convoyLeadId: true,
           convoyOrder: true,
           packageId: true,
+          packageReturnTripId: true,
         },
       });
     // A trip on several buses sells its buses in order, at the counter as in the app.
-    return oneBusPerConvoy(items).map(({ package: pack, price, pricingRules, hotelBookings, reverseOfTripId, reverseOf, reverseTrip, ...trip }) => ({
+    return oneBusPerConvoy(items).map(({ package: packaged, price, pricingRules, hotelBookings, reverseOfTripId, reverseOf, reverseTrip, ...trip }) => {
+      const pack = asPackage ? packaged : null;
+      return {
         ...trip,
         // The trip it is linked to in the other direction, either way round, so a round trip books the pair together.
         linkedTripId: reverseTrip?.id ?? reverseOfTripId ?? null,
@@ -207,7 +212,8 @@ export class BranchBookingsService {
         price: pack ? Number(pack.price) : seatPricing({ price, pricingRules, ...trip }).price / 100,
         basePrice: Number(pack?.price ?? price),
         packagePriceTiers: pack ? packagePriceTiers(pack) : null,
-      }));
+      };
+    });
   }
 
   async searchTrips(query: TripSearchQuery, actor?: { userId: string; permissions: string[] }) {
@@ -232,18 +238,18 @@ export class BranchBookingsService {
 
   /**
    * The company's fixed packages the counter can sell: each with its departures (the package's outbound trips) and the
-   * trips back that carry the same package. Dates, nights and prices come from the package; the counter picks the size.
+   * trips back set for them. Dates, nights and prices come from the package; the counter picks the size.
    */
   async fixedPackages(actor?: { userId: string; permissions: string[] }) {
     const now = new Date();
     const open = await this.openTripsWhere(now, actor);
     const packaged: Prisma.TripWhereInput = { ...open, package: { kind: 'FIXED', status: 'PUBLISHED' } };
-    const [outbound, back] = await Promise.all([
-      this.counterTrips({ ...packaged, reverseOfTripId: null }, 300),
-      this.counterTrips({ ...packaged, reverseOfTripId: { not: null } }, 300),
-    ]);
+    const outbound = await this.counterTrips({ ...packaged, reverseOfTripId: null }, 300, true);
     const ids = [...new Set(outbound.map((trip) => trip.packageId).filter((id): id is string => !!id))];
     if (ids.length === 0) return [];
+    // A package's trip back is the one set on its outbound; it carries no package of its own.
+    const backIds = [...new Set(outbound.map((trip) => trip.packageReturnTripId).filter((id): id is string => !!id))];
+    const back = backIds.length ? await this.counterTrips({ ...open, id: { in: backIds } }, 300) : [];
     const packages = await this.prisma.package.findMany({
       where: { id: { in: ids } },
       orderBy: { name: 'asc' },
@@ -255,13 +261,13 @@ export class BranchBookingsService {
       priceTiers: packagePriceTiers({ price, price2, price3, price4 }),
       maxPersons: PACKAGE_MAX_PERSONS,
       departures: outbound.filter((trip) => trip.packageId === pkg.id),
-      returns: back.filter((trip) => trip.packageId === pkg.id),
+      returns: back.filter((trip) => outbound.some((row) => row.packageId === pkg.id && row.packageReturnTripId === trip.id)),
     }));
   }
 
   async seatMap(tripId: string) {
     const trip = await this.prisma.trip.findFirst({
-      where: { id: tripId, tripStatus: 'PUBLISHED', channelBranch: true, salesClosedAt: null, OR: [{ packageId: null }, { package: { status: 'PUBLISHED' } }] },
+      where: { id: tripId, tripStatus: 'PUBLISHED', channelBranch: true, salesClosedAt: null },
       select: { totalSeats: true, availableSeats: true, seatLayout: true, busId: true, singlesOverflowPercent: true, seats: { select: { seatNumber: true, isBooked: true, heldUntil: true } } },
     });
     if (!trip) throw new NotFoundException('الرحلة غير موجودة');
@@ -329,6 +335,8 @@ export class BranchBookingsService {
           bookingReference: true,
           status: true,
           kind: true,
+          packageId: true,
+          customPackageId: true,
           serviceType: true,
           source: true,
           createdAt: true,
@@ -429,6 +437,8 @@ export class BranchBookingsService {
         bookingReference: true,
         status: true,
         kind: true,
+        packageId: true,
+        customPackageId: true,
         serviceType: true,
         totalPrice: true,
         refundAmount: true,
@@ -517,7 +527,12 @@ export class BranchBookingsService {
     if (seatCounts.size !== 1) throw new BadRequestException('عدد المقاعد يجب أن يتساوى في الذهاب والعودة');
     const persons = dto.legs[0].seats.length;
 
-    const trips = await db.trip.findMany({ where: { id: { in: dto.legs.map((leg) => leg.tripId) } }, select: JOURNEY_TRIP });
+    const found = await db.trip.findMany({ where: { id: { in: dto.legs.map((leg) => leg.tripId) } }, select: JOURNEY_TRIP });
+    // Sold as the fixed package only from the counter's fixed packages; otherwise each trip is an ordinary trip, the same rule as the app.
+    if (dto.packageId && found.find((trip) => trip.id === outbound?.tripId)?.packageId !== dto.packageId) {
+      throw new BadRequestException('رحلة الذهاب ليست من رحلات هذه الباقة');
+    }
+    const trips = found.map((trip) => soldAs(trip, dto.packageId));
     const listed = dto.legs.map((leg) => {
       const trip = trips.find((row) => row.id === leg.tripId);
       this.assertSellable(trip);
@@ -538,12 +553,12 @@ export class BranchBookingsService {
       roundJourney && outboundListed && listed.every((row) => !row.trip.package)
         ? allocate(outboundListed.transport, listed.map((row) => row.transport))
         : null;
-    // A fixed package booked with its outbound and its linked return: both trips carry the package, whose group total is the
-    // whole price, so it is charged once and split between the two tickets instead of once on each.
-    const packageIds = new Set(listed.map((row) => row.trip.packageId));
+    // A fixed package booked with its outbound and the trip back set for it: the package's group total is the whole price, so
+    // it is charged once and split between the two tickets, the return adding nothing of its own.
+    const packageRow = listed.find((row) => row.trip.package);
     const packageShares =
-      listed.length === 2 && packageIds.size === 1 && listed[0].trip.package
-        ? allocate(packageGroupTotal(listed[0].trip.package, persons), listed.map(() => 1))
+      packageRow?.trip.package && listed.length === 2 && listed.some((row) => row.trip.id === packageRow.trip.packageReturnTripId)
+        ? allocate(packageGroupTotal(packageRow.trip.package, persons), listed.map(() => 1))
         : null;
     const shares = roundShares ?? packageShares;
     const priced = shares
@@ -585,7 +600,7 @@ export class BranchBookingsService {
         kind: dto.kind,
         serviceType,
         offersVisits,
-        kindLabel: bookingTypeLabel({ serviceType, kind: dto.kind }),
+        kindLabel: bookingTypeLabel({ serviceType, kind: dto.kind, packageId: dto.packageId }),
         persons,
         tickets: priced.reduce((sum, row) => sum + row.seats.length, 0),
         legs: priced.map((row) => ({ leg: row.leg.leg, tripId: row.trip.id, tripCode: row.trip.tripCode, seats: row.seats, pricePerSeat: toSar(row.unitPrice), amount: toSar(row.transport) })),
@@ -692,7 +707,7 @@ export class BranchBookingsService {
     try {
       const group = await this.prisma.$transaction(async (tx) => {
         // Branch first, the same order as every other drawer write, so these cannot deadlock.
-        if (takesCash) await this.cash.openDrawer(tx, branchId);
+        if (takesCash) await this.cash.openDrawer(tx, branchId, actor);
         await lockTripsWithLinked(tx, dto.legs.map((leg) => leg.tripId));
 
         const quote = await this.computeQuote(tx, dto);
@@ -755,6 +770,8 @@ export class BranchBookingsService {
               branchId,
               category,
               kind: dto.kind,
+              // Sold as a fixed package: its outbound and its return both carry it.
+              packageId: quote.legs.some((row) => row.trip.package) ? dto.packageId : null,
               serviceType: quote.serviceType,
               leg: leg.leg.leg,
               createdById: actor.userId,
@@ -900,6 +917,8 @@ export class BranchBookingsService {
         bookingReference: true,
         leg: true,
         kind: true,
+        packageId: true,
+        customPackageId: true,
         serviceType: true,
         totalPrice: true,
         boardingPointName: true,

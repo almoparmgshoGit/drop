@@ -1,7 +1,6 @@
 import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { Prisma, WaitlistStatus } from '@prisma/client';
 import { lockTripsWithLinked } from '../utils/linked-seats.util';
-import { PACKAGE_MAX_PERSONS } from '../utils/package-price.util';
 import { AppSettingsService } from './app-settings.service';
 import { NotificationsService, tripValues } from './notifications.service';
 import { PrismaService } from './prisma.service';
@@ -28,9 +27,7 @@ const TRIP_FOR_WAITLIST = {
   maxSeatsPerBooking: true,
   totalSeats: true,
   availableSeats: true,
-  packageId: true,
   waitlistOfferMinutes: true,
-  package: { select: { status: true } },
 } satisfies Prisma.TripSelect;
 
 type WaitlistTrip = Prisma.TripGetPayload<{ select: typeof TRIP_FOR_WAITLIST }>;
@@ -42,7 +39,6 @@ const isOnSale = (trip: WaitlistTrip, now: Date) =>
   !trip.salesClosedAt &&
   trip.liveStatus === 'NOT_STARTED' &&
   trip.departureTime > now &&
-  (!trip.packageId || trip.package?.status === 'PUBLISHED') &&
   (!trip.bookingOpensAt || trip.bookingOpensAt <= now);
 
 /** Seats nobody has bought or is holding right now, lowest number first. */
@@ -80,7 +76,8 @@ export class WaitlistService {
       const now = new Date();
       const trip = await tx.trip.findUnique({ where: { id: tripId }, select: TRIP_FOR_WAITLIST });
       if (!trip || !isOnSale(trip, now)) throw new NotFoundException('الرحلة غير متاحة للحجز');
-      const max = trip.packageId ? Math.min(trip.maxSeatsPerBooking, PACKAGE_MAX_PERSONS) : trip.maxSeatsPerBooking;
+      // The seats are offered as an ordinary trip's, even on a trip that is also on a package.
+      const max = trip.maxSeatsPerBooking;
       if (seats < 1 || seats > max) throw new BadRequestException(`عدد المقاعد في قائمة الانتظار من 1 إلى ${max}`);
       const free = await freeSeats(tx, tripId, now);
       if (free.length >= seats) throw new BadRequestException('توجد مقاعد متاحة الآن، يمكنك الحجز مباشرة');

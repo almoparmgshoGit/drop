@@ -290,7 +290,7 @@ export class RemittancesService {
       if (row.status !== 'PENDING') throw new ConflictException('لا يُسحب توريد بعد تأكيده أو رفضه');
       const [movedOut, drawerSince] = await Promise.all([
         tx.cashMovement.count({ where: { remittanceId: id, type: 'REMITTANCE_OUT' } }),
-        tx.cashSession.count({ where: { branchId: found.branchId, openedAt: { gt: row.createdAt } } }),
+        tx.cashSession.count({ where: { branchId: found.branchId, kind: 'MAIN', openedAt: { gt: row.createdAt } } }),
       ]);
       // Once a drawer counted it gone, the cash has to come back through a drawer too.
       if (movedOut || drawerSince) {

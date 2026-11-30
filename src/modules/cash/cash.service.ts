@@ -1,5 +1,5 @@
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
-import { CashMovementType, CashSession, Prisma } from '@prisma/client';
+import { Branch, CashMovementType, CashSession, Prisma } from '@prisma/client';
 import { BookingEventsService } from '../../common/services/booking-events.service';
 import { InvoiceLedgerService } from '../../common/services/invoice-ledger.service';
 import { formatSar, NotificationsService } from '../../common/services/notifications.service';
@@ -7,7 +7,8 @@ import { PrismaService } from '../../common/services/prisma.service';
 import { halalas, paymentFigures } from '../../common/utils/payment.util';
 import { startOfRiyadhMonth } from '../../common/utils/time.util';
 import { toHalalas, toSar } from '../bookings/bookings.service';
-import { CloseSessionDto, IssueCustodyDto, OpenSessionDto, SaveBranchDto, SettleCustodyDto, UpdateBranchDto } from './cash.dto';
+import { permissionsOf } from '../../common/permissions';
+import { CloseSessionDto, IssueCustodyDto, OpenCashierBoxDto, OpenSessionDto, SaveBranchDto, SettleCustodyDto, UpdateBranchDto } from './cash.dto';
 
 type Db = Prisma.TransactionClient;
 
@@ -65,6 +66,27 @@ export const cleanFileName = (name: string) => {
   const base = decoded.split(/[\\/]/).pop()!.replace(/[\u0000-\u001f\u007f"]/g, '').trim();
   return base.slice(-120) || 'invoice';
 };
+
+/** A cashier's box is for whoever registers bookings at the branch. */
+const CASHIER_PERMISSION = 'bookings.create';
+const HOLDER_FIELDS = { id: true, name: true, role: true, extraPermissions: true, revokedPermissions: true, canSupervise: true, canDrive: true, rank: { select: { permissions: true } } } satisfies Prisma.UserSelect;
+
+type Balance = Awaited<ReturnType<CashService['balanceOf']>>;
+const linesOf = (balance: Balance) => ({
+  opening: toSar(balance.opening),
+  receipts: toSar(balance.receipts),
+  refunds: toSar(balance.refunds),
+  custodyIssued: toSar(balance.custodyIssued),
+  custodyReturned: toSar(balance.custodyReturned),
+  advancesIssued: toSar(balance.advancesIssued),
+  advancesRepaid: toSar(balance.advancesRepaid),
+  salariesPaid: toSar(balance.salariesPaid),
+  expensesPaid: toSar(balance.expensesPaid),
+  remitted: toSar(balance.remitted),
+  cashierFloats: toSar(balance.cashierFloats),
+  cashierHandovers: toSar(balance.cashierHandovers),
+  expected: toSar(balance.expected),
+});
 
 const CUSTODY_ROW = {
   id: true,
@@ -149,7 +171,15 @@ export class CashService {
 
   async overview(actor: CashActor, branchId: string) {
     const branch = await this.visibleBranch(actor, branchId);
-    const session = await this.prisma.cashSession.findFirst({ where: { branchId }, orderBy: { openedAt: 'desc' } });
+    const manages = this.managesBranch(actor, branch);
+    const session = await this.prisma.cashSession.findFirst({ where: { branchId, kind: 'MAIN' }, orderBy: { openedAt: 'desc' } });
+    // The cashiers' boxes still open, and those that already handed their cash to the latest main box.
+    const cashierBoxes = await this.prisma.cashSession.findMany({
+      where: { branchId, kind: 'CASHIER', OR: [{ status: 'OPEN' }, ...(session ? [{ mainSessionId: session.id }] : [])] },
+      orderBy: { openedAt: 'asc' },
+    });
+    // A cashier sees their own box; the manager and those over every branch see them all.
+    const shownBoxes = manages || actor.permissions.includes('cash.all_branches') ? cashierBoxes : cashierBoxes.filter((box) => box.holderId === actor.userId);
     const monthStart = startOfRiyadhMonth();
     const thisMonth = { gte: monthStart, lt: nextMonthStart(monthStart) };
 
@@ -160,26 +190,17 @@ export class CashService {
     ]);
 
     const balance = session && (await this.balanceOf(this.prisma, session));
+    // A drawer left open from an earlier day has to be closed before it can take new movements.
+    const withCurrent = (row: CashSession) => ({ ...row, isCurrent: row.status === 'OPEN' && dateOnly(row.businessDate) === riyadhToday() });
+    const mine = cashierBoxes.find((box) => box.holderId === actor.userId && box.status === 'OPEN');
     return {
       branch,
-      session: session && {
-        ...session,
-        // A drawer left open from an earlier day has to be closed before it can take new movements.
-        isCurrent: session.status === 'OPEN' && dateOnly(session.businessDate) === riyadhToday(),
-      },
-      lines: balance && {
-        opening: toSar(balance.opening),
-        receipts: toSar(balance.receipts),
-        refunds: toSar(balance.refunds),
-        custodyIssued: toSar(balance.custodyIssued),
-        custodyReturned: toSar(balance.custodyReturned),
-        advancesIssued: toSar(balance.advancesIssued),
-        advancesRepaid: toSar(balance.advancesRepaid),
-        salariesPaid: toSar(balance.salariesPaid),
-        expensesPaid: toSar(balance.expensesPaid),
-        remitted: toSar(balance.remitted),
-        expected: toSar(balance.expected),
-      },
+      /** Whether the caller runs this branch's main box and opens and closes its cashiers' boxes. */
+      canManage: manages,
+      session: session && withCurrent(session),
+      lines: balance && linesOf(balance),
+      cashierBoxes: await Promise.all(shownBoxes.map(async (box) => ({ session: withCurrent(box), lines: linesOf(await this.balanceOf(this.prisma, box)) }))),
+      myBoxId: mine?.id ?? null,
       stats: {
         openCount: open._count,
         openAmount: Number(open._sum.amount ?? 0),
@@ -246,7 +267,8 @@ export class CashService {
     return this.prisma.$transaction(async (tx) => {
       const branch = await this.lockBranch(tx, branchId);
       if (!branch.isActive) throw new ConflictException('هذا الفرع موقوف');
-      const last = await tx.cashSession.findFirst({ where: { branchId }, orderBy: { openedAt: 'desc' } });
+      if (!this.managesBranch(actor, branch)) throw new ForbiddenException('يفتح الصندوق الأساسي مدير الفرع');
+      const last = await tx.cashSession.findFirst({ where: { branchId, kind: 'MAIN' }, orderBy: { openedAt: 'desc' } });
       if (last?.status === 'OPEN') throw new ConflictException('يوجد صندوق مفتوح لهذا الفرع، أقفله أولًا');
 
       // What was remitted after the last closing, while no drawer was open, left with the owner or the bank.
@@ -287,6 +309,59 @@ export class CashService {
     }, TX_OPTIONS);
   }
 
+  /** Booking employees of the branch the manager can open a box for, each marked if a box of theirs is still open. */
+  async cashierCandidates(actor: CashActor, branchId: string) {
+    const branch = await this.visibleBranch(actor, branchId);
+    if (!this.managesBranch(actor, branch)) throw new ForbiddenException('يفتح صناديق الكاشير مدير الفرع');
+    const users = await this.prisma.user.findMany({
+      where: { branchId, role: { not: 'PASSENGER' }, blockedAt: null, ...(branch.managerId && { id: { not: branch.managerId } }) },
+      select: { ...HOLDER_FIELDS, phone: true },
+      orderBy: { name: 'asc' },
+    });
+    const open = await this.prisma.cashSession.findMany({ where: { holderId: { in: users.map((user) => user.id) }, status: 'OPEN' }, select: { holderId: true } });
+    return users
+      .filter((user) => permissionsOf(user).includes(CASHIER_PERMISSION))
+      .map((user) => ({ id: user.id, name: user.name, phone: user.phone, hasOpenBox: open.some((row) => row.holderId === user.id) }));
+  }
+
+  /** A booking employee's own box for today, opened by the branch manager with a float taken out of the main box. */
+  async openCashierBox(actor: CashActor, branchId: string, dto: OpenCashierBoxDto) {
+    await this.assertBranchAccess(actor, branchId);
+    return this.prisma.$transaction(async (tx) => {
+      const branch = await this.lockBranch(tx, branchId);
+      if (!branch.isActive) throw new ConflictException('هذا الفرع موقوف');
+      if (!this.managesBranch(actor, branch)) throw new ForbiddenException('يفتح صناديق الكاشير مدير الفرع');
+      const main = await this.currentMain(tx, branchId);
+
+      const holder = await tx.user.findFirst({ where: { id: dto.holderId, branchId, role: { not: 'PASSENGER' }, blockedAt: null }, select: HOLDER_FIELDS });
+      if (!holder) throw new BadRequestException('اختر موظفًا من موظفي هذا الفرع');
+      if (holder.id === branch.managerId) throw new BadRequestException('مدير الفرع يعمل من الصندوق الأساسي');
+      if (!permissionsOf(holder).includes(CASHIER_PERMISSION)) throw new BadRequestException('صندوق الكاشير لموظف الحجوزات فقط');
+      if (await tx.cashSession.count({ where: { holderId: holder.id, status: 'OPEN' } })) throw new ConflictException(`لدى ${holder.name ?? 'الموظف'} صندوق مفتوح، أقفله أولًا`);
+
+      const { expected } = await this.balanceOf(tx, main);
+      if (toHalalas(dto.openingBalance) > expected) throw new ConflictException(`الفكة أكبر من رصيد الصندوق الأساسي (${formatSar(toSar(expected))})`);
+
+      const box = await tx.cashSession.create({
+        data: {
+          branchId,
+          kind: 'CASHIER',
+          holderId: holder.id,
+          holderName: holder.name,
+          mainSessionId: main.id,
+          businessDate: main.businessDate,
+          openingBalance: dto.openingBalance,
+          openedById: actor.userId,
+          openedByName: actor.name ?? null,
+        },
+      });
+      if (toHalalas(dto.openingBalance) > 0) {
+        await tx.cashMovement.create({ data: { sessionId: main.id, type: 'CASHIER_FLOAT', amount: dto.openingBalance, cashierSessionId: box.id, createdById: actor.userId, createdByName: actor.name ?? null } });
+      }
+      return box;
+    }, TX_OPTIONS);
+  }
+
   async closeSession(actor: CashActor, sessionId: string, dto: CloseSessionDto) {
     const found = await this.prisma.cashSession.findUnique({ where: { id: sessionId }, select: { branchId: true } });
     if (!found) throw new NotFoundException('الصندوق غير موجود');
@@ -296,6 +371,12 @@ export class CashService {
       const branch = await this.lockBranch(tx, found.branchId);
       const session = await tx.cashSession.findUniqueOrThrow({ where: { id: sessionId } });
       if (session.status !== 'OPEN') throw new ConflictException('تم إقفال هذا الصندوق مسبقًا');
+      if (!this.managesBranch(actor, branch)) throw new ForbiddenException('يقفل الصناديق مدير الفرع');
+      if (session.kind === 'MAIN') {
+        // The cashiers hand their cash to the main box when closed, so it closes last.
+        const open = await tx.cashSession.count({ where: { branchId: found.branchId, kind: 'CASHIER', status: 'OPEN' } });
+        if (open) throw new ConflictException(`أقفل صناديق الكاشير المفتوحة (${open}) قبل الصندوق الأساسي`);
+      }
 
       const { expected } = await this.balanceOf(tx, session);
       if (toHalalas(dto.expectedBalance) !== expected) {
@@ -322,14 +403,19 @@ export class CashService {
           closedAt: new Date(),
         },
       });
+      if (session.kind === 'CASHIER' && counted > 0) {
+        // What the cashier counted goes into the main box it came from.
+        await tx.cashMovement.create({ data: { sessionId: session.mainSessionId!, type: 'CASHIER_HANDOVER', amount: toSar(counted), cashierSessionId: session.id, createdById: actor.userId, createdByName: actor.name ?? null } });
+      }
       if (difference !== 0) {
         await this.notifications.toStaff(tx, 'CASH_CLOSING_DIFFERENCE', ['cash.all_branches'], {
           senderName: actor.name ?? 'موظف',
-          branchName: branch.name,
+          branchName: session.kind === 'CASHIER' ? `${branch.name} — صندوق ${session.holderName ?? 'الكاشير'}` : branch.name,
           businessDate: dateOnly(session.businessDate),
           differenceAmount: `${difference > 0 ? '+' : '-'}${formatSar(toSar(Math.abs(difference)))}`,
         }, { exceptUserId: actor.userId });
       }
+      if (session.kind === 'CASHIER') return closed;
       // Cash left in closed drawers too long, or too much of it, is the owner's to chase.
       const waiting = await this.unremittedSessions(tx, found.branchId);
       const total = waiting.reduce((sum, row) => sum + row.net, 0);
@@ -353,7 +439,7 @@ export class CashService {
       if (repeated) return repeated;
       if (!branch.isActive) throw new ConflictException('هذا الفرع موقوف');
 
-      const session = await this.currentSession(tx, branchId);
+      const session = await this.drawerFor(tx, actor, branch);
       const { expected } = await this.balanceOf(tx, session);
       if (toHalalas(dto.amount) > expected) {
         throw new ConflictException(`المبلغ أكبر من الرصيد المتوقع في الصندوق (${formatSar(toSar(expected))})`);
@@ -430,7 +516,7 @@ export class CashService {
 
       if (returned > 0) {
         // The returned cash physically goes back in the drawer, so today's drawer must be open to receive it.
-        const session = await this.currentSession(tx, custody.branchId);
+        const session = await this.drawerFor(tx, actor, branch);
         await this.addMovement(tx, actor, session.id, 'CUSTODY_RETURN', toSar(returned), { custodyId: custody.id });
       }
 
@@ -464,10 +550,10 @@ export class CashService {
 
   // ---------------------------------------------------------------- booking cash
 
-  /** Locks a branch and returns the drawer that can take money today. Take this before locking a booking. */
-  async openDrawer(tx: Db, branchId: string) {
-    await this.lockBranch(tx, branchId);
-    return this.currentSession(tx, branchId);
+  /** Locks a branch and returns the box this person takes money into today. Take this before locking a booking. */
+  async openDrawer(tx: Db, branchId: string, actor: CashActor) {
+    const branch = await this.lockBranch(tx, branchId);
+    return this.drawerFor(tx, actor, branch);
   }
 
   /**
@@ -475,8 +561,8 @@ export class CashService {
    * against what the customer paid, so the same money cannot be refunded twice.
    */
   async recordBookingRefund(tx: Db, actor: CashActor, input: { branchId: string; bookingId: string; amount: number }) {
-    await this.lockBranch(tx, input.branchId);
-    const session = await this.currentSession(tx, input.branchId);
+    const branch = await this.lockBranch(tx, input.branchId);
+    const session = await this.drawerFor(tx, actor, branch);
     await this.events.lock(tx, input.bookingId);
     const booking = await tx.booking.findUniqueOrThrow({
       where: { id: input.bookingId },
@@ -523,16 +609,15 @@ export class CashService {
     }
     if (visible.length === 0) return balances;
     const sessions = await this.prisma.cashSession.findMany({ where: { branchId: { in: visible }, status: 'OPEN' }, select: { id: true, branchId: true, openingBalance: true } });
-    await Promise.all(
-      sessions.map(async (session) => {
-        balances.set(session.branchId, toSar((await this.balanceOf(this.prisma, session)).expected));
-      }),
-    );
+    // The main box and every cashier's box together: the cash the branch holds.
+    const totals = new Map<string, number>();
+    for (const session of sessions) totals.set(session.branchId, (totals.get(session.branchId) ?? 0) + (await this.balanceOf(this.prisma, session)).expected);
+    for (const [id, total] of totals) balances.set(id, toSar(total));
     return balances;
   }
 
   /** The balance is always summed from the ledger and never stored while the drawer is open, so it cannot drift from it. */
-  private async balanceOf(db: Db, session: Pick<CashSession, 'id' | 'openingBalance'>) {
+  async balanceOf(db: Db, session: Pick<CashSession, 'id' | 'openingBalance'>) {
     const groups = await db.cashMovement.groupBy({ by: ['type'], where: { sessionId: session.id }, _sum: { amount: true } });
     const sum = (type: CashMovementType) => toHalalas(groups.find((group) => group.type === type)?._sum.amount ?? 0);
     const opening = toHalalas(session.openingBalance);
@@ -546,6 +631,9 @@ export class CashService {
     // A voided payment's reversal and a withdrawn remittance put back exactly what left, so each nets against its own.
     const expensesPaid = sum('EXPENSE_PAYMENT') - sum('EXPENSE_REVERSAL');
     const remitted = sum('REMITTANCE_OUT') - sum('REMITTANCE_RETURN');
+    // The main box's floats out to its cashiers and what they handed back on closing.
+    const cashierFloats = sum('CASHIER_FLOAT');
+    const cashierHandovers = sum('CASHIER_HANDOVER');
     return {
       opening,
       receipts,
@@ -557,7 +645,10 @@ export class CashService {
       salariesPaid,
       expensesPaid,
       remitted,
-      expected: opening + receipts - refunds - custodyIssued + custodyReturned - advancesIssued + advancesRepaid - salariesPaid - expensesPaid - remitted,
+      cashierFloats,
+      cashierHandovers,
+      expected:
+        opening + receipts - refunds - custodyIssued + custodyReturned - advancesIssued + advancesRepaid - salariesPaid - expensesPaid - remitted - cashierFloats + cashierHandovers,
     };
   }
 
@@ -586,7 +677,8 @@ export class CashService {
   async unremittedSessions(db: Db, branchId: string) {
     const since = await this.remittancesSince(db);
     const sessions = await db.cashSession.findMany({
-      where: { branchId, status: 'CLOSED', remittedIn: null, businessDate: { gte: new Date(`${since}T00:00:00Z`) } },
+      // Main boxes only: a cashier's box hands its cash to the main box when it closes.
+      where: { branchId, kind: 'MAIN', status: 'CLOSED', remittedIn: null, businessDate: { gte: new Date(`${since}T00:00:00Z`) } },
       orderBy: [{ businessDate: 'asc' }, { openedAt: 'asc' }],
       select: { id: true, businessDate: true, openingBalance: true, countedCash: true },
     });
@@ -608,7 +700,7 @@ export class CashService {
 
   /** The branch's drawer that is open right now, if any. An open drawer from an earlier day has to be closed first. */
   async todaysDrawer(db: Db, branchId: string) {
-    const session = await db.cashSession.findFirst({ where: { branchId, status: 'OPEN' } });
+    const session = await db.cashSession.findFirst({ where: { branchId, kind: 'MAIN', status: 'OPEN' } });
     if (!session) return null;
     const date = dateOnly(session.businessDate);
     if (date !== riyadhToday()) throw new ConflictException(`صندوق يوم ${date} ما زال مفتوحًا، أقفله أولًا`);
@@ -629,7 +721,8 @@ export class CashService {
     session?: CashSession,
   ) {
     const branch = await this.lockBranch(tx, branchId);
-    const drawer = session ?? (await this.currentSession(tx, branchId));
+    // Rent and remittances are the manager's, so they go through the main box only.
+    const drawer = session ?? (await this.currentMain(tx, branchId));
     if (type === 'EXPENSE_PAYMENT' || type === 'REMITTANCE_OUT') {
       const { expected } = await this.balanceOf(tx, drawer);
       if (toHalalas(amount) > expected) throw new ConflictException(`المبلغ أكبر من الرصيد المتوقع في صندوق ${branch.name} (${formatSar(toSar(expected))})`);
@@ -649,12 +742,44 @@ export class CashService {
     return sum('BOOKING_RECEIPT') - sum('BOOKING_REFUND');
   }
 
-  private async currentSession(db: Db, branchId: string) {
-    const session = await db.cashSession.findFirst({ where: { branchId, status: 'OPEN' } });
-    if (!session) throw new ConflictException('الصندوق مغلق، افتح صندوق اليوم أولًا');
+  private async currentMain(db: Db, branchId: string) {
+    const session = await db.cashSession.findFirst({ where: { branchId, kind: 'MAIN', status: 'OPEN' } });
+    if (!session) throw new ConflictException('الصندوق الأساسي مغلق، افتح صندوق اليوم أولًا');
     const date = dateOnly(session.businessDate);
     if (date !== riyadhToday()) throw new ConflictException(`صندوق يوم ${date} ما زال مفتوحًا، أقفله ثم افتح صندوق اليوم`);
     return session;
+  }
+
+  /**
+   * Whether this person runs the branch's main box and opens and closes its cashiers' boxes: its manager, or someone over
+   * every branch. A branch with no manager set keeps the old rule, where anyone who operates the drawer runs it.
+   */
+  managesBranch(actor: CashActor, branch: Pick<Branch, 'managerId'>) {
+    if (!actor.permissions.includes('cash.operate')) return false;
+    return actor.permissions.includes('cash.all_branches') || !branch.managerId || branch.managerId === actor.userId;
+  }
+
+  /** The box this person's cash goes through: their own open box, else the main box when they run it. Nobody else's. */
+  private async drawerFor(db: Db, actor: CashActor, branch: Pick<Branch, 'id' | 'managerId'>) {
+    const own = await db.cashSession.findFirst({ where: { holderId: actor.userId, kind: 'CASHIER', status: 'OPEN' } });
+    if (own) {
+      if (own.branchId !== branch.id) throw new ConflictException('صندوقك مفتوح في فرع آخر');
+      const date = dateOnly(own.businessDate);
+      if (date !== riyadhToday()) throw new ConflictException(`صندوقك ليوم ${date} ما زال مفتوحًا، اطلب من مدير الفرع إقفاله وفتح صندوق اليوم`);
+      return own;
+    }
+    if (this.managesBranch(actor, branch)) return this.currentMain(db, branch.id);
+    throw new ConflictException('ليس لك صندوق مفتوح اليوم، اطلب من مدير الفرع فتح صندوقك');
+  }
+
+  /** The branches among these where this person has a box open for today to take cash into. */
+  async drawersReady(actor: CashActor, branches: Pick<Branch, 'id' | 'managerId'>[]) {
+    const today = riyadhToday();
+    const own = await this.prisma.cashSession.findFirst({ where: { holderId: actor.userId, kind: 'CASHIER', status: 'OPEN' }, select: { branchId: true, businessDate: true } });
+    if (own) return new Set(dateOnly(own.businessDate) === today ? [own.branchId] : []);
+    const managed = branches.filter((branch) => this.managesBranch(actor, branch)).map((branch) => branch.id);
+    const mains = await this.prisma.cashSession.findMany({ where: { branchId: { in: managed }, kind: 'MAIN', status: 'OPEN' }, select: { branchId: true, businessDate: true } });
+    return new Set(mains.filter((row) => dateOnly(row.businessDate) === today).map((row) => row.branchId));
   }
 
   /** Every write to a branch's money takes this first, so balance checks cannot race each other. */
@@ -714,7 +839,7 @@ export class CashService {
     await this.assertBranchAccess(actor, branchId);
     const branch = await this.lockBranch(tx, branchId);
     if (!branch.isActive) throw new ConflictException('هذا الفرع موقوف');
-    const session = await this.currentSession(tx, branchId);
+    const session = await this.drawerFor(tx, actor, branch);
     if (type !== 'ADVANCE_REPAYMENT') {
       const { expected } = await this.balanceOf(tx, session);
       if (toHalalas(amount) > expected) throw new ConflictException(`المبلغ أكبر من الرصيد المتوقع في صندوق ${branch.name} (${formatSar(toSar(expected))})`);

@@ -33,8 +33,9 @@ export class BookingsController {
 
   @Get('seat-map/:tripId')
   @ApiOperation({ summary: 'Seat map of a trip from the current user point of view' })
-  async getSeatMap(@Req() req, @Param('tripId') tripId: string) {
-    return this.bookingsService.getSeatMap(req.user.userId, tripId);
+  async getSeatMap(@Req() req, @Param('tripId') tripId: string, @Query('packageId') packageId?: string) {
+    // From the packages tab, the seats as that package sells them; otherwise as an ordinary trip.
+    return this.bookingsService.getSeatMap(req.user.userId, tripId, packageId || undefined);
   }
 
   @Post('holds')

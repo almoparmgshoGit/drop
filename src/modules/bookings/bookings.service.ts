@@ -36,7 +36,7 @@ import { holdLinkedSeats, lockTripsWithLinked, releaseLinkedHolds, returnRideOf,
 import { familyRooms } from '../../common/utils/family-room.util';
 import { boardingOfBookings } from '../../common/utils/ticket-boarding.util';
 import { tripDayWindow } from '../../common/utils/trip-day.util';
-import { PACKAGE_MAX_PERSONS, PACKAGE_PRICE_SELECT, packageGroupTotal, packagePriceTiers } from '../../common/utils/package-price.util';
+import { PACKAGE_MAX_PERSONS, PACKAGE_PRICE_SELECT, packageGroupTotal, packagePriceTiers, soldAs } from '../../common/utils/package-price.util';
 import { BookingLegDto, CreateBookingDto, HoldSeatsDto, QuoteDto, ReviewCancellationDto } from './bookings.dto';
 import { PublicService, SERVICE_SELECT, withHotelServices } from '../../common/utils/services.util';
 import { customPackageStay, isHotelPackageId, loadCustomPackage } from '../../common/utils/custom-package.util';
@@ -51,6 +51,9 @@ const DEFAULT_VAT_RATE = 15;
 const CANCELLATION_TX_OPTIONS = { maxWait: 10_000, timeout: 30_000 };
 
 const BOOKING_INCLUDE = {
+  // The fixed package this booking was sold as, with its name, nights and hotel, so the confirmation shows the whole package
+  // as one ticket. Null when its trip was booked as an ordinary trip, even if the trip is on a package.
+  package: { select: { id: true, name: true, nights: true, hotel: { select: { name: true, city: true, images: GALLERY_SELECT } } } },
   trip: {
     select: {
       id: true,
@@ -70,8 +73,6 @@ const BOOKING_INCLUDE = {
       tripStatus: true,
       liveStatus: true,
       visits: { orderBy: { sortOrder: 'asc' }, select: { id: true, title: true, desc: true, expectedTime: true } },
-      // A fixed package's name, nights and hotel, so the confirmation shows the whole package as one ticket.
-      package: { select: { id: true, name: true, nights: true, hotel: { select: { name: true, city: true, images: GALLERY_SELECT } } } },
       // The bus as the trip page shows it, so its photos stay on the ticket after booking.
       bus: { select: { model: true, color: true, company: true, plateNumber: true, imageUrl: true, images: GALLERY_SELECT } },
       // The trip's own hotel, for a package or a trip that includes housing.
@@ -313,12 +314,15 @@ export class BookingsService {
     );
   }
 
-  async getSeatMap(userId: string, tripId: string) {
+  /** The seats of a trip; with packageId, as that fixed package sells it (its price and group size), otherwise as an ordinary trip. */
+  async getSeatMap(userId: string, tripId: string, packageId?: string) {
     const now = new Date();
-    const trip = await this.prisma.trip.findFirst({
-      where: { id: tripId, tripStatus: 'PUBLISHED', channelApp: true, salesClosedAt: null, liveStatus: { in: ['NOT_STARTED', 'ON_ROAD', 'AT_POINT'] }, OR: [{ packageId: null }, { package: { status: 'PUBLISHED' } }] },
-      include: { seats: true, package: { select: PACKAGE_PRICE_SELECT }, ...APP_SALES_INCLUDE },
+    const found = await this.prisma.trip.findFirst({
+      where: { id: tripId, tripStatus: 'PUBLISHED', channelApp: true, salesClosedAt: null, liveStatus: { in: ['NOT_STARTED', 'ON_ROAD', 'AT_POINT'] } },
+      include: { seats: true, package: { select: { ...PACKAGE_PRICE_SELECT, status: true } }, ...APP_SALES_INCLUDE },
     });
+    if (found && packageId && (found.packageId !== packageId || found.package?.status !== 'PUBLISHED')) throw new NotFoundException('الرحلة ليست من رحلات هذه الباقة');
+    const trip = found && soldAs(found, packageId);
     // Under way, the seats show while a point ahead of the bus can still be booked; a package's trips only before it sets off.
     if (!trip || (trip.liveStatus !== 'NOT_STARTED' && (trip.packageId || !appStillSells(trip)))) throw new NotFoundException('الرحلة غير موجودة');
     const { range: singles, soloPolicy } = await this.appSettings.seatRules(trip.busId);
@@ -365,7 +369,8 @@ export class BookingsService {
     return this.prisma.$transaction(async (tx) => {
       // Holds touch both directions, so opposite requests would otherwise deadlock on each other's seats.
       await lockTripsWithLinked(tx, [dto.tripId]);
-      const trip = await tx.trip.findUnique({ where: { id: dto.tripId }, include: { package: { select: { status: true } }, ...APP_SALES_INCLUDE } });
+      const found = await tx.trip.findUnique({ where: { id: dto.tripId }, include: { package: { select: { status: true } }, ...APP_SALES_INCLUDE } });
+      const trip = found && soldAs(found, dto.packageId);
       this.assertBookable(trip);
       await this.assertSeatRules(trip, seats, dto.category);
 
@@ -418,7 +423,8 @@ export class BookingsService {
       throw new BadRequestException('لا يمكن تكرار نفس الرحلة في الحجز');
     }
 
-    const trips = await db.trip.findMany({
+    if (dto.packageId && dto.customPackageId) throw new BadRequestException('اختر باقة واحدة');
+    const found = await db.trip.findMany({
       where: { id: { in: tripIds } },
       include: {
         package: { select: { ...PACKAGE_PRICE_SELECT, status: true } },
@@ -433,6 +439,12 @@ export class BookingsService {
         },
       },
     });
+    // A trip on a fixed package is sold as the package only when the booking is for that package (from the packages tab);
+    // otherwise it is an ordinary trip, at its own type and price, as if it were on no package.
+    if (dto.packageId && found.find((trip) => trip.id === dto.legs[0].tripId)?.packageId !== dto.packageId) {
+      throw new BadRequestException('الرحلة ليست من رحلات هذه الباقة');
+    }
+    const trips = found.map((trip) => soldAs(trip, dto.packageId));
     // A family with a stay is given a private room, without being offered a shared one.
     const family = dto.category === 'FAMILY';
     // A package the customer builds: its two trips are sold as transport, and its stay is priced by the night on the outbound.
@@ -743,7 +755,6 @@ export class BookingsService {
       select: {
         origin: true,
         destination: true,
-        packageId: true,
         housingPrice: true,
         privateRoomPrice: true,
         privateRoomCapacity: true,
@@ -754,7 +765,6 @@ export class BookingsService {
       },
     });
     if (!trip) throw new NotFoundException('الرحلة غير موجودة');
-    if (trip.packageId) throw new BadRequestException('الباقة تشمل سكنها');
     const hotels = await this.prisma.hotel.findMany({ where: { isActive: true }, orderBy: { name: 'asc' }, select: CHOSEN_STAY_HOTEL_SELECT });
     const own = new Set(trip.hotelBookings.map((booking) => booking.hotelId));
     const destination = (returnOnly ? trip.origin : trip.destination).trim();
@@ -1051,6 +1061,8 @@ export class BookingsService {
                 roomChoice: quote.housing[legIndex]?.choice ?? null,
                 privateRooms: quote.housing[legIndex]?.choice === 'PRIVATE' ? quote.housing[legIndex]?.privateRooms ?? 1 : 1,
                 serviceType: serviceTypeOf(hasStay, includesVisits(leg.trip.bookingType)),
+                // Sold as a fixed package: its outbound and its return both carry it.
+                packageId: quote.pricedLegs[0].trip.package ? quote.pricedLegs[0].trip.packageId : null,
                 // An ordinary trip bought with its own stay or none: the direction bought, so a ذهاب فقط does not ride back.
                 ...(kind && { kind, leg: legIndex === 0 && !dto.returnOnly ? ('OUTBOUND' as const) : ('RETURN' as const) }),
                 // The customer's own package: both legs carry it, and the stay sits on the outbound like a branch's journey.

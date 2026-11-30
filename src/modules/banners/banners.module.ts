@@ -114,7 +114,7 @@ class BannersService {
   async options() {
     const now = new Date();
     const [trips, packages, audience] = await Promise.all([
-      this.prisma.trip.findMany({ where: { tripStatus: 'PUBLISHED', departureTime: { gte: now }, packageId: null }, orderBy: { departureTime: 'asc' }, take: 300, select: TRIP_SELECT }),
+      this.prisma.trip.findMany({ where: { tripStatus: 'PUBLISHED', departureTime: { gte: now } }, orderBy: { departureTime: 'asc' }, take: 300, select: TRIP_SELECT }),
       this.prisma.package.findMany({ where: { kind: 'FIXED', status: 'PUBLISHED' }, orderBy: { name: 'asc' }, select: { id: true, name: true, nights: true, price: true } }),
       this.campaigns.options(),
     ]);

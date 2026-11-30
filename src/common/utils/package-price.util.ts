@@ -20,6 +20,15 @@ export function packageGroupTotal(pkg: PackagePrices, persons: number) {
   return halalas([pkg.price, pkg.price2, pkg.price3, pkg.price4][persons - 1]);
 }
 
+/**
+ * A trip as a booking buys it. A trip on a fixed package sells as the package only when the booking is for that package
+ * (the packages tab, or the counter's fixed packages); otherwise it is an ordinary trip at its own type and price, so its
+ * package (price, group size, all-inclusive stay) is left out.
+ */
+export function soldAs<T extends { packageId: string | null; package?: unknown }>(trip: T, packageId: string | null | undefined): T {
+  return packageId && trip.packageId === packageId ? trip : { ...trip, packageId: null, package: null };
+}
+
 /** The totals customers choose from, in riyals, one per group size. */
 export const packagePriceTiers = (pkg: PackagePrices) =>
   [pkg.price, pkg.price2, pkg.price3, pkg.price4].map((total, index) => ({ persons: index + 1, total: Number(total) }));

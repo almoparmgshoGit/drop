@@ -925,6 +925,8 @@ export class HotelsService {
             status: true,
             roomChoice: true,
             kind: true,
+            packageId: true,
+            customPackageId: true,
             serviceType: true,
             stayNights: true,
             stayCheckIn: true,
