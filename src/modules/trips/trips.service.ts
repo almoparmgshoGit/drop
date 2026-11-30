@@ -76,6 +76,7 @@ export interface UploadedImage {
 
 export const PUBLIC_TRIP_INCLUDE = {
   boardingPoints: true,
+  departureAreas: { orderBy: { sortOrder: 'asc' } },
   itineraryStops: { orderBy: { sortOrder: 'asc' } },
   images: true,
   // imageUrl is the gallery's cover, kept for copies of the app from before bus galleries.
@@ -104,6 +105,7 @@ const STAFF_USER_SELECT = { select: { id: true, name: true, phone: true, role: t
 
 const ADMIN_TRIP_INCLUDE = {
   boardingPoints: true,
+  departureAreas: { orderBy: { sortOrder: 'asc' } },
   itineraryStops: { orderBy: { sortOrder: 'asc' } },
   images: true,
   bus: true,
@@ -237,23 +239,30 @@ const pointArea = (point: AreaPoint) => point.area?.trim() || null;
  */
 export function forDepartureArea<T extends { origin: string; departureTime: Date; boardingPoints: AreaPoint[]; isEnRoute?: boolean }>(trip: T, from?: string) {
   const wanted = from?.trim().toLowerCase();
-  if (!wanted || !trip.boardingPoints.some(pointArea)) return trip;
+  // The extra cities as set up on the trip; a point may also name one that has no card of its own.
+  const cards = (trip as { departureAreas?: { city: string; station: string | null; departureTime: Date }[] }).departureAreas ?? [];
+  if (!wanted || (!cards.length && !trip.boardingPoints.some(pointArea))) return trip;
   const closed = (points: AreaPoint[]) => (trip.isEnRoute === undefined ? {} : { isBookingClosed: trip.isEnRoute && points.length === 0 });
   if (trip.origin.toLowerCase().includes(wanted)) {
     const own = trip.boardingPoints.filter((point) => !pointArea(point));
     return { ...trip, boardingPoints: own, ...closed(own) };
   }
-  const area = trip.boardingPoints.map(pointArea).find((name) => name?.toLowerCase().includes(wanted));
+  const card = cards.find((row) => row.city.trim().toLowerCase().includes(wanted));
+  const area = card?.city.trim() ?? trip.boardingPoints.map(pointArea).find((name) => name?.toLowerCase().includes(wanted));
   if (!area) return trip;
   const points = trip.boardingPoints.filter((point) => pointArea(point) === area);
   const first = inTravelOrder(points)[0];
-  const departureTime = first ? new Date(trip.departureTime.getTime() + minutesAfterDeparture(first.time, trip.departureTime) * 60_000) : trip.departureTime;
+  const departureTime = card
+    ? card.departureTime
+    : first
+      ? new Date(trip.departureTime.getTime() + minutesAfterDeparture(first.time, trip.departureTime) * 60_000)
+      : trip.departureTime;
   // The customer's road starts at their area: the stops before it, and the area's own stop, are not on it.
   const stops = (trip as { itineraryStops?: { title: string; sortOrder?: number }[] }).itineraryStops;
   const sorted = stops ? [...stops].sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0)) : undefined;
   const at = sorted?.findIndex((stop) => stop.title.trim() === area) ?? -1;
   const itinerary = sorted && at >= 0 ? { itineraryStops: sorted.slice(at + 1) } : {};
-  return { ...trip, origin: area, mainOrigin: trip.origin, departureArea: area, departureStation: null, departureTime, boardingPoints: points, ...itinerary, ...closed(points) };
+  return { ...trip, origin: area, mainOrigin: trip.origin, departureArea: area, departureStation: card?.station ?? null, departureTime, boardingPoints: points, ...itinerary, ...closed(points) };
 }
 
 type PricedTrip = HousingTerms & {
@@ -367,18 +376,25 @@ export function appTripWhere(filters: Pick<TripSearchFilters, 'origin' | 'destin
         : []),
     ],
   };
-  // A bus picking up from extra departure areas is found from any of them as well as from its own origin.
-  if (filters.origin) {
-    const from = { contains: filters.origin, mode: 'insensitive' } as const;
-    (where.AND as Prisma.TripWhereInput[]).push({ OR: [{ origin: from }, { boardingPoints: { some: { area: from } } }] });
-  }
   if (filters.destination) where.destination = { contains: filters.destination, mode: 'insensitive' };
+  let day: Prisma.DateTimeFilter | undefined;
   if (filters.date) {
     const range = riyadhDayRange(filters.date);
     if (!range) throw new BadRequestException('صيغة التاريخ غير صحيحة');
     // En route, the selling window above already keeps out what has gone; the day's start is enough here.
-    where.departureTime = { gte: !enRoute && range.start <= now ? now : range.start, lt: range.end };
+    day = { gte: !enRoute && range.start <= now ? now : range.start, lt: range.end };
   }
+  if (filters.origin) {
+    // A bus leaving from extra cities is found from any of them as well as from its own origin, on the day it leaves that city.
+    const from = { contains: filters.origin, mode: 'insensitive' } as const;
+    (where.AND as Prisma.TripWhereInput[]).push({
+      OR: [
+        { origin: from, ...(day && { departureTime: day }) },
+        { departureAreas: { some: { city: from, ...(day && { departureTime: day }) } } },
+        { boardingPoints: { some: { area: from } }, ...(day && { departureTime: day }) },
+      ],
+    });
+  } else if (day) where.departureTime = day;
   return where;
 }
 
@@ -1077,6 +1093,7 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
       include: {
         images: true,
         boardingPoints: true,
+        departureAreas: true,
         itineraryStops: true,
         services: { where: { fromBus: false } },
         visits: { orderBy: { sortOrder: 'asc' } },
@@ -1163,6 +1180,10 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
         images: { create: source.images.map(({ url }) => ({ url })) },
         // Clock times keep their distance from the departure, so a copy at another hour gathers at the matching hour.
         boardingPoints: { create: source.boardingPoints.map(({ name, time, address, lat, lng, area }) => ({ name, time: shiftClock(time, source.departureTime, departure), address, lat, lng, area })) },
+        // Each extra departure keeps its distance from the trip's own.
+        departureAreas: {
+          create: source.departureAreas.map(({ city, station, departureTime, sortOrder }) => ({ city, station, sortOrder, departureTime: new Date(departureTime.getTime() + departure.getTime() - source.departureTime.getTime()) })),
+        },
         itineraryStops: {
           create: source.itineraryStops.map(({ title, time, desc, kind, sortOrder }) => ({ title, time: shiftClock(time, source.departureTime, departure), desc, kind, sortOrder })),
         },
@@ -1331,6 +1352,7 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
           currentBoardingPointId: true,
           ...CREW_WINDOW_SELECT,
           boardingPoints: { select: { id: true, name: true, time: true, lat: true, lng: true, area: true } },
+          departureAreas: { select: { city: true } },
           statusUpdates: APP_SALES_STATUS_UPDATES,
         },
         orderBy: { departureTime: 'asc' },
@@ -1355,7 +1377,9 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
       // Counted as the tab finds it: the packages tab is not one of the trip types.
       if (!isPackage) typeCounts.set(trip.bookingType, (typeCounts.get(trip.bookingType) ?? 0) + 1);
       // A bus picking up from extra departure areas is offered from each of them too, each with its own points.
-      const areas = isPackage ? [] : [...new Set(trip.boardingPoints.map((point) => point.area?.trim()).filter((area): area is string => !!area))];
+      const areas = isPackage
+        ? []
+        : [...new Set([...trip.departureAreas.map((area) => area.city.trim()), ...trip.boardingPoints.map((point) => point.area?.trim() ?? '')].filter(Boolean))];
       for (const start of [trip.origin, ...areas]) {
         const place = origins.get(start) ?? { lat: 0, lng: 0, points: 0 };
         for (const point of trip.boardingPoints) {
@@ -1854,6 +1878,7 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
           boardingPoints: dto.boardingPoints?.length
             ? { create: dto.boardingPoints.map((bp) => this.toBoardingPoint(bp)) }
             : undefined,
+          departureAreas: dto.departureAreas?.length ? { create: this.toDepartureAreas(dto.departureAreas) } : undefined,
           itineraryStops: dto.itineraryStops?.length
             ? { create: dto.itineraryStops.map((st, idx) => this.toItineraryStop(st, idx)) }
             : undefined,
@@ -2047,6 +2072,13 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
 
   private toBoardingPoint(bp: CreateTripDto['boardingPoints'][number]) {
     return { name: bp.name, time: bp.time, address: bp.address || '', lat: bp.lat ?? null, lng: bp.lng ?? null, area: bp.area?.trim() || null };
+  }
+
+  private toDepartureAreas(areas: NonNullable<CreateTripDto['departureAreas']>) {
+    const cities = areas.map((area) => area.city.trim());
+    if (new Set(cities).size !== cities.length) throw new BadRequestException('منطقة الانطلاق مكررة، لكل مدينة كرت واحد');
+    if (areas.some((area) => Number.isNaN(new Date(area.departureTime).getTime()))) throw new BadRequestException('موعد انطلاق إحدى المناطق غير صحيح');
+    return areas.map((area, sortOrder) => ({ city: area.city.trim(), station: area.station?.trim() || null, departureTime: new Date(area.departureTime), sortOrder }));
   }
 
   private toItineraryStop(st: CreateTripDto['itineraryStops'][number], sortOrder: number) {
@@ -2398,6 +2430,11 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
       // The admin's new capacity also governs shared rooms already in use, or the supervisor would stay refused at the old one.
       if (dto.sharedRoomCapacity !== undefined && dto.sharedRoomCapacity !== existing.sharedRoomCapacity) {
         await tx.hotelRoom.updateMany({ where: { type: 'SHARED', hotelBooking: { tripId: id } }, data: { capacity: dto.sharedRoomCapacity } });
+      }
+
+      if (dto.departureAreas) {
+        await tx.tripDepartureArea.deleteMany({ where: { tripId: id } });
+        if (dto.departureAreas.length) await tx.tripDepartureArea.createMany({ data: this.toDepartureAreas(dto.departureAreas).map((area) => ({ tripId: id, ...area })) });
       }
 
       if (dto.boardingPoints) {
@@ -3076,6 +3113,11 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
         for (const point of points) await tx.boardingPoint.update({ where: { id: point.id }, data: { time: clock(point.time) } });
         const stops = await tx.itineraryStop.findMany({ where: { tripId: row.id }, select: { id: true, time: true } });
         for (const stop of stops) await tx.itineraryStop.update({ where: { id: stop.id }, data: { time: clock(stop.time) } });
+        // The extra departure cities move with the bus.
+        const areas = await tx.tripDepartureArea.findMany({ where: { tripId: row.id }, select: { id: true, departureTime: true } });
+        for (const area of areas) {
+          await tx.tripDepartureArea.update({ where: { id: area.id }, data: { departureTime: new Date(area.departureTime.getTime() + row.departureTime.getTime() - before.getTime()) } });
+        }
         // Each booking keeps a copy of its gathering time for its ticket and reminders.
         const bookings = await tx.booking.findMany({ where: { tripId: row.id, boardingPointTime: { not: null } }, select: { id: true, boardingPointTime: true } });
         for (const booking of bookings) await tx.booking.update({ where: { id: booking.id }, data: { boardingPointTime: clock(booking.boardingPointTime!) } });

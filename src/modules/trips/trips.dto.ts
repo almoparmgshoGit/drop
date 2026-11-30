@@ -91,6 +91,20 @@ class BoardingPointDto {
   area?: string;
 }
 
+class DepartureAreaDto {
+  @IsString()
+  @Length(1, 100)
+  city: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  station?: string;
+
+  @IsDateString()
+  departureTime: string;
+}
+
 class ItineraryStopDto {
   @IsString()
   @Length(1, 150)
@@ -409,6 +423,14 @@ export class CreateTripDto {
   @ValidateNested({ each: true })
   @Type(() => BoardingPointDto)
   boardingPoints?: BoardingPointDto[];
+
+  /** Extra cities the same bus leaves from, each like the trip's own departure. An edit replaces the whole list. */
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(10)
+  @ValidateNested({ each: true })
+  @Type(() => DepartureAreaDto)
+  departureAreas?: DepartureAreaDto[];
 
   @IsOptional()
   @IsArray()

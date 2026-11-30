@@ -721,6 +721,8 @@ model Trip {
   bookings                   Booking[]
   boardingPoints             BoardingPoint[]
   itineraryStops             ItineraryStop[]
+  /// Extra cities the same bus leaves from, each with its own departure; empty for a trip leaving from its origin only.
+  departureAreas             TripDepartureArea[]
   images                     TripImage[]
   customerComplaints         CustomerComplaint[]
   services                   TripService[]
@@ -1012,6 +1014,21 @@ model BoardingPoint {
   /// destination. Null is the trip's own origin, so every trip made before areas keeps its points as they were.
   area            String?
   currentForTrips Trip[]  @relation("TripCurrentPoint")
+}
+
+/// Another city the same bus leaves from on its way to the trip's destination, set up like the trip's own departure:
+/// its own day, time and station. Its gathering points are the trip's boarding points whose area is this city.
+model TripDepartureArea {
+  id            String   @id @default(uuid())
+  tripId        String
+  trip          Trip     @relation(fields: [tripId], references: [id], onDelete: Cascade)
+  city          String
+  station       String?
+  departureTime DateTime
+  sortOrder     Int      @default(0)
+
+  @@index([tripId])
+  @@index([city, departureTime])
 }
 
 model ItineraryStop {
