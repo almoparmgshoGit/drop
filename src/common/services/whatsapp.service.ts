@@ -108,6 +108,19 @@ export class WhatsAppService {
     return messageId === undefined || messageId === null ? null : `ultramsg:${String(messageId)}`;
   }
 
+  /** A picture with an optional caption, through UltraMsg; the image is base64, with or without its data: prefix. */
+  async sendImage(phone: string, base64: string, caption?: string) {
+    const image = base64.replace(/^data:[^;]+;base64,/, '');
+    const body = await this.ultramsgCall('messages/image', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ to: `+${toWhatsAppNumber(phone)}`, image, ...(caption ? { caption: caption.slice(0, 1024) } : {}) }).toString(),
+    });
+    const messageId: unknown = body?.id;
+    if (body?.sent !== 'true' && body?.sent !== true) throw new WhatsAppError('رد UltraMsg برد غير متوقع', 'TEMPORARY');
+    return messageId === undefined || messageId === null ? null : `ultramsg:${String(messageId)}`;
+  }
+
   private async keys() {
     const [apiUrl, phoneId, businessId, token] = await Promise.all([
       this.integrations.value('whatsappApiUrl'),

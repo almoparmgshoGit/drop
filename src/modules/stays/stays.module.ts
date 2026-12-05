@@ -1,4 +1,5 @@
-import { Body, Controller, Get, Headers, HttpCode, Module, Param, Patch, Post, Query, Req } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Get, Headers, HttpCode, Module, Param, Patch, Post, Query, Req, UploadedFiles, UseInterceptors } from '@nestjs/common';
+import { FilesInterceptor } from '@nestjs/platform-express';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
 import { Public, RequirePermission } from '../../common/decorators/auth.decorators';
@@ -12,6 +13,7 @@ import {
   RateStayDto,
   RejectStayCancelDto,
   RequestStayCancelDto,
+  SendStayWhatsappDto,
   StayHotelsQuery,
   StayQuoteDto,
   UpdateHotelRatingDto,
@@ -19,6 +21,9 @@ import {
 import { StaysService } from './stays.service';
 import { BranchesModule } from '../branches/branches.module';
 import { CashModule } from '../cash/cash.module';
+
+const MAX_WHATSAPP_IMAGES = 3;
+const MAX_WHATSAPP_IMAGE_BYTES = 5 * 1024 * 1024;
 
 /** Hotel-only stays ("سكن فقط") the customer books from the app, with no trip. */
 @ApiTags('Stays')
@@ -123,6 +128,25 @@ class AdminStaysController {
   @ApiOperation({ summary: 'Take a payment for what a stay still owes; cash goes into the employee\'s drawer' })
   collect(@Req() req, @Param('id') id: string, @Body() dto: CollectStayDto) {
     return this.stays.collect(req.user, id, dto);
+  }
+
+  @Get(':id/printable')
+  @RequirePermission('bookings.view')
+  @ApiOperation({ summary: 'A stay with what its card, invoice and thermal receipt print: seller, QR, amount in words' })
+  printable(@Param('id') id: string) {
+    return this.stays.printable(id);
+  }
+
+  @Post(':id/whatsapp')
+  @HttpCode(200)
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
+  @RequirePermission('bookings.view')
+  @UseInterceptors(FilesInterceptor('images', MAX_WHATSAPP_IMAGES, { limits: { fileSize: MAX_WHATSAPP_IMAGE_BYTES } }))
+  @ApiOperation({ summary: 'Send the stay\'s card and invoice to the customer as pictures; sent: false when the account cannot' })
+  whatsapp(@Param('id') id: string, @Body() dto: SendStayWhatsappDto, @UploadedFiles() files?: { buffer: Buffer; mimetype: string }[]) {
+    const images = files ?? [];
+    if (images.some((file) => !['image/png', 'image/jpeg'].includes(file.mimetype))) throw new BadRequestException('الصور بصيغة PNG أو JPEG فقط');
+    return this.stays.sendWhatsapp(id, images.map((file) => ({ data: file.buffer.toString('base64') })), dto.text);
   }
 
   @Get(':id')

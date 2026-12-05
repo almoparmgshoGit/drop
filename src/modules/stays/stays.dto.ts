@@ -277,3 +277,11 @@ export class CollectStayDto extends StayPaymentDto {
   @MaxLength(80)
   idempotencyKey?: string;
 }
+
+/** The pictures come as files (images); the text is the message sent after them, or the caption when there is one picture. */
+export class SendStayWhatsappDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(4000)
+  text?: string;
+}

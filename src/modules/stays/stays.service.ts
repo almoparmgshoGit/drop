@@ -13,6 +13,9 @@ import { SERVICE_SELECT } from '../../common/utils/services.util';
 import { RIYADH_OFFSET_MS, riyadhDate } from '../../common/utils/time.util';
 import { randomCode, toHalalas, toSar } from '../bookings/bookings.service';
 import { normalizeSaudiPhone } from '../../common/utils/phone.util';
+import { InvoiceLedgerService } from '../../common/services/invoice-ledger.service';
+import { WhatsAppError, WhatsAppService } from '../../common/services/whatsapp.service';
+import { amountInWords, zatcaQr } from '../../common/utils/invoice.util';
 import { BranchBookingsService } from '../branches/branch-bookings.service';
 import { CashActor, CashService } from '../cash/cash.service';
 import { MAX_STAY_NIGHTS } from './stays.dto';
@@ -80,6 +83,8 @@ export class StaysService {
     private appSettings: AppSettingsService,
     private cash: CashService,
     private branchBookings: BranchBookingsService,
+    private ledger: InvoiceLedgerService,
+    private whatsapp: WhatsAppService,
   ) {}
 
   // ---------------------------------------------------------------- pricing
@@ -551,6 +556,49 @@ export class StaysService {
     const stay = await this.prisma.stayBooking.findUnique({ where: { id }, include: ADMIN_STAY_INCLUDE });
     if (!stay) throw new NotFoundException('حجز السكن غير موجود');
     return { ...this.toItem(stay), customer: stay.user, cancellation: await this.cancellationInfo(stay) };
+  }
+
+  /**
+   * What the stay's printed papers need beyond the stay itself: the seller as the invoice settings name it, the amount in words
+   * and the tax authority's QR (phase 1, built from the stay's own figures; stays have no signed e-invoice).
+   */
+  async printable(id: string) {
+    const stay = await this.adminDetail(id);
+    const [settings, hotel] = await Promise.all([
+      this.ledger.invoiceSettings(this.prisma),
+      this.prisma.hotel.findUnique({ where: { id: stay.hotel.id }, select: { privateRoomPrice: true } }),
+    ]);
+    const seller = { name: settings.sellerName, tagline: settings.sellerTagline, vatNumber: settings.vatNumber, crNumber: settings.crNumber, city: settings.sellerCity };
+    return {
+      ...stay,
+      // Today's price of the room; the stay's own total is what was charged.
+      roomPrice: hotel?.privateRoomPrice == null ? null : Number(hotel.privateRoomPrice),
+      seller,
+      amountInWords: amountInWords(stay.totalPrice),
+      qr: seller.vatNumber ? zatcaQr({ seller: seller.name, vatNumber: seller.vatNumber, issuedAt: new Date(stay.createdAt), total: stay.totalPrice, vat: stay.vatAmount }) : null,
+      contacts: settings.invoiceContacts.split('\n').map((line) => line.trim()).filter(Boolean),
+      footer: settings.invoiceFooter,
+    };
+  }
+
+  /**
+   * Sends the stay's card and invoice to the customer as pictures when the WhatsApp account takes free messages (UltraMsg).
+   * Meta's account sends approved templates only, so there it answers sent: false and the panel opens a text message instead.
+   */
+  async sendWhatsapp(id: string, images: { data: string; caption?: string }[], text?: string) {
+    const stay = await this.prisma.stayBooking.findUnique({ where: { id }, select: { user: { select: { phone: true } } } });
+    if (!stay) throw new NotFoundException('حجز السكن غير موجود');
+    if (!(await this.whatsapp.isFreeText()) || !(await this.whatsapp.isConfigured())) {
+      return { sent: false, reason: 'حساب واتساب لا يرسل الصور، فتحنا رسالة نصية بدلها' };
+    }
+    try {
+      for (const image of images) await this.whatsapp.sendImage(stay.user.phone, image.data, image.caption);
+      if (text?.trim()) await this.whatsapp.sendText(stay.user.phone, text);
+      return { sent: true };
+    } catch (err) {
+      if (err instanceof WhatsAppError) return { sent: false, reason: err.message };
+      throw err;
+    }
   }
 
   /** Approves the customer's request, or cancels on staff's own decision; the refund goes to the wallet as ordinary money. */
