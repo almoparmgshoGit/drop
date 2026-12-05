@@ -151,6 +151,11 @@ export class BalanceQuery {
   @IsOptional() @IsString() @Length(1, 60) invoiceId?: string;
 }
 
+export class NextCodeQuery {
+  @IsEnum(FinanceVoucherKind) kind: FinanceVoucherKind;
+  @Matches(DAY) date: string;
+}
+
 export class SearchQuery {
   @IsOptional() @trimmed() @IsString() @MaxLength(60) q?: string;
 }

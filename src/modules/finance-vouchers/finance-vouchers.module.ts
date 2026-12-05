@@ -9,7 +9,7 @@ import { MAX_INVOICE_BYTES, MAX_INVOICES, UploadedInvoice } from '../cash/cash.s
 import { HotelsService } from '../hotels/hotels.service';
 import { TripAccountsService } from '../invoices/trip-accounts.service';
 import { CompaniesService } from './companies.service';
-import { BalanceQuery, CompanyDto, CompanyInvoiceDto, CompanyInvoicesQuery, ReasonDto, SearchQuery, SupplierDto, VoucherFormDto, VoucherIdsDto, VouchersQuery } from './finance-vouchers.dto';
+import { BalanceQuery, CompanyDto, CompanyInvoiceDto, CompanyInvoicesQuery, NextCodeQuery, ReasonDto, SearchQuery, SupplierDto, VoucherFormDto, VoucherIdsDto, VouchersQuery } from './finance-vouchers.dto';
 import { FinanceVouchersService } from './finance-vouchers.service';
 
 class UpdateCompanyDto extends PartialType(CompanyDto) {}
@@ -49,6 +49,13 @@ export class FinanceVouchersController {
   @ApiOperation({ summary: 'Passenger accounts by name or phone, for a receipt from a customer' })
   customers(@Query() query: SearchQuery) {
     return this.vouchers.searchCustomers(query.q);
+  }
+
+  @Get('next-code')
+  @RequirePermission('vouchers.create')
+  @ApiOperation({ summary: 'The number the next receipt or payment voucher of a month would take' })
+  nextCode(@Query() query: NextCodeQuery) {
+    return this.vouchers.nextCode(query);
   }
 
   @Get('balance')

@@ -11,7 +11,7 @@ import { assertPeriodOpen } from '../closings/period-lock';
 import { EXPENSE_CATEGORY_LABELS } from '../closings/general-expenses.service';
 import { HotelsService } from '../hotels/hotels.service';
 import { CompaniesService } from './companies.service';
-import { BalanceQuery, VoucherFormDto, VouchersQuery } from './finance-vouchers.dto';
+import { BalanceQuery, NextCodeQuery, VoucherFormDto, VouchersQuery } from './finance-vouchers.dto';
 import {
   companyBalance,
   Db,
@@ -21,6 +21,7 @@ import {
   KIND_LABELS,
   METHOD_LABELS,
   nextCode,
+  peekCode,
   PARTY_LABELS,
   PURPOSE_LABELS,
   sar,
@@ -32,7 +33,8 @@ import {
 
 const TX_OPTIONS = { maxWait: 10_000, timeout: 30_000 };
 const PAGE_SIZE = 50;
-const RECEIPT_PARTIES = ['CUSTOMER', 'COMPANY', 'FREE'];
+// A hotel or bus office may pay back (a refund or a settlement); that receipt is cash in only, its statement is not touched.
+const RECEIPT_PARTIES = ['CUSTOMER', 'COMPANY', 'HOTEL', 'BUS_OFFICE', 'FREE'];
 const PAYMENT_PARTIES = ['SUPPLIER', 'HOTEL', 'BUS_OFFICE', 'EMPLOYEE', 'FREE'];
 
 type Party = { partyName: string; partyDetail: string | null; customerId?: string; employeeId?: string; hotelId?: string; busOfficeId?: string; companyId?: string; supplierId?: string };
@@ -132,6 +134,11 @@ export class FinanceVouchersService {
       select: { id: true, name: true, phone: true },
     });
     return users;
+  }
+
+  /** The number a voucher saved now would take; another saved first takes it, and this one the next. */
+  async nextCode(query: NextCodeQuery) {
+    return { code: await peekCode(this.prisma, query.kind === 'RECEIPT' ? 'RV' : 'PV', query.date) };
   }
 
   /** The party's balance before a new voucher: what is left on an invoice, what a company owes, or what a supplier is owed. */
@@ -249,7 +256,7 @@ export class FinanceVouchersService {
     await assertPeriodOpen(this.prisma, dto.date);
 
     const receipt = dto.kind === 'RECEIPT';
-    if (!(receipt ? RECEIPT_PARTIES : PAYMENT_PARTIES).includes(dto.partyType)) throw new BadRequestException(receipt ? 'سند القبض من عميل أو شركة أو اسم حر' : 'سند الصرف لمورد أو فندق أو مكتب باصات أو موظف أو اسم حر');
+    if (!(receipt ? RECEIPT_PARTIES : PAYMENT_PARTIES).includes(dto.partyType)) throw new BadRequestException(receipt ? 'سند القبض من عميل أو شركة أو فندق أو مكتب باصات أو اسم حر' : 'سند الصرف لمورد أو فندق أو مكتب باصات أو موظف أو اسم حر');
     const party = await this.resolveParty(dto);
 
     let purpose: Prisma.FinanceVoucherCreateInput['purpose'] = null;
@@ -293,7 +300,8 @@ export class FinanceVouchersService {
     }
 
     const partyId = party.companyId ?? party.supplierId ?? party.hotelId ?? party.busOfficeId;
-    const balanceBefore = await this.balanceBefore(this.prisma, dto.partyType, partyId, { month: statementMonth ?? undefined, invoiceId: companyInvoiceId ?? undefined });
+    // What a hotel or bus office is owed falls by a payment only, so a receipt from one shows no balance.
+    const balanceBefore = receipt && (dto.partyType === 'HOTEL' || dto.partyType === 'BUS_OFFICE') ? null : await this.balanceBefore(this.prisma, dto.partyType, partyId, { month: statementMonth ?? undefined, invoiceId: companyInvoiceId ?? undefined });
 
     return {
       data: {

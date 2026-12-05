@@ -38,6 +38,13 @@ export async function nextCode(db: Db, prefix: string, day: string) {
   return `${key}-${String(row.value).padStart(4, '0')}`;
 }
 
+/** The number the next document of a series in a month would take, for showing on a form before it is saved. */
+export async function peekCode(db: Db, prefix: string, day: string) {
+  const key = `${prefix}-${yymm(day)}`;
+  const counter = await db.documentCounter.findUnique({ where: { key } });
+  return `${key}-${String((counter?.value ?? 0) + 1).padStart(4, '0')}`;
+}
+
 /** What is left on a company invoice in halalas: its total less the standing receipts against it (one voucher may be left out). */
 export async function invoiceRemaining(db: Db, invoice: { id: string; total: Prisma.Decimal }, exceptVoucherId?: string) {
   const paid = await db.financeVoucher.aggregate({
