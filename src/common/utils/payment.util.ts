@@ -55,7 +55,22 @@ export function splitOriginalRefund(refund: number, received: number, collection
 }
 
 type BilledRoom = { type: RoomType; _count: { occupants: number } };
-type CostedHotelBooking = { nightlyRate: Money; privateNightlyRate?: Money | null; rateUnit: HotelRateUnit; extraCost: Money; checkIn: Date; checkOut: Date; rooms: BilledRoom[] };
+type CostedHotelBooking = {
+  nightlyRate: Money;
+  privateNightlyRate?: Money | null;
+  /** Required, so every query that costs a stay must select them and none forgets the early check-in. */
+  earlyCheckIn: boolean;
+  earlyCheckInRate: Money | null;
+  rateUnit: HotelRateUnit;
+  extraCost: Money;
+  checkIn: Date;
+  checkOut: Date;
+  rooms: BilledRoom[];
+};
+
+/** What an early check-in night costs, in halalas: the set rate, or half the room type's nightly rate when none is set. */
+export const earlyCheckInRateOf = (earlyCheckInRate: Money | null | undefined, nightlyRate: number) =>
+  earlyCheckInRate === null || earlyCheckInRate === undefined ? Math.round(nightlyRate / 2) : halalas(earlyCheckInRate);
 
 /** What the hotel bills on: each room with someone in it, or each person when the contract is by the bed. */
 export function billedUnits(booking: { rateUnit: HotelRateUnit; rooms: { _count: { occupants: number } }[] }) {
@@ -70,6 +85,7 @@ export const hotelNights = (booking: { checkIn: Date; checkOut: Date }) =>
 /**
  * The stay's cost by room type, in halalas: shared rooms at nightlyRate, private ones at
  * privateNightlyRate (or nightlyRate when the hotel has no separate private cost). Without extraCost.
+ * With an early check-in the first night is billed at the early check-in rate and the rest at the normal one.
  */
 export function hotelCostByType(booking: CostedHotelBooking) {
   const nights = hotelNights(booking);
@@ -79,7 +95,10 @@ export function hotelCostByType(booking: CostedHotelBooking) {
       const rate = halalas(type === 'PRIVATE' ? (booking.privateNightlyRate ?? booking.nightlyRate) : booking.nightlyRate);
       const units = billedUnits({ rateUnit: booking.rateUnit, rooms });
       const occupied = rooms.filter((room) => room._count.occupants > 0).length;
-      return { type, rooms: occupied, units, nights, rate, amount: rate * units * nights };
+      const early = booking.earlyCheckIn && nights > 0;
+      const earlyRate = early ? earlyCheckInRateOf(booking.earlyCheckInRate, rate) : 0;
+      const amount = early ? units * (earlyRate + rate * (nights - 1)) : rate * units * nights;
+      return { type, rooms: occupied, units, nights, rate, earlyCheckIn: early, earlyRate, amount };
     })
     .filter((row) => row.rooms > 0);
 }

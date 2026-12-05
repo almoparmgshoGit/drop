@@ -36,6 +36,7 @@ import {
   RoomNumbersDto,
 } from './hotels.dto';
 import { tripClosing } from '../closings/period-lock';
+import { assertTripAccountOpen } from '../../common/utils/trip-account-lock.util';
 
 /** A room waiting for the hotel's number is listed by its place on the sheet. Typed numbers may not look like one. */
 export const ROOM_PLACEHOLDER = 'غرفة';
@@ -136,7 +137,7 @@ export class HotelsService {
       (await this.prisma.hotel.findMany({ orderBy: [{ isActive: 'desc' }, { name: 'asc' }], include: HOTEL_PROFILE })).map(withHotelServices),
     );
     // The contract rate is a purchase price, so only ranks allowed to see costs get it.
-    return actor.permissions.includes('hotels.rates') ? hotels : hotels.map(({ nightlyRate, privateNightlyRate, ...hotel }) => hotel);
+    return actor.permissions.includes('hotels.rates') ? hotels : hotels.map(({ nightlyRate, privateNightlyRate, earlyCheckInRate, ...hotel }) => hotel);
   }
 
   /** Every registered hotel, booked or not, with what is happening in it today. */
@@ -155,11 +156,11 @@ export class HotelsService {
       },
     });
     const canSeeRates = actor.permissions.includes('hotels.rates');
-    return (await withHotelRatings(this.prisma, hotels.map(withHotelServices))).map(({ bookings, roomBlocks, _count, nightlyRate, privateNightlyRate, ...hotel }) => {
+    return (await withHotelRatings(this.prisma, hotels.map(withHotelServices))).map(({ bookings, roomBlocks, _count, nightlyRate, privateNightlyRate, earlyCheckInRate, ...hotel }) => {
       const current = bookings.filter((b) => b.checkIn <= today).flatMap((b) => b.rooms);
       return {
         ...hotel,
-        ...(canSeeRates && { nightlyRate, privateNightlyRate }),
+        ...(canSeeRates && { nightlyRate, privateNightlyRate, earlyCheckInRate }),
         occupiedRooms: current.filter((r) => r._count.occupants > 0).length,
         guests: current.reduce((sum, r) => sum + r._count.occupants, 0),
         upcomingBookings: bookings.filter((b) => b.checkIn > today).length,
@@ -219,9 +220,9 @@ export class HotelsService {
     if (!hotel) throw new NotFoundException('الفندق غير موجود');
 
     const canSeeRates = actor.permissions.includes('hotels.rates');
-    const { bookings, complaints, roomBlocks, nightlyRate, privateNightlyRate, ...details } = withHotelServices(hotel);
+    const { bookings, complaints, roomBlocks, nightlyRate, privateNightlyRate, earlyCheckInRate, ...details } = withHotelServices(hotel);
     return {
-      hotel: { ...details, ...(canSeeRates && { nightlyRate, privateNightlyRate }), rating: (await hotelRatingSummaries(this.prisma, [hotel.id])).get(hotel.id) ?? NO_RATINGS },
+      hotel: { ...details, ...(canSeeRates && { nightlyRate, privateNightlyRate, earlyCheckInRate }), rating: (await hotelRatingSummaries(this.prisma, [hotel.id])).get(hotel.id) ?? NO_RATINGS },
       roomBlocks,
       bookings: bookings.map((b) => {
         const occupied = b.rooms.filter((r) => r.occupants.length > 0).length;
@@ -236,6 +237,7 @@ export class HotelsService {
           nights: nightsBetween(b.checkIn, b.checkOut),
           mealPlan: b.mealPlan,
           notes: b.notes,
+          earlyCheckIn: b.earlyCheckIn,
           occupiedRooms: occupied,
           rooms: b.rooms.map((r) => ({
             id: r.id,
@@ -259,6 +261,7 @@ export class HotelsService {
           ...(canSeeRates && {
             nightlyRate: money(b.nightlyRate),
             privateNightlyRate: b.privateNightlyRate === null ? null : money(b.privateNightlyRate),
+            earlyCheckInRate: b.earlyCheckInRate === null ? null : money(b.earlyCheckInRate),
             rateUnit: b.rateUnit,
             cost: bookingCost({ ...b, rooms: b.rooms.map((r) => ({ type: r.type, _count: { occupants: r.occupants.length } })) }),
           }),
@@ -636,7 +639,7 @@ export class HotelsService {
     const hotel = hotelId
       ? await this.prisma.hotel.findUnique({
           where: { id: hotelId },
-          select: { id: true, name: true, city: true, phone: true, contactName: true, address: true, rateUnit: true, nightlyRate: true, privateNightlyRate: true },
+          select: { id: true, name: true, city: true, phone: true, contactName: true, address: true, rateUnit: true, nightlyRate: true, privateNightlyRate: true, earlyCheckInRate: true },
         })
       : null;
     if (hotelId && !hotel) throw new NotFoundException('الفندق غير موجود');
@@ -674,6 +677,8 @@ export class HotelsService {
         tripCode: true,
         tripStatus: true,
         departureTime: true,
+        financeClosedAt: true,
+        reverseOf: { select: { financeClosedAt: true } },
         hotelBookings: {
           orderBy: { number: 'asc' },
           select: {
@@ -685,6 +690,8 @@ export class HotelsService {
             checkOut: true,
             nightlyRate: true,
             privateNightlyRate: true,
+            earlyCheckIn: true,
+            earlyCheckInRate: true,
             rateUnit: true,
             extraCost: true,
             hasTaxInvoice: true,
@@ -726,8 +733,11 @@ export class HotelsService {
           checkOut: booking.checkOut,
           nights: nightsBetween(booking.checkIn, booking.checkOut),
           rateUnit: booking.rateUnit,
+          earlyCheckIn: booking.earlyCheckIn,
+          // A finished trip is still editable here, but not once its accounts are closed.
+          tripClosed: Boolean(trip.financeClosedAt || trip.reverseOf?.financeClosedAt),
           rooms,
-          byType: byType.map((row) => ({ ...row, rate: sar(row.rate), amount: sar(row.amount) })),
+          byType: byType.map((row) => ({ ...row, rate: sar(row.rate), earlyRate: sar(row.earlyRate), amount: sar(row.amount) })),
           extraCost: money(booking.extraCost),
           cost: sar(cost),
           hasTaxInvoice: booking.hasTaxInvoice,
@@ -765,7 +775,12 @@ export class HotelsService {
     }
 
     return {
-      hotel: hotel && { ...hotel, nightlyRate: money(hotel.nightlyRate), privateNightlyRate: hotel.privateNightlyRate === null ? null : money(hotel.privateNightlyRate) },
+      hotel: hotel && {
+        ...hotel,
+        nightlyRate: money(hotel.nightlyRate),
+        privateNightlyRate: hotel.privateNightlyRate === null ? null : money(hotel.privateNightlyRate),
+        earlyCheckInRate: hotel.earlyCheckInRate === null ? null : money(hotel.earlyCheckInRate),
+      },
       from,
       to,
       scope: endedOnly ? 'ended' : 'all',
@@ -1025,10 +1040,11 @@ export class HotelsService {
           supplierReference: b.supplierReference,
           mealPlan: b.mealPlan,
           notes: b.notes,
+          earlyCheckIn: b.earlyCheckIn,
           rooms: b.rooms
             .map((r) => ({ id: r.id, number: r.number, numbered: r.numbered, seq: r.seq, type: r.type, capacity: r.capacity, floor: r.floor, occupants: r._count.occupants }))
             .sort((x, y) => (x.seq ?? Infinity) - (y.seq ?? Infinity) || (parseInt(x.number, 10) || 0) - (parseInt(y.number, 10) || 0)),
-          ...(canSeeRates && { nightlyRate: money(b.nightlyRate), privateNightlyRate: b.privateNightlyRate === null ? null : money(b.privateNightlyRate), rateUnit: b.rateUnit, extraCost: money(b.extraCost), cost: bookingCost(b) }),
+          ...(canSeeRates && { nightlyRate: money(b.nightlyRate), privateNightlyRate: b.privateNightlyRate === null ? null : money(b.privateNightlyRate), earlyCheckInRate: b.earlyCheckInRate === null ? null : money(b.earlyCheckInRate), rateUnit: b.rateUnit, extraCost: money(b.extraCost), cost: bookingCost(b) }),
         };
       }),
       passengers,
@@ -1054,6 +1070,8 @@ export class HotelsService {
         checkOut,
         nightlyRate: canSetRates && dto.nightlyRate !== undefined ? dto.nightlyRate : hotel.nightlyRate,
         privateNightlyRate: canSetRates && dto.privateNightlyRate !== undefined ? dto.privateNightlyRate : hotel.privateNightlyRate,
+        earlyCheckInRate: canSetRates && dto.earlyCheckInRate !== undefined ? dto.earlyCheckInRate : hotel.earlyCheckInRate,
+        earlyCheckIn: canSetRates ? dto.earlyCheckIn ?? false : false,
         rateUnit: hotel.rateUnit,
         extraCost: canSetRates ? dto.extraCost ?? 0 : 0,
         supplierReference: dto.supplierReference || null,
@@ -1076,7 +1094,7 @@ export class HotelsService {
    */
   async updateBooking(actor: HotelActor, id: string, dto: UpdateHotelBookingDto) {
     const canSetRates = actor.permissions.includes('hotels.rates');
-    if (!canSetRates && (dto.nightlyRate !== undefined || dto.privateNightlyRate !== undefined || dto.extraCost !== undefined)) {
+    if (!canSetRates && (dto.nightlyRate !== undefined || dto.privateNightlyRate !== undefined || dto.earlyCheckInRate !== undefined || dto.earlyCheckIn !== undefined || dto.extraCost !== undefined)) {
       throw new ForbiddenException('تعديل الأسعار يحتاج صلاحية أسعار الفنادق');
     }
     return this.prisma.$transaction(async (tx) => {
@@ -1120,6 +1138,8 @@ export class HotelsService {
           checkOut,
           nightlyRate: dto.nightlyRate,
           privateNightlyRate: dto.privateNightlyRate,
+          earlyCheckInRate: dto.earlyCheckInRate,
+          earlyCheckIn: dto.earlyCheckIn,
           extraCost: dto.extraCost,
           supplierReference: optionalText(dto.supplierReference),
           mealPlan: optionalText(dto.mealPlan),
@@ -1127,6 +1147,23 @@ export class HotelsService {
         },
       });
       return { id: saved.id, reference: hotelBookingReference(saved.number) };
+    }, TX_OPTIONS);
+  }
+
+  /**
+   * Marks a stay's first night as an early check-in (or clears it) from the hotel statement. Unlike the other edits this works
+   * after the trip ended, since the hotel's bill often comes then; it stops once the trip's accounts are closed.
+   */
+  async setEarlyCheckIn(id: string, earlyCheckIn: boolean) {
+    return this.prisma.$transaction(async (tx) => {
+      const booking = await tx.hotelBooking.findUnique({ where: { id }, select: { status: true, tripId: true } });
+      if (!booking) throw new NotFoundException('حجز الفندق غير موجود');
+      if (booking.status !== 'CONFIRMED') throw new ConflictException('لا يمكن تعديل حجز فندق ملغى');
+      await assertTripAccountOpen(tx, booking.tripId, 'تعديل الدخول المبكر');
+      const closing = await tripClosing(tx, booking.tripId);
+      if (closing) throw new ConflictException(`الرحلة مغلقة ماليًا (${closing.label})، فلا يمكن تعديل الدخول المبكر`);
+      const saved = await tx.hotelBooking.update({ where: { id }, data: { earlyCheckIn } });
+      return { id: saved.id, earlyCheckIn: saved.earlyCheckIn };
     }, TX_OPTIONS);
   }
 
@@ -1653,6 +1690,7 @@ export class HotelsService {
             checkOut: new Date(checkIn.getTime() + nights * DAY_MS),
             nightlyRate: hotel.nightlyRate,
             privateNightlyRate: hotel.privateNightlyRate,
+            earlyCheckInRate: hotel.earlyCheckInRate,
             rateUnit: hotel.rateUnit,
             createdById: actor.userId,
           },

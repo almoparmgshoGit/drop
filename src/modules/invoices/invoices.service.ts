@@ -468,7 +468,7 @@ export class InvoicesService {
           busCost: { select: { rentHasTaxInvoice: true } },
           hotelBookings: {
             where: { status: 'CONFIRMED', hasTaxInvoice: true },
-            select: { nightlyRate: true, privateNightlyRate: true, rateUnit: true, extraCost: true, checkIn: true, checkOut: true, rooms: { select: { type: true, _count: { select: { occupants: true } } } } },
+            select: { nightlyRate: true, privateNightlyRate: true, earlyCheckIn: true, earlyCheckInRate: true, rateUnit: true, extraCost: true, checkIn: true, checkOut: true, rooms: { select: { type: true, _count: { select: { occupants: true } } } } },
           },
         },
       }),

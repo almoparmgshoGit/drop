@@ -431,6 +431,60 @@ export class RoomCardsService {
     });
     return { templates, cards };
   }
+
+  /**
+   * The card of a hotel-only stay (سكن فقط): always a private room, so the hotel's private design, else its design for
+   * both, else the general ones the same way. A stay has no room number or trip, so those values are empty; its guests
+   * fill the guests list. Null when no design is active.
+   */
+  async forStay(stay: {
+    reference: string;
+    customerName: string | null;
+    customerPhone: string;
+    hotel: { id: string; name: string; city: string };
+    checkIn: Date;
+    checkOut: Date;
+    nights: number;
+    guests: { fullName: string; phone?: string | null }[];
+  }) {
+    const designs = await this.prisma.roomCardTemplate.findMany({
+      where: { isActive: true, OR: [{ hotelId: null }, { hotelId: stay.hotel.id }] },
+      select: { ...PUBLIC_TEMPLATE_SELECT, hotelId: true, roomType: true },
+    });
+    const pick = (hotelId: string | null) => designs.find((d) => d.hotelId === hotelId && d.roomType === 'PRIVATE') ?? designs.find((d) => d.hotelId === hotelId && d.roomType === null);
+    const design = pick(stay.hotel.id) ?? pick(null);
+    if (!design) return null;
+    const { hotelId: _hotel, roomType: _type, ...publicDesign } = design;
+    const names = stay.guests.map((guest) => guest.fullName).filter(Boolean);
+    const first = names[0] ?? stay.customerName ?? '';
+    const values: Record<RoomCardVariable, string> = {
+      passengerName: first,
+      roomNumber: '',
+      hotelName: stay.hotel.name,
+      hotelCity: stay.hotel.city,
+      roomType: 'غرفة خاصة',
+      checkIn: formatDay(stay.checkIn),
+      checkOut: formatDay(stay.checkOut),
+      nights: String(stay.nights),
+      mealPlan: '',
+      bookingReference: stay.reference,
+      seatNumber: '',
+      supervisorName: '',
+      supervisorPhone: '',
+      roommates: names.slice(1).join('، '),
+    };
+    const occupants: RoomCardOccupant[] = (stay.guests.length ? stay.guests : [{ fullName: first, phone: stay.customerPhone }]).map((guest, index) => ({
+      name: guest.fullName,
+      phone: guest.phone || (index === 0 ? stay.customerPhone : null),
+      seat: null,
+      isSelf: index === 0,
+    }));
+    return {
+      design: { ...publicDesign, back: publicDesign.back ?? (defaultBack(publicDesign.background) as Prisma.JsonValue) },
+      values,
+      occupants,
+    };
+  }
 }
 
 @ApiTags('Room cards')

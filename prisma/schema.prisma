@@ -1698,6 +1698,9 @@ model Hotel {
   rateUnit              HotelRateUnit         @default(ROOM)
   /// What the company pays a night for a private room (or a bed in one when rateUnit is BED); null = nightlyRate.
   privateNightlyRate    Decimal?              @db.Decimal(10, 2)
+  /// What the company pays the hotel for an early check-in (the stay's first night), per room or bed as rateUnit says;
+  /// null = half that room type's nightly cost. Between the company and the hotel only: never sent to customers.
+  earlyCheckInRate      Decimal?              @db.Decimal(10, 2)
   /// Customer prices copied to a trip when this hotel is chosen; nightlyRate above is what the company pays.
   bedPrice              Decimal?              @db.Decimal(10, 2)
   privateRoomPrice      Decimal?              @db.Decimal(10, 2)
@@ -1739,6 +1742,10 @@ model HotelBooking {
   rateUnit           HotelRateUnit      @default(ROOM)
   /// The private-room cost copied from the hotel with nightlyRate; null = private rooms cost nightlyRate too.
   privateNightlyRate Decimal?           @db.Decimal(10, 2)
+  /// The stay starts with an early check-in: its first night costs earlyCheckInRate, the rest the normal rate.
+  earlyCheckIn       Boolean            @default(false)
+  /// Copied from the hotel with the rates; null = half the room type's nightly cost.
+  earlyCheckInRate   Decimal?           @db.Decimal(10, 2)
   extraCost          Decimal            @default(0) @db.Decimal(10, 2)
   supplierReference  String?
   mealPlan           String?
@@ -3478,6 +3485,10 @@ model StayBooking {
   roomChoice         RoomType
   guests             Int
   rooms              Int               @default(1)
+  /// Staff marked the first night an early check-in. What it costs the company is earlyCheckInCost (rooms or beds × the
+  /// hotel's early check-in rate when marked). Between the company and the hotel: never sent to the app or printed for the customer.
+  earlyCheckIn       Boolean           @default(false)
+  earlyCheckInCost   Decimal?          @db.Decimal(10, 2)
   guestNames         Json?
   /// Each guest as a branch typed them: fullName, idNumber, phone, gender, nationality. The app sends names only.
   guestList          Json?

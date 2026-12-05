@@ -7,6 +7,7 @@ import {
   AssignRoomDto,
   BulkAssignRoomsDto,
   CancelHotelBookingDto,
+  HotelBookingEarlyCheckInDto,
   ComplaintTravelersQuery,
   CreateHotelBookingDto,
   UpdateHotelBookingDto,
@@ -108,6 +109,13 @@ class HotelsController {
   @ApiOperation({ summary: 'Edit a hotel booking: dates, supplier details, and its rates for whoever may set them' })
   updateBooking(@Req() req, @Param('id') id: string, @Body() dto: UpdateHotelBookingDto) {
     return this.hotels.updateBooking(req.user, id, dto);
+  }
+
+  @Patch('bookings/:id/early-check-in')
+  @RequirePermission('hotels.rates')
+  @ApiOperation({ summary: "Mark a stay's first night as an early check-in, billed at the hotel's early check-in rate (statement; company and hotel only)" })
+  setEarlyCheckIn(@Param('id') id: string, @Body() dto: HotelBookingEarlyCheckInDto) {
+    return this.hotels.setEarlyCheckIn(id, dto.earlyCheckIn);
   }
 
   @Post('bookings/:id/rooms')

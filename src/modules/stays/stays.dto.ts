@@ -259,10 +259,20 @@ export class CreateBranchStayDto extends BranchStayQuoteDto {
   @Type(() => StayPaymentDto)
   payments?: StayPaymentDto[];
 
+  /** The first night is an early check-in. Between the company and the hotel only: it adds to the hotel's cost, never to the customer's price. */
+  @IsOptional()
+  @IsBoolean()
+  earlyCheckIn?: boolean;
+
   @IsOptional()
   @IsString()
   @MaxLength(80)
   idempotencyKey?: string;
+}
+
+export class StayEarlyCheckInDto {
+  @IsBoolean()
+  earlyCheckIn: boolean;
 }
 
 export class CollectStayDto extends StayPaymentDto {

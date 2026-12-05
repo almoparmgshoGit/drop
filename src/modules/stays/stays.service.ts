@@ -12,7 +12,9 @@ import { GALLERY_SELECT } from '../../common/utils/gallery.util';
 import { SERVICE_SELECT } from '../../common/utils/services.util';
 import { RIYADH_OFFSET_MS, riyadhDate } from '../../common/utils/time.util';
 import { randomCode, toHalalas, toSar } from '../bookings/bookings.service';
+import { earlyCheckInRateOf } from '../../common/utils/payment.util';
 import { normalizeSaudiPhone } from '../../common/utils/phone.util';
+import { RoomCardsService } from '../room-cards/room-cards.module';
 import { InvoiceLedgerService } from '../../common/services/invoice-ledger.service';
 import { WhatsAppError, WhatsAppService } from '../../common/services/whatsapp.service';
 import { amountInWords, zatcaQr } from '../../common/utils/invoice.util';
@@ -85,6 +87,7 @@ export class StaysService {
     private branchBookings: BranchBookingsService,
     private ledger: InvoiceLedgerService,
     private whatsapp: WhatsAppService,
+    private roomCards: RoomCardsService,
   ) {}
 
   // ---------------------------------------------------------------- pricing
@@ -513,7 +516,38 @@ export class StaysService {
 
   // ---------------------------------------------------------------- staff
 
-  async adminList(query: AdminStaysQuery) {
+  /**
+   * What the company pays the hotel for an early check-in on the stay's first night, in riyals: the hotel's early check-in rate
+   * (half its private-room night when none is set) for each room, or each guest when the hotel bills by the bed.
+   */
+  private async earlyCheckInCost(db: Prisma.TransactionClient, hotelId: string, guests: number, rooms: number) {
+    const hotel = await db.hotel.findUnique({ where: { id: hotelId }, select: { nightlyRate: true, privateNightlyRate: true, earlyCheckInRate: true, rateUnit: true } });
+    if (!hotel) throw new NotFoundException('الفندق غير موجود');
+    const rate = earlyCheckInRateOf(hotel.earlyCheckInRate, toHalalas(hotel.privateNightlyRate ?? hotel.nightlyRate));
+    return toSar(rate * (hotel.rateUnit === 'BED' ? guests : rooms));
+  }
+
+  /** Staff-only fields of a stay: whether it starts with an early check-in, and its cost for those who may see hotel rates. */
+  private staffFields(stay: { earlyCheckIn: boolean; earlyCheckInCost: Prisma.Decimal | null }, canSeeRates: boolean) {
+    return { earlyCheckIn: stay.earlyCheckIn, ...(canSeeRates && { earlyCheckInCost: money(stay.earlyCheckInCost) }) };
+  }
+
+  /** Marks or clears the early check-in on a stay; the cost is taken at today's hotel rate. Never reaches the customer. */
+  async setEarlyCheckIn(id: string, earlyCheckIn: boolean) {
+    await this.prisma.$transaction(async (tx) => {
+      const stay = await this.lockStay(tx, id);
+      if (stay.status === 'CANCELLED') throw new ConflictException('حجز السكن ملغى');
+      await tx.stayBooking.update({
+        where: { id },
+        data: earlyCheckIn
+          ? { earlyCheckIn: true, earlyCheckInCost: await this.earlyCheckInCost(tx, stay.hotelId, stay.guests, stay.rooms) }
+          : { earlyCheckIn: false, earlyCheckInCost: null },
+      });
+    }, TX_OPTIONS);
+    return { id, earlyCheckIn };
+  }
+
+  async adminList(query: AdminStaysQuery, canSeeRates = false) {
     const today = todayDate();
     const where: Prisma.StayBookingWhereInput[] = [];
     if (query.status === 'COMPLETED') where.push({ status: 'CONFIRMED', checkOut: { lte: today } });
@@ -549,13 +583,13 @@ export class StaysService {
       }),
       this.prisma.stayBooking.count({ where: { AND: where } }),
     ]);
-    return { items: rows.map((row) => ({ ...this.toItem(row), customer: row.user })), total };
+    return { items: rows.map((row) => ({ ...this.toItem(row), ...this.staffFields(row, canSeeRates), customer: row.user })), total };
   }
 
-  async adminDetail(id: string) {
+  async adminDetail(id: string, canSeeRates = false) {
     const stay = await this.prisma.stayBooking.findUnique({ where: { id }, include: ADMIN_STAY_INCLUDE });
     if (!stay) throw new NotFoundException('حجز السكن غير موجود');
-    return { ...this.toItem(stay), customer: stay.user, cancellation: await this.cancellationInfo(stay) };
+    return { ...this.toItem(stay), ...this.staffFields(stay, canSeeRates), customer: stay.user, cancellation: await this.cancellationInfo(stay) };
   }
 
   /**
@@ -563,14 +597,28 @@ export class StaysService {
    * and the tax authority's QR (phase 1, built from the stay's own figures; stays have no signed e-invoice).
    */
   async printable(id: string) {
-    const stay = await this.adminDetail(id);
+    // The customer's papers: the early check-in is between the company and the hotel, so it stays off them.
+    const { earlyCheckIn: _early, ...stay } = await this.adminDetail(id);
     const [settings, hotel] = await Promise.all([
       this.ledger.invoiceSettings(this.prisma),
       this.prisma.hotel.findUnique({ where: { id: stay.hotel.id }, select: { privateRoomPrice: true } }),
     ]);
     const seller = { name: settings.sellerName, tagline: settings.sellerTagline, vatNumber: settings.vatNumber, crNumber: settings.crNumber, city: settings.sellerCity };
+    // The room card staff designed for this hotel's private rooms (or the general one), the same as trip travelers get.
+    const guests = stay.guestList.length ? stay.guestList : stay.guestNames.map((fullName) => ({ fullName, phone: null }));
+    const roomCard = await this.roomCards.forStay({
+      reference: stay.reference,
+      customerName: stay.customer.name,
+      customerPhone: stay.customer.phone,
+      hotel: stay.hotel,
+      checkIn: new Date(`${stay.checkIn}T00:00:00Z`),
+      checkOut: new Date(`${stay.checkOut}T00:00:00Z`),
+      nights: stay.nights,
+      guests,
+    });
     return {
       ...stay,
+      roomCard,
       // Today's price of the room; the stay's own total is what was charged.
       roomPrice: hotel?.privateRoomPrice == null ? null : Number(hotel.privateRoomPrice),
       seller,
@@ -769,6 +817,7 @@ export class StaysService {
             guestNames: guestList.map((guest) => guest.fullName),
             guestList,
             notes: dto.notes || null,
+            ...(dto.earlyCheckIn && { earlyCheckIn: true, earlyCheckInCost: await this.earlyCheckInCost(tx, quote.hotel.id, dto.guests, quote.rooms) }),
             subtotal: toSar(quote.total),
             vatAmount: toSar(quote.vat),
             totalPrice: toSar(quote.total),

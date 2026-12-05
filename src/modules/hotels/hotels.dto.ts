@@ -50,6 +50,14 @@ export class CreateHotelDto {
   @Max(1000000)
   privateNightlyRate?: number | null;
 
+  /** What the company pays the hotel for an early check-in night, per room or bed as the rate unit says; null = half the night. Never shown to customers. */
+  @IsOptional()
+  @ValidateIf((_, value) => value !== null)
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0)
+  @Max(1000000)
+  earlyCheckInRate?: number | null;
+
   @IsOptional()
   @trimmed()
   @IsString()
@@ -179,6 +187,14 @@ export class UpdateHotelDto {
   @Max(1000000)
   privateNightlyRate?: number | null;
 
+  /** What the company pays the hotel for an early check-in night, per room or bed as the rate unit says; null = half the night. Never shown to customers. */
+  @IsOptional()
+  @ValidateIf((_, value) => value !== null)
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0)
+  @Max(1000000)
+  earlyCheckInRate?: number | null;
+
   @IsOptional()
   @trimmed()
   @IsString()
@@ -301,12 +317,25 @@ export class CreateHotelBookingDto {
   @Max(1000000)
   privateNightlyRate?: number | null;
 
+  /** What the company pays the hotel for an early check-in night, per room or bed as the rate unit says; null = half the night. Never shown to customers. */
+  @IsOptional()
+  @ValidateIf((_, value) => value !== null)
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0)
+  @Max(1000000)
+  earlyCheckInRate?: number | null;
+
   /** Admin only. */
   @IsOptional()
   @IsNumber({ maxDecimalPlaces: 2 })
   @Min(0)
   @Max(10000000)
   extraCost?: number;
+
+  /** The stay's first night is an early check-in, billed at earlyCheckInRate. Needs the hotel rates permission. */
+  @IsOptional()
+  @IsBoolean()
+  earlyCheckIn?: boolean;
 
   @IsOptional()
   @trimmed()
@@ -329,6 +358,12 @@ export class CreateHotelBookingDto {
 
 /** Every field may change alone; the trip and the hotel stay, so moving to another hotel is a cancel and a new booking. */
 export class UpdateHotelBookingDto extends PartialType(OmitType(CreateHotelBookingDto, ['tripId', 'hotelId'] as const)) {}
+
+/** Marks or clears the early check-in on a stay from the hotel statement, also after the trip ended. */
+export class HotelBookingEarlyCheckInDto {
+  @IsBoolean()
+  earlyCheckIn: boolean;
+}
 
 export class CancelHotelBookingDto {
   @trimmed()

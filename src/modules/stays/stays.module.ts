@@ -14,6 +14,7 @@ import {
   RejectStayCancelDto,
   RequestStayCancelDto,
   SendStayWhatsappDto,
+  StayEarlyCheckInDto,
   StayHotelsQuery,
   StayQuoteDto,
   UpdateHotelRatingDto,
@@ -21,6 +22,7 @@ import {
 import { StaysService } from './stays.service';
 import { BranchesModule } from '../branches/branches.module';
 import { CashModule } from '../cash/cash.module';
+import { RoomCardsModule } from '../room-cards/room-cards.module';
 
 const MAX_WHATSAPP_IMAGES = 3;
 const MAX_WHATSAPP_IMAGE_BYTES = 5 * 1024 * 1024;
@@ -103,8 +105,8 @@ class AdminStaysController {
   @Get()
   @RequirePermission('hotels.view')
   @ApiOperation({ summary: 'Hotel-only stays booked from the app, filtered and paged' })
-  list(@Query() query: AdminStaysQuery) {
-    return this.stays.adminList(query);
+  list(@Req() req, @Query() query: AdminStaysQuery) {
+    return this.stays.adminList(query, req.user.permissions.includes('hotels.rates'));
   }
 
   @Post('quote')
@@ -152,8 +154,15 @@ class AdminStaysController {
   @Get(':id')
   @RequirePermission('hotels.view')
   @ApiOperation({ summary: 'One stay with its customer and cancellation terms' })
-  detail(@Param('id') id: string) {
-    return this.stays.adminDetail(id);
+  detail(@Req() req, @Param('id') id: string) {
+    return this.stays.adminDetail(id, req.user.permissions.includes('hotels.rates'));
+  }
+
+  @Patch(':id/early-check-in')
+  @RequirePermission('hotels.book')
+  @ApiOperation({ summary: "Mark a stay's first night as an early check-in (company and hotel only; the customer's price stays)" })
+  setEarlyCheckIn(@Param('id') id: string, @Body() dto: StayEarlyCheckInDto) {
+    return this.stays.setEarlyCheckIn(id, dto.earlyCheckIn);
   }
 
   @Post(':id/cancel')
@@ -195,7 +204,7 @@ class AdminHotelRatingsController {
 }
 
 @Module({
-  imports: [BranchesModule, CashModule],
+  imports: [BranchesModule, CashModule, RoomCardsModule],
   controllers: [StaysController, AdminStaysController, AdminHotelRatingsController],
   providers: [StaysService],
 })

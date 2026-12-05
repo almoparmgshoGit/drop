@@ -50,6 +50,8 @@ const ACCOUNT_SELECT = {
       id: true,
       nightlyRate: true,
       privateNightlyRate: true,
+      earlyCheckIn: true,
+      earlyCheckInRate: true,
       rateUnit: true,
       extraCost: true,
       checkIn: true,
@@ -509,7 +511,7 @@ export class TripAccountsService {
             rateUnit: booking.rateUnit,
             extraCost: Number(booking.extraCost),
             /** The room bill by room type: rooms × nights × that type's rate. */
-            byType: hotelCostByType(booking).map((row) => ({ ...row, rate: sar(row.rate), amount: sar(row.amount) })),
+            byType: hotelCostByType(booking).map((row) => ({ ...row, rate: sar(row.rate), earlyRate: sar(row.earlyRate), amount: sar(row.amount) })),
           }))
         : [],
       parties: partyTotals(standing, figures.bus, hotelBills),
