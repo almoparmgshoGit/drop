@@ -107,6 +107,8 @@ enum BookingServiceType {
   WITH_HOTEL
   WITH_VISITS
   WITH_HOTEL_VISITS
+  /// A landmarks tour inside one city (زيارة معالم فقط): no transport between cities, no stay, no way back.
+  VISITS_ONLY
 }
 
 /// What the customer bought as a whole, shown on the manifest, the rooming sheet and the customer's own screen.
@@ -685,6 +687,10 @@ model Trip {
   /// Flexible pricing on the seat price (occupancy, early bird, last minute, weekday/weekend, min/max). Null or enabled=false keeps the fixed price.
   pricingRules               Json?
   busRentalPrice             Decimal?              @db.Decimal(10, 2)
+  /// The rent was typed in for this trip, so the bus's or office's price table no longer replaces it.
+  busRentManual              Boolean               @default(false)
+  /// On an outbound: one rent for the way there and back, split in half between it and its way back (R).
+  busRentRoundTotal          Decimal?              @db.Decimal(10, 2)
   /// The bed price: charged per person when added to the base price, or its value inside it for reports.
   housingPrice               Decimal?              @db.Decimal(10, 2)
   /// When housing is included in the base price, this is the extra a private room costs.
@@ -894,6 +900,11 @@ model TripVisit {
   visitDate    DateTime?
   expectedTime String?
   duration     String?
+  /// A landmarks tour (VISITS_ONLY): minutes spent at the landmark, minutes by bus from the stop before it, and what is
+  /// done there (زيارة، صلاة، تسوق). The tour's times are worked out from these and its start.
+  stopMinutes   Int?
+  travelMinutes Int?
+  activity      String?
   sortOrder    Int       @default(0)
 }
 
@@ -1098,6 +1109,8 @@ model Bus {
   maintenanceLogs    BusMaintenanceLog[]
   /// A GPS tracker fixed in the bus; when it reports, it stands in for the supervisor's phone.
   gpsDevice          BusGpsDevice?
+  /// The bus's own rent per route (one way and round trip); trips on it take these before the office's table.
+  rates              BusRate[]
 
   @@index([officeId])
 }
@@ -1126,6 +1139,21 @@ model BusOffice {
   buses          Bus[]
   rates          BusOfficeRate[]
   payments       BusOfficePayment[]
+}
+
+/// A bus's rent for a route, set in the bus's settings. Either direction of the route matches. A trip on the bus takes the
+/// one-way price; an outbound with a way back takes the round-trip price, half on each leg. Edits flow to every trip
+/// still using the settings price whose account is not closed.
+model BusRate {
+  id             String   @id @default(uuid())
+  busId          String
+  bus            Bus      @relation(fields: [busId], references: [id], onDelete: Cascade)
+  origin         String
+  destination    String
+  price          Decimal? @db.Decimal(10, 2)
+  roundTripPrice Decimal? @db.Decimal(10, 2)
+
+  @@unique([busId, origin, destination])
 }
 
 model BusOfficeRate {
@@ -2053,6 +2081,8 @@ model Branch {
   custodies            Custody[]
   bookings             Booking[]
   collections          BookingCollection[]
+  stayBookings         StayBooking[]
+  stayCollections      StayCollection[]
   refunds              PaymentTransaction[]
   generalExpenses      GeneralExpense[]
   remittances          CashRemittance[]
@@ -2131,6 +2161,9 @@ model CashMovement {
   custody          Custody?         @relation(fields: [custodyId], references: [id], onDelete: Restrict)
   bookingId        String?
   booking          Booking?         @relation(fields: [bookingId], references: [id], onDelete: Restrict)
+  /// The hotel-only stay (سكن فقط) this cash was taken for at a branch.
+  stayBookingId    String?
+  stayBooking      StayBooking?     @relation(fields: [stayBookingId], references: [id], onDelete: Restrict)
   advanceId        String?
   advance          SalaryAdvance?   @relation(fields: [advanceId], references: [id], onDelete: Restrict)
   /// The employee a salary or settlement was paid to, so the drawer's ledger names them.
@@ -2148,6 +2181,7 @@ model CashMovement {
   @@index([sessionId, type])
   @@index([custodyId])
   @@index([bookingId])
+  @@index([stayBookingId])
   @@index([advanceId])
 }
 
@@ -3443,7 +3477,15 @@ model StayBooking {
   guests             Int
   rooms              Int               @default(1)
   guestNames         Json?
+  /// Each guest as a branch typed them: fullName, idNumber, phone, gender, nationality. The app sends names only.
+  guestList          Json?
   notes              String?
+  /// APP when the customer booked it; BRANCH when an office employee booked it for them from the panel.
+  source             BookingSource     @default(APP)
+  branchId           String?
+  branch             Branch?           @relation(fields: [branchId], references: [id], onDelete: Restrict)
+  createdById        String?
+  createdByName      String?
   /// Prices include VAT, as trip bookings do; vatAmount is the part of totalPrice that is VAT.
   subtotal           Decimal           @db.Decimal(10, 2)
   vatAmount          Decimal           @default(0) @db.Decimal(10, 2)
@@ -3465,9 +3507,32 @@ model StayBooking {
   createdAt          DateTime          @default(now())
   updatedAt          DateTime          @updatedAt
   rating             HotelRating?
+  /// What a branch took for the stay, at booking or later; the rest of totalPrice is still owed.
+  collections        StayCollection[]
+  cashMovements      CashMovement[]
 
   @@index([userId])
   @@index([hotelId, checkIn])
+  @@index([branchId])
+}
+
+/// Money a branch took for a hotel-only stay: cash goes into the employee's drawer, network and transfer are recorded only.
+model StayCollection {
+  id             String           @id @default(uuid())
+  stayBookingId  String
+  stayBooking    StayBooking      @relation(fields: [stayBookingId], references: [id], onDelete: Restrict)
+  method         CollectionMethod
+  amount         Decimal          @db.Decimal(12, 2)
+  branchId       String
+  branch         Branch           @relation(fields: [branchId], references: [id], onDelete: Restrict)
+  reference      String?
+  idempotencyKey String?          @unique
+  createdById    String
+  createdByName  String?
+  createdAt      DateTime         @default(now())
+
+  @@index([stayBookingId])
+  @@index([branchId, createdAt])
 }
 
 /// A customer's rating of a hotel stay they booked, once per stay after check-out.

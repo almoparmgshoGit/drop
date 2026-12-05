@@ -10,7 +10,7 @@ import { PAID_PAYMENT_STATUSES, paymentFigures } from '../../common/utils/paymen
 import { startOfRiyadhDay } from '../../common/utils/time.util';
 import { toHalalas, toSar } from '../bookings/bookings.service';
 import { CashActor, CashService } from './cash.service';
-import { CollectionPeriod, CollectionsQuery, CollectPaymentDto } from './collections.dto';
+import { CollectionPeriod, CollectionPhase, CollectionsQuery, CollectPaymentDto } from './collections.dto';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const PAGE_SIZE = 50;
@@ -27,8 +27,32 @@ const periodFilter = (period: CollectionPeriod, now: Date): Prisma.DateTimeFilte
   return undefined;
 };
 
+type Phase = Exclude<CollectionPhase, 'all'> | 'cancelled';
+const PHASE_KEYS: Exclude<CollectionPhase, 'all'>[] = ['upcoming', 'late', 'departed', 'onRoad', 'stopped', 'ended'];
+
+/** Where a trip stands on the road, the same reading as the trips table's row colours. */
+const tripPhase = (trip: { tripStatus: string; liveStatus: string; departureTime: Date; arrivalTime: Date }, now: Date): Phase => {
+  if (trip.tripStatus === 'CANCELLED') return 'cancelled';
+  if (trip.liveStatus === 'ARRIVED' || trip.tripStatus === 'COMPLETED') return 'ended';
+  if (trip.liveStatus === 'STOPPED') return 'stopped';
+  if (trip.liveStatus === 'ON_ROAD') return 'onRoad';
+  if (trip.liveStatus === 'AT_POINT') return 'departed';
+  if (trip.tripStatus === 'DRAFT') return trip.arrivalTime <= now ? 'ended' : 'upcoming';
+  return trip.departureTime <= now ? 'late' : 'upcoming';
+};
+
+/** Digits only, a Saudi mobile read the same written 05…, 9665… or +9665…. */
+const phoneDigits = (text: string) => {
+  const digits = text.replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d))).replace(/\D/g, '');
+  return digits.startsWith('966') ? digits.slice(3) : digits.replace(/^0/, '');
+};
+
 type ListRow = {
   journey: string | null;
+  /** Each leg's trip phase, in leg order. */
+  phases: Phase[];
+  /** Names, phones and references of the row, lowered, for the search box. */
+  searchText: string;
   bookingIds: string[];
   references: string[];
   tripCodes: string[];
@@ -63,6 +87,8 @@ function mergeJourneys<T extends ListRow>(rows: T[]): T[] {
     lead.hasPaidAnything ||= row.hasPaidAnything;
     lead.followUpNote ??= row.followUpNote;
     lead.passengerCount = Math.max(lead.passengerCount, row.passengerCount);
+    lead.phases = [...lead.phases, ...row.phases];
+    lead.searchText = `${lead.searchText} ${row.searchText}`;
   }
   return merged;
 }
@@ -103,7 +129,7 @@ export class CollectionsService {
           totalPrice: true,
           branchId: true,
           user: { select: { phone: true, name: true } },
-          trip: { select: { id: true, tripCode: true, departureTime: true } },
+          trip: { select: { id: true, tripCode: true, departureTime: true, arrivalTime: true, tripStatus: true, liveStatus: true } },
           passengers: { where: { cancelled: false }, select: { fullName: true, phone: true }, orderBy: { seatNumber: 'asc' } },
           payment: { select: { amount: true, walletAmount: true, status: true, followUpNote: true } },
           collections: { select: { amount: true } },
@@ -140,6 +166,14 @@ export class CollectionsService {
           remaining: toSar(figures.remaining),
           hasPaidAnything: figures.received + figures.wallet > 0,
           followUpNote: booking.payment?.followUpNote ?? null,
+          phases: [tripPhase(booking.trip, now)],
+          searchText: [
+            booking.bookingReference,
+            booking.groupReference,
+            booking.user.name,
+            booking.user.phone && phoneDigits(booking.user.phone),
+            ...booking.passengers.flatMap((p) => [p.fullName, p.phone && phoneDigits(p.phone)]),
+          ].filter(Boolean).join(' ').toLowerCase(),
         };
       })
       .filter((row) => row.remaining > 0);
@@ -155,19 +189,31 @@ export class CollectionsService {
       remaining: toSar(rows.filter((row) => row.tripId === nextDeparture.tripId).reduce((sum, row) => sum + toHalalas(row.remaining), 0)),
     };
 
-    const journeys = mergeJourneys(rows);
+    // A round trip reads as its next leg still to finish; once both are over, as ended.
+    const withPhase = mergeJourneys(rows).map((row) => ({ ...row, phase: row.phases.find((p) => p !== 'ended' && p !== 'cancelled') ?? 'ended' }));
+
+    const words = (query.q ?? '').toLowerCase().split(/\s+/).filter(Boolean);
+    const matches = (row: (typeof withPhase)[number]) =>
+      words.every((word) => row.searchText.includes(word) || (/\d{3,}/.test(word) && row.searchText.includes(phoneDigits(word))));
+    const searched = withPhase.filter((row) =>
+      matches(row) && (query.state === 'unpaid' ? !row.hasPaidAnything : query.state === 'partial' ? row.hasPaidAnything : true),
+    );
+    const phaseCounts = Object.fromEntries(PHASE_KEYS.map((key) => [key, searched.filter((row) => row.phase === key).length]));
+    const journeys = query.phase && query.phase !== 'all' ? searched.filter((row) => row.phase === query.phase) : searched;
     const page = query.page ?? 1;
     return {
       summary: {
         remaining: toSar(remaining),
-        count: journeys.length,
+        count: withPhase.length,
         collected: toSar(collected),
         rate: total > 0 ? Math.round((collected / total) * 1000) / 10 : null,
         nearest: nearest ?? null,
         overdueCount: overdue.filter((row) => paymentFigures(row.payment, row.collections).remaining > 0).length,
       },
-      items: journeys.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE).map(({ journey, ...row }) => row),
+      items: journeys.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE).map(({ journey, phases, searchText, ...row }) => row),
       total: journeys.length,
+      /** Rows per trip phase under the search and payment filters, for the phase tabs. */
+      phaseCounts: { all: searched.length, ...phaseCounts },
       page,
     };
   }

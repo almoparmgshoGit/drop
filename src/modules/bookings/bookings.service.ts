@@ -18,7 +18,7 @@ import { earnedPoints, LoyaltyService, transportShare } from '../../common/servi
 import { NotificationsService } from '../../common/services/notifications.service';
 import { PaymentLedgerService } from '../../common/services/payment-ledger.service';
 import { includesHousing, includesVisits } from '../../common/utils/booking-types.util';
-import { serviceTypeOf } from '../../common/utils/booking-kinds.util';
+import { bookingServiceTypeFor } from '../../common/utils/booking-kinds.util';
 import { nextBookingNumber } from '../../common/utils/booking-number.util';
 import { GALLERY_SELECT } from '../../common/utils/gallery.util';
 import { riyadhDate } from '../../common/utils/time.util';
@@ -1067,7 +1067,7 @@ export class BookingsService {
                 category,
                 roomChoice: quote.housing[legIndex]?.choice ?? null,
                 privateRooms: quote.housing[legIndex]?.choice === 'PRIVATE' ? quote.housing[legIndex]?.privateRooms ?? 1 : 1,
-                serviceType: serviceTypeOf(hasStay, includesVisits(leg.trip.bookingType)),
+                serviceType: bookingServiceTypeFor(leg.trip.bookingType, hasStay, includesVisits(leg.trip.bookingType)),
                 // Sold as a fixed package: its outbound and its return both carry it.
                 packageId: quote.pricedLegs[0].trip.package ? quote.pricedLegs[0].trip.packageId : null,
                 // An ordinary trip bought with its own stay or none: the direction bought, so a ذهاب فقط does not ride back.

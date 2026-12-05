@@ -4,12 +4,15 @@ import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
 import { RequirePermission } from '../../common/decorators/auth.decorators';
 import { MAX_INVOICE_BYTES, MAX_INVOICES, UploadedInvoice } from '../cash/cash.service';
+import { BranchStatementDetailsService } from './branch-statement-details.service';
 import { BranchStatementService } from './branch-statement.service';
 import { FinancialIndicatorsService } from './financial-indicators.service';
 import { FixedExpensesService } from './fixed-expenses.service';
 import { RemittancesService } from './remittances.service';
 import {
   ApproveSettlementDto,
+  BranchDetailQuery,
+  BranchDrawerQuery,
   BranchStatementQuery,
   ConfirmRemittanceDto,
   CreateRemittanceDto,
@@ -260,13 +263,30 @@ export class FixedExpensesController {
 @Controller('branch-statement')
 @ApiBearerAuth()
 export class BranchStatementController {
-  constructor(private statements: BranchStatementService) {}
+  constructor(
+    private statements: BranchStatementService,
+    private details: BranchStatementDetailsService,
+  ) {}
 
   @Get('branches')
   @RequirePermission('closings.view', 'performance.view', 'owner.confirm', 'cash.all_branches')
   @ApiOperation({ summary: 'The branches the user may open a statement for' })
   branches(@Req() req) {
     return this.statements.branches(req.user);
+  }
+
+  @Get('drawer')
+  @RequirePermission('closings.view', 'performance.view', 'owner.confirm', 'cash.all_branches')
+  @ApiOperation({ summary: "The branch's drawers as they stand: the latest main box, the cashiers' boxes and the open custodies" })
+  drawer(@Req() req, @Query() query: BranchDrawerQuery) {
+    return this.details.drawer(req.user, query.branchId);
+  }
+
+  @Get('detail')
+  @RequirePermission('closings.view', 'performance.view', 'owner.confirm', 'cash.all_branches')
+  @ApiOperation({ summary: 'One row of the statement with all its details and the records around it' })
+  detail(@Req() req, @Query() query: BranchDetailQuery) {
+    return this.details.detail(req.user, query.kind, query.id);
   }
 
   @Get()

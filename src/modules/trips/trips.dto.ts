@@ -158,6 +158,26 @@ class VisitDto {
   @IsOptional()
   @IsString()
   duration?: string;
+
+  /** Landmarks tour: minutes at the landmark. */
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(600)
+  stopMinutes?: number;
+
+  /** Landmarks tour: minutes by bus from the stop before it (the gathering point for the first). */
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(600)
+  travelMinutes?: number;
+
+  /** Landmarks tour: what is done there, such as زيارة or صلاة. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(40)
+  activity?: string;
 }
 
 class AccommodationDto {

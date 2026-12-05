@@ -33,7 +33,7 @@ const STATUS_LABELS: Record<string, string> = {
 };
 const SOURCE_LABELS: Record<string, string> = { APP: 'التطبيق', BRANCH: 'الفروع' };
 const CATEGORY_LABELS: Record<string, string> = { FAMILY: 'عائلات', SINGLES: 'أفراد' };
-const ROUTE_SUFFIX: Record<string, string> = { WITH_HOTEL: ' (سكن)', WITH_VISITS: ' (معالم)', WITH_HOTEL_VISITS: ' (سكن ومعالم)' };
+const ROUTE_SUFFIX: Record<string, string> = { WITH_HOTEL: ' (سكن)', WITH_VISITS: ' (معالم)', WITH_HOTEL_VISITS: ' (سكن ومعالم)', VISITS_ONLY: ' (جولة معالم)' };
 const GENDER_LABELS: Record<string, string> = { MALE: 'ذكور', FEMALE: 'إناث' };
 const HOUSING_SERVICE_TYPES = ['WITH_HOTEL', 'WITH_HOTEL_VISITS'] as const;
 

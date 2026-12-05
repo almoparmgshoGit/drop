@@ -1,6 +1,7 @@
 import { Transform, Type } from 'class-transformer';
-import { ArrayMaxSize, IsArray, IsBoolean, IsEnum, IsIn, IsInt, IsNumber, IsOptional, IsString, Length, Matches, Max, MaxLength, Min } from 'class-validator';
-import { RoomType, StayBookingStatus } from '@prisma/client';
+import { ArrayMaxSize, ArrayMinSize, IsArray, IsBoolean, IsEnum, IsIn, IsInt, IsNumber, IsOptional, IsString, Length, Matches, Max, MaxLength, Min, ValidateNested } from 'class-validator';
+import { BookingSource, CollectionMethod, RoomType, StayBookingStatus } from '@prisma/client';
+import { CustomerDto, JourneyPassengerDto } from '../branches/branches.dto';
 
 const trimmed = () => Transform(({ value }) => (typeof value === 'string' ? value.trim() : value));
 const DATE_ONLY = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/;
@@ -53,8 +54,10 @@ export class StayQuoteDto {
   @Max(MAX_STAY_NIGHTS, { message: `عدد الليالي من 1 إلى ${MAX_STAY_NIGHTS}` })
   nights: number;
 
+  /** A stay is always a private room; an older app may still send its choice, which is ignored. */
+  @IsOptional()
   @IsEnum(RoomType)
-  roomChoice: RoomType;
+  roomChoice?: RoomType;
 
   @IsInt()
   @Min(1)
@@ -109,6 +112,21 @@ export class AdminStaysQuery {
   @IsOptional()
   @IsEnum(StayBookingStatus)
   status?: StayBookingStatus;
+
+  @IsOptional()
+  @IsEnum(BookingSource)
+  source?: BookingSource;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(60)
+  branchId?: string;
+
+  /** Only stays with money still owed on them. */
+  @IsOptional()
+  @Transform(({ value }) => value === true || value === 'true' || value === '1')
+  @IsBoolean()
+  unpaid?: boolean;
 
   @IsOptional()
   @IsString()
@@ -174,4 +192,88 @@ export class RejectStayCancelDto {
 export class UpdateHotelRatingDto {
   @IsBoolean()
   isHidden: boolean;
+}
+
+/** What a branch employee prices before booking: the hotel, the dates and how many guests; the rooms follow the hotel's capacity. */
+export class BranchStayQuoteDto {
+  @IsString()
+  @Length(1, 60)
+  hotelId: string;
+
+  @Matches(DATE_ONLY, { message: DATE_MESSAGE })
+  checkIn: string;
+
+  @Matches(DATE_ONLY, { message: DATE_MESSAGE })
+  checkOut: string;
+
+  @IsInt()
+  @Min(1)
+  @Max(MAX_STAY_GUESTS, { message: `عدد النزلاء من 1 إلى ${MAX_STAY_GUESTS}` })
+  guests: number;
+}
+
+export class StayPaymentDto {
+  @IsEnum(CollectionMethod)
+  method: CollectionMethod;
+
+  @IsNumber({ maxDecimalPlaces: 2 }, { message: 'مبلغ الدفعة غير صحيح' })
+  @Min(0.01)
+  @Max(1_000_000)
+  amount: number;
+
+  @IsOptional()
+  @trimmed()
+  @IsString()
+  @MaxLength(80)
+  reference?: string;
+}
+
+export class CreateBranchStayDto extends BranchStayQuoteDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(60)
+  branchId?: string;
+
+  @ValidateNested()
+  @Type(() => CustomerDto)
+  customer: CustomerDto;
+
+  /** Every guest, the customer first; as many as guests. */
+  @IsArray()
+  @ArrayMinSize(1)
+  @ArrayMaxSize(MAX_STAY_GUESTS)
+  @ValidateNested({ each: true })
+  @Type(() => JourneyPassengerDto)
+  guestList: JourneyPassengerDto[];
+
+  @IsOptional()
+  @trimmed()
+  @IsString()
+  @MaxLength(500)
+  notes?: string;
+
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(3)
+  @ValidateNested({ each: true })
+  @Type(() => StayPaymentDto)
+  payments?: StayPaymentDto[];
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(80)
+  idempotencyKey?: string;
+}
+
+export class CollectStayDto extends StayPaymentDto {
+  /** The branch whose drawer takes cash; the stay's own branch when left out. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(60)
+  branchId?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(80)
+  idempotencyKey?: string;
 }

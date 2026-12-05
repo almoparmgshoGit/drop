@@ -39,6 +39,21 @@ export class BranchStatementQuery {
   to: string;
 }
 
+export class BranchDrawerQuery {
+  @IsString()
+  @Length(1, 64)
+  branchId: string;
+}
+
+export class BranchDetailQuery {
+  @IsIn(['booking', 'movement', 'collection', 'remittance', 'general', 'fixed', 'posting', 'custody', 'session'])
+  kind: 'booking' | 'movement' | 'collection' | 'remittance' | 'general' | 'fixed' | 'posting' | 'custody' | 'session';
+
+  @IsString()
+  @Length(1, 64)
+  id: string;
+}
+
 export class PerformanceQuery extends MonthQuery {
   @IsOptional()
   @IsIn(['MONTH', 'QUARTER', 'YEAR'])

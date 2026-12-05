@@ -5,7 +5,7 @@ import { BookingEventsService } from '../../common/services/booking-events.servi
 import { InvoiceLedgerService } from '../../common/services/invoice-ledger.service';
 import { NotificationsService } from '../../common/services/notifications.service';
 import { PrismaService } from '../../common/services/prisma.service';
-import { BOOKING_KIND_PARTS, bookingTypeLabel, serviceTypeOf } from '../../common/utils/booking-kinds.util';
+import { BOOKING_KIND_PARTS, bookingServiceTypeFor, bookingTypeLabel } from '../../common/utils/booking-kinds.util';
 import { nextBookingNumber } from '../../common/utils/booking-number.util';
 import { includesVisits } from '../../common/utils/booking-types.util';
 import { housingCharge, HousingTerms, isRoomSellable } from '../../common/utils/housing-price.util';
@@ -604,7 +604,7 @@ export class BranchBookingsService {
     // Visits come with the trip's programme and add nothing to the price; the booking records whether the customer takes them.
     const offersVisits = priced.some((row) => includesVisits(row.trip.bookingType));
     if (dto.withVisits && !offersVisits) throw new BadRequestException('هذه الرحلة لا تشمل زيارة معالم');
-    const serviceType = serviceTypeOf(parts.stay, dto.withVisits ?? offersVisits);
+    const serviceType = bookingServiceTypeFor(priced[0]?.trip.bookingType, parts.stay, dto.withVisits ?? offersVisits);
 
     return {
       legs,
@@ -887,7 +887,8 @@ export class BranchBookingsService {
     }
   }
 
-  private async customerFor(tx: Db, phone: string, details: CustomerDto) {
+  /** Finds or makes the customer's account from the phone; the hotel-only stays at the counter use it too. */
+  async customerFor(tx: Db, phone: string, details: CustomerDto) {
     const { name } = details;
     // The birth date and city are no longer asked at the counter; one sent by an older screen is still checked and kept.
     const birthDate = details.birthDate ? new Date(`${details.birthDate}T00:00:00.000Z`) : null;
@@ -982,7 +983,7 @@ export class BranchBookingsService {
   // ---------------------------------------------------------------- whose branch
 
   /** The branch a booking is sold from. Only someone working across branches may choose it. */
-  private async sellingBranch(actor: CashActor, requested?: string) {
+  async sellingBranch(actor: CashActor, requested?: string) {
     const me = await this.prisma.user.findUnique({ where: { id: actor.userId }, select: { branchId: true } });
     const anyBranch = actor.permissions.includes('bookings.all_branches');
     if (requested && requested !== me?.branchId && !anyBranch) throw new ForbiddenException('هذا الفرع خارج نطاق صلاحيتك');

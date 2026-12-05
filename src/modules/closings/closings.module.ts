@@ -1,5 +1,6 @@
 import { Module } from '@nestjs/common';
 import { BusAccountsService } from '../buses/bus-accounts.service';
+import { BranchStatementDetailsService } from './branch-statement-details.service';
 import { BranchStatementService } from './branch-statement.service';
 import { CashModule } from '../cash/cash.module';
 import { TripAccountsService } from '../invoices/trip-accounts.service';
@@ -20,6 +21,6 @@ import { SettlementService } from './settlement.service';
   imports: [CashModule],
   controllers: [ClosingsController, GeneralExpensesController, SettlementController, RemittancesController, FixedExpensesController, BranchStatementController],
   // Both depend only on the shared services, so they are provided here rather than exported from their own modules.
-  providers: [ClosingsService, GeneralExpensesService, TripAccountsService, BusAccountsService, FixedExpensesService, RemittancesService, SettlementService, FinancialIndicatorsService, BranchStatementService],
+  providers: [ClosingsService, GeneralExpensesService, TripAccountsService, BusAccountsService, FixedExpensesService, RemittancesService, SettlementService, FinancialIndicatorsService, BranchStatementService, BranchStatementDetailsService],
 })
 export class ClosingsModule {}

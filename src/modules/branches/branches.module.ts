@@ -11,5 +11,6 @@ import { BranchesService } from './branches.service';
   imports: [BookingsModule, CashModule, UsersModule],
   controllers: [BranchesController, BranchBookingsController],
   providers: [BranchesService, BranchBookingsService],
+  exports: [BranchBookingsService],
 })
 export class BranchesModule {}

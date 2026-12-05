@@ -101,7 +101,7 @@ export class ReportRecordsQuery extends ReportRangeQuery {
   hotelId?: string;
 
   @IsOptional()
-  @IsIn(['TRANSPORT_ONLY', 'WITH_HOTEL', 'WITH_VISITS', 'WITH_HOTEL_VISITS'])
+  @IsIn(['TRANSPORT_ONLY', 'WITH_HOTEL', 'WITH_VISITS', 'WITH_HOTEL_VISITS', 'VISITS_ONLY'])
   bookingType?: string;
 }
 
@@ -112,7 +112,7 @@ export class ReportRecordsQuery extends ReportRangeQuery {
  */
 export class TripReportQuery extends ReportRangeQuery {
   @IsOptional()
-  @IsIn(['TRANSPORT_ONLY', 'WITH_HOTEL', 'WITH_VISITS', 'WITH_HOTEL_VISITS'])
+  @IsIn(['TRANSPORT_ONLY', 'WITH_HOTEL', 'WITH_VISITS', 'WITH_HOTEL_VISITS', 'VISITS_ONLY'])
   bookingType?: string;
 }
 

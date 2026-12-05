@@ -590,7 +590,7 @@ export class CashService {
 
   // ---------------------------------------------------------------- internals
 
-  addMovement(tx: Db, actor: CashActor, sessionId: string, type: CashMovementType, amount: number, link: { custodyId?: string; bookingId?: string }) {
+  addMovement(tx: Db, actor: CashActor, sessionId: string, type: CashMovementType, amount: number, link: { custodyId?: string; bookingId?: string; stayBookingId?: string }) {
     return tx.cashMovement.create({ data: { sessionId, type, amount, ...link, createdById: actor.userId, createdByName: actor.name ?? null } });
   }
 

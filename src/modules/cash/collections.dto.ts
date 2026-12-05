@@ -6,6 +6,10 @@ const trimmed = () => Transform(({ value }) => (typeof value === 'string' ? valu
 
 export const COLLECTION_PERIODS = ['week', 'today', 'overdue', 'all'] as const;
 export type CollectionPeriod = (typeof COLLECTION_PERIODS)[number];
+export const COLLECTION_STATES = ['all', 'unpaid', 'partial'] as const;
+export type CollectionState = (typeof COLLECTION_STATES)[number];
+export const COLLECTION_PHASES = ['all', 'upcoming', 'late', 'departed', 'onRoad', 'stopped', 'ended'] as const;
+export type CollectionPhase = (typeof COLLECTION_PHASES)[number];
 
 export class CollectionsQuery {
   @IsOptional()
@@ -22,6 +26,23 @@ export class CollectionsQuery {
   @IsInt()
   @Min(1)
   page?: number;
+
+  /** A passenger's name, a booking reference or a phone number. */
+  @IsOptional()
+  @trimmed()
+  @IsString()
+  @MaxLength(60)
+  q?: string;
+
+  /** Nothing paid yet, or part paid. */
+  @IsOptional()
+  @IsIn(COLLECTION_STATES)
+  state?: CollectionState;
+
+  /** Where the row's trip stands on the road, as coloured in the trips table. */
+  @IsOptional()
+  @IsIn(COLLECTION_PHASES)
+  phase?: CollectionPhase;
 }
 
 export class CollectPaymentDto {

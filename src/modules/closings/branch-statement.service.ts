@@ -107,6 +107,7 @@ export class BranchStatementService {
               createdByName: true,
               remittanceId: true,
               booking: { select: { bookingReference: true } },
+              stayBooking: { select: { reference: true } },
               custody: { select: { number: true, recipientName: true } },
             },
           })
@@ -182,7 +183,7 @@ export class BranchStatementService {
         month,
         kind: row.type,
         label: rule.label,
-        reference: row.booking?.bookingReference ?? (row.custody ? custodyCode(row.custody.number) : null),
+        reference: row.booking?.bookingReference ?? row.stayBooking?.reference ?? (row.custody ? custodyCode(row.custody.number) : null),
         party: row.custody?.recipientName ?? (session.kind === 'CASHIER' ? `صندوق ${session.holderName ?? 'كاشير'}` : null),
         amountIn: rule.sign > 0 ? sar(amount) : 0,
         amountOut: rule.sign < 0 ? sar(amount) : 0,

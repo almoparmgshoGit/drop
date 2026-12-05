@@ -5,6 +5,9 @@ import { Public, RequirePermission } from '../../common/decorators/auth.decorato
 import {
   AdminCancelStayDto,
   AdminStaysQuery,
+  BranchStayQuoteDto,
+  CollectStayDto,
+  CreateBranchStayDto,
   CreateStayDto,
   RateStayDto,
   RejectStayCancelDto,
@@ -14,6 +17,8 @@ import {
   UpdateHotelRatingDto,
 } from './stays.dto';
 import { StaysService } from './stays.service';
+import { BranchesModule } from '../branches/branches.module';
+import { CashModule } from '../cash/cash.module';
 
 /** Hotel-only stays ("سكن فقط") the customer books from the app, with no trip. */
 @ApiTags('Stays')
@@ -97,6 +102,29 @@ class AdminStaysController {
     return this.stays.adminList(query);
   }
 
+  @Post('quote')
+  @HttpCode(200)
+  @RequirePermission('bookings.create')
+  @ApiOperation({ summary: 'Price a stay a branch is about to book: private rooms for the guests, by the night' })
+  branchQuote(@Body() dto: BranchStayQuoteDto) {
+    return this.stays.branchQuote(dto);
+  }
+
+  @Post()
+  @RequirePermission('bookings.create')
+  @ApiOperation({ summary: 'Book a stay for a customer at the counter, paid in full, in part or not yet' })
+  branchCreate(@Req() req, @Body() dto: CreateBranchStayDto) {
+    return this.stays.branchCreate(req.user, dto);
+  }
+
+  @Post(':id/collect')
+  @HttpCode(200)
+  @RequirePermission('collections.collect')
+  @ApiOperation({ summary: 'Take a payment for what a stay still owes; cash goes into the employee\'s drawer' })
+  collect(@Req() req, @Param('id') id: string, @Body() dto: CollectStayDto) {
+    return this.stays.collect(req.user, id, dto);
+  }
+
   @Get(':id')
   @RequirePermission('hotels.view')
   @ApiOperation({ summary: 'One stay with its customer and cancellation terms' })
@@ -143,6 +171,7 @@ class AdminHotelRatingsController {
 }
 
 @Module({
+  imports: [BranchesModule, CashModule],
   controllers: [StaysController, AdminStaysController, AdminHotelRatingsController],
   providers: [StaysService],
 })

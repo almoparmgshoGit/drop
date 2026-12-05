@@ -1,6 +1,6 @@
-import { BadRequestException, ConflictException, Injectable, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { Prisma, RoomType, StayBookingStatus } from '@prisma/client';
+import { CollectionMethod, Prisma, StayBookingStatus } from '@prisma/client';
 import { PrismaService } from '../../common/services/prisma.service';
 import { WalletService } from '../../common/services/wallet.service';
 import { formatSar, NotificationsService } from '../../common/services/notifications.service';
@@ -12,7 +12,11 @@ import { GALLERY_SELECT } from '../../common/utils/gallery.util';
 import { SERVICE_SELECT } from '../../common/utils/services.util';
 import { RIYADH_OFFSET_MS, riyadhDate } from '../../common/utils/time.util';
 import { randomCode, toHalalas, toSar } from '../bookings/bookings.service';
-import { AdminCancelStayDto, AdminStaysQuery, CreateStayDto, RateStayDto, StayHotelsQuery, StayQuoteDto } from './stays.dto';
+import { normalizeSaudiPhone } from '../../common/utils/phone.util';
+import { BranchBookingsService } from '../branches/branch-bookings.service';
+import { CashActor, CashService } from '../cash/cash.service';
+import { MAX_STAY_NIGHTS } from './stays.dto';
+import { AdminCancelStayDto, AdminStaysQuery, BranchStayQuoteDto, CollectStayDto, CreateBranchStayDto, CreateStayDto, RateStayDto, StayHotelsQuery, StayPaymentDto, StayQuoteDto } from './stays.dto';
 
 const DEFAULT_VAT_RATE = 15;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -42,6 +46,8 @@ type PricedHotel = Prisma.HotelGetPayload<{ select: typeof HOTEL_PRICE_SELECT }>
 const STAY_INCLUDE = {
   hotel: { select: { id: true, name: true, city: true, address: true, stars: true, images: { ...GALLERY_SELECT, take: 1 } } },
   rating: { select: { rating: true, comment: true } },
+  branch: { select: { id: true, name: true } },
+  collections: { orderBy: { createdAt: 'asc' as const }, select: { id: true, method: true, amount: true, reference: true, createdByName: true, createdAt: true } },
 } satisfies Prisma.StayBookingInclude;
 
 const ADMIN_STAY_INCLUDE = {
@@ -53,10 +59,6 @@ type StayRow = Prisma.StayBookingGetPayload<{ include: typeof STAY_INCLUDE }>;
 
 type CancellationTerms = { mode: 'TRIP' | 'CUSTOM'; text: string; rules: CancellationRule[] };
 
-const roomOptionsOf = (hotel: { offersSharedRoom: boolean; offersPrivateRoom: boolean }): RoomType[] => [
-  ...(hotel.offersSharedRoom ? (['SHARED'] as const) : []),
-  ...(hotel.offersPrivateRoom ? (['PRIVATE'] as const) : []),
-];
 
 const money = (value: Prisma.Decimal | null) => (value === null ? null : Number(value));
 const dayOf = (date: Date) => date.toISOString().slice(0, 10);
@@ -65,6 +67,7 @@ const dateOnly = (day: string) => new Date(`${day}T00:00:00Z`);
 const todayDate = () => dateOnly(riyadhDate(new Date()));
 /** The moment a check-in day starts in Riyadh, which notice for a cancellation is counted to. */
 const checkInStarts = (checkIn: Date) => new Date(checkIn.getTime() - RIYADH_OFFSET_MS);
+const PAYMENT_METHOD: Record<CollectionMethod, string> = { CASH: 'cash', NETWORK: 'network', TRANSFER: 'transfer' };
 const firstName = (name: string | null) => (name ?? '').trim().split(/\s+/)[0] || 'عميل';
 
 @Injectable()
@@ -75,28 +78,28 @@ export class StaysService {
     private wallet: WalletService,
     private notifications: NotificationsService,
     private appSettings: AppSettingsService,
+    private cash: CashService,
+    private branchBookings: BranchBookingsService,
   ) {}
 
   // ---------------------------------------------------------------- pricing
 
-  /** The room types this hotel can sell on its own prices: offered, and with a customer price set. */
-  private sellableRooms(hotel: PricedHotel) {
-    const terms = hotelHousingTerms(hotel);
-    return roomOptionsOf(hotel).filter((room) => isRoomSellable(terms, room));
+  /** A stay (سكن فقط) is always a private room: a hotel sells stays when it offers private rooms and has their customer price. */
+  private sellsStays(hotel: PricedHotel) {
+    return hotel.offersPrivateRoom && isRoomSellable(hotelHousingTerms(hotel), 'PRIVATE');
   }
 
-  /** Halalas for the whole stay, VAT included as on trip bookings; null when this room type cannot be sold here. */
-  private priceStay(hotel: PricedHotel, roomChoice: RoomType, guests: number, nights: number) {
-    if (!this.sellableRooms(hotel).includes(roomChoice)) return null;
+  /** Halalas for the whole stay, VAT included as on trip bookings: the room's price for each night, for as many rooms as the guests need. */
+  private priceStay(hotel: PricedHotel, guests: number, nights: number) {
+    if (!this.sellsStays(hotel)) return null;
     const terms = hotelHousingTerms(hotel);
-    const rooms = roomChoice === 'PRIVATE' ? privateRoomsNeeded(terms.privateRoomCapacity, guests) : 1;
-    return { rooms, amount: housingCharge(terms, roomChoice, guests, nights, rooms) };
+    const rooms = privateRoomsNeeded(terms.privateRoomCapacity, guests);
+    return { rooms, amount: housingCharge(terms, 'PRIVATE', guests, nights, rooms) };
   }
 
-  /** The lowest price the hotel lists: one bed, or one private room, for one night or the stay as the hotel prices it. */
+  /** The lowest price the hotel lists: one private room for one night. */
   private startingPrice(hotel: PricedHotel) {
-    const prices = this.sellableRooms(hotel).map((room) => Number(room === 'SHARED' ? hotel.bedPrice : hotel.privateRoomPrice));
-    return prices.length ? Math.min(...prices) : null;
+    return this.sellsStays(hotel) ? Number(hotel.privateRoomPrice) : null;
   }
 
   private async vatRate(db: Prisma.TransactionClient) {
@@ -135,7 +138,7 @@ export class StaysService {
   }
 
   async cities() {
-    const hotels = (await this.activeHotels()).filter((hotel) => this.sellableRooms(hotel).length > 0);
+    const hotels = (await this.activeHotels()).filter((hotel) => this.sellsStays(hotel));
     const byCity = new Map<string, { city: string; hotelsCount: number; minPrice: number | null }>();
     for (const hotel of hotels) {
       const city = hotel.city.trim();
@@ -150,14 +153,13 @@ export class StaysService {
 
   async hotels(query: StayHotelsQuery) {
     const city = query.city?.trim();
-    const hotels = (await this.activeHotels()).filter((hotel) => (!city || hotel.city.trim() === city) && this.sellableRooms(hotel).length > 0);
+    const hotels = (await this.activeHotels()).filter((hotel) => (!city || hotel.city.trim() === city) && this.sellsStays(hotel));
     const ratings = await hotelRatingSummaries(this.prisma, hotels.map((hotel) => hotel.id));
     const nights = query.nights ?? 1;
     const guests = query.guests ?? 1;
     const totalOf = (hotel: PricedHotel) => {
-      const rooms = query.roomChoice ? [query.roomChoice] : this.sellableRooms(hotel);
-      const totals = rooms.map((room) => this.priceStay(hotel, room, guests, nights)?.amount).filter((amount): amount is number => amount !== undefined);
-      return totals.length ? toSar(Math.min(...totals)) : null;
+      const priced = this.priceStay(hotel, guests, nights);
+      return priced ? toSar(priced.amount) : null;
     };
     return hotels
       .map((hotel) => ({
@@ -168,9 +170,10 @@ export class StaysService {
         stars: hotel.stars,
         coverImage: hotel.images[0]?.url ?? null,
         rating: ratings.get(hotel.id) ?? NO_RATINGS,
-        offersSharedRoom: hotel.offersSharedRoom,
-        offersPrivateRoom: hotel.offersPrivateRoom,
-        bedPrice: money(hotel.bedPrice),
+        // Stays sell private rooms only, so a shared bed is never offered here.
+        offersSharedRoom: false,
+        offersPrivateRoom: true,
+        bedPrice: null,
         privateRoomPrice: money(hotel.privateRoomPrice),
         privateRoomCapacity: hotel.privateRoomCapacity,
         housingPricePeriod: hotel.housingPricePeriod,
@@ -219,12 +222,13 @@ export class StaysService {
         customerName: firstName(review.user.name),
         createdAt: review.createdAt,
       })),
-      offersSharedRoom: hotel.offersSharedRoom,
-      offersPrivateRoom: hotel.offersPrivateRoom,
-      bedPrice: money(hotel.bedPrice),
+      offersSharedRoom: false,
+      offersPrivateRoom: this.sellsStays(hotel),
+      bedPrice: null,
       privateRoomPrice: money(hotel.privateRoomPrice),
       privateRoomCapacity: hotel.privateRoomCapacity,
-      housingPricePeriod: hotel.housingPricePeriod,
+      // A private room is priced by the night here, whatever the hotel's bed period.
+      housingPricePeriod: 'PER_NIGHT' as const,
       privateRoomPriceBasis: hotel.privateRoomPriceBasis,
     };
   }
@@ -237,8 +241,8 @@ export class StaysService {
     const checkOut = new Date(checkIn.getTime() + dto.nights * DAY_MS);
     const hotel = await db.hotel.findUnique({ where: { id: dto.hotelId }, select: HOTEL_PRICE_SELECT });
     if (!hotel?.isActive) throw new BadRequestException('الفندق غير موجود أو موقوف');
-    const priced = this.priceStay(hotel, dto.roomChoice, dto.guests, dto.nights);
-    if (!priced) throw new BadRequestException(`نوع السكن المختار غير متاح في ${hotel.name}`);
+    const priced = this.priceStay(hotel, dto.guests, dto.nights);
+    if (!priced) throw new BadRequestException(`لا توجد غرف خاصة بسعر للعملاء في ${hotel.name}`);
 
     const user = await db.user.findUnique({ where: { id: userId }, select: { walletBalance: true, walletTransportBalance: true } });
     if (!user) throw new NotFoundException('الحساب غير موجود');
@@ -267,7 +271,7 @@ export class StaysService {
         checkIn: dayOf(checkIn),
         checkOut: dayOf(checkOut),
         nights: dto.nights,
-        roomChoice: dto.roomChoice,
+        roomChoice: 'PRIVATE' as const,
         guests: dto.guests,
         rooms: priced.rooms,
         subtotal: toSar(total),
@@ -321,7 +325,7 @@ export class StaysService {
             checkIn: quote.checkIn,
             checkOut: quote.checkOut,
             nights: dto.nights,
-            roomChoice: dto.roomChoice,
+            roomChoice: 'PRIVATE',
             guests: dto.guests,
             rooms: quote.rooms,
             ...(guestNames?.length && { guestNames }),
@@ -373,12 +377,25 @@ export class StaysService {
     return stay.status === 'CONFIRMED' && stay.checkOut <= todayDate() ? 'COMPLETED' : stay.status;
   }
 
+  /** Halalas paid so far: the wallet and online at booking, then whatever a branch took. */
+  private paidOf(stay: Pick<StayRow, 'walletAmount' | 'paidOnline' | 'collections'>) {
+    return toHalalas(stay.walletAmount) + toHalalas(stay.paidOnline) + stay.collections.reduce((sum, row) => sum + toHalalas(row.amount), 0);
+  }
+
   private toItem(stay: StayRow) {
     const today = todayDate();
+    const paid = this.paidOf(stay);
     return {
       id: stay.id,
       reference: stay.reference,
       status: this.effectiveStatus(stay),
+      source: stay.source,
+      branch: stay.branch,
+      createdByName: stay.createdByName,
+      paid: toSar(paid),
+      remaining: toSar(Math.max(0, toHalalas(stay.totalPrice) - paid)),
+      collections: stay.collections.map((row) => ({ ...row, amount: Number(row.amount) })),
+      guestList: (stay.guestList as { fullName: string; idNumber?: string | null; phone?: string | null; gender?: string | null; nationality?: string | null }[] | null) ?? [],
       hotel: {
         id: stay.hotel.id,
         name: stay.hotel.name,
@@ -421,7 +438,8 @@ export class StaysService {
     const starts = checkInStarts(stay.checkIn);
     const daysLeft = daysUntil(starts, at);
     const rule = applicableRule(terms.rules, daysLeft);
-    const paid = toHalalas(stay.totalPrice);
+    // What was actually paid: a branch stay may still owe part of its price.
+    const paid = this.paidOf(stay);
     let suggested: number;
     if (starts <= at) suggested = 0;
     else if (terms.rules.length === 0) suggested = paid;
@@ -497,6 +515,9 @@ export class StaysService {
     else if (query.status === 'CONFIRMED') where.push({ status: 'CONFIRMED', checkOut: { gt: today } });
     else if (query.status) where.push({ status: query.status });
     if (query.hotelId) where.push({ hotelId: query.hotelId });
+    if (query.source) where.push({ source: query.source });
+    if (query.branchId) where.push({ branchId: query.branchId });
+    if (query.unpaid) where.push({ paymentStatus: { in: ['PENDING', 'PARTIAL'] }, status: { not: 'CANCELLED' } });
     if (query.city) where.push({ city: query.city });
     if (query.from) where.push({ checkIn: { gte: dateOnly(query.from) } });
     if (query.to) where.push({ checkIn: { lte: dateOnly(query.to) } });
@@ -537,9 +558,10 @@ export class StaysService {
     await this.prisma.$transaction(async (tx) => {
       const stay = await this.lockStay(tx, id);
       if (stay.status === 'CANCELLED') throw new ConflictException('الحجز ملغى من قبل');
-      const total = toHalalas(stay.totalPrice);
+      // Only what was paid can come back; a branch stay may still owe part of its price.
+      const total = this.paidOf(stay);
       const refund = toHalalas(dto.refundAmount);
-      if (refund > total) throw new BadRequestException(`المبلغ المسترد أكبر من إجمالي الحجز ${toSar(total).toFixed(2)} ر.س`);
+      if (refund > total) throw new BadRequestException(`المبلغ المسترد أكبر من المدفوع في الحجز ${toSar(total).toFixed(2)} ر.س`);
       await tx.stayBooking.update({
         where: { id },
         data: {
@@ -589,6 +611,197 @@ export class StaysService {
       });
     }, TX_OPTIONS);
     return this.adminDetail(id);
+  }
+
+  // ---------------------------------------------------------------- branch (panel) bookings
+
+  /** The nights between two calendar days, checked the same way for the quote and the booking. */
+  private branchNights(checkIn: string, checkOut: string) {
+    const start = this.parseCheckIn(checkIn);
+    const end = dateOnly(checkOut);
+    if (Number.isNaN(end.getTime()) || dayOf(end) !== checkOut) throw new BadRequestException('تاريخ الخروج غير صحيح');
+    const nights = Math.round((end.getTime() - start.getTime()) / DAY_MS);
+    if (nights < 1) throw new BadRequestException('تاريخ الخروج يجب أن يكون بعد تاريخ الدخول');
+    if (nights > MAX_STAY_NIGHTS) throw new BadRequestException(`الحد الأقصى ${MAX_STAY_NIGHTS} ليلة`);
+    return { checkInDate: start, checkOutDate: end, nights };
+  }
+
+  /** The price a branch sells a stay at: the same private-room price as the app, never typed by the employee. */
+  private async computeBranchQuote(db: Prisma.TransactionClient, dto: BranchStayQuoteDto) {
+    const { checkInDate, checkOutDate, nights } = this.branchNights(dto.checkIn, dto.checkOut);
+    const hotel = await db.hotel.findUnique({ where: { id: dto.hotelId }, select: HOTEL_PRICE_SELECT });
+    if (!hotel?.isActive) throw new BadRequestException('الفندق غير موجود أو موقوف');
+    const priced = this.priceStay(hotel, dto.guests, nights);
+    if (!priced) throw new BadRequestException(`لا يوجد سعر للغرفة الخاصة في ${hotel.name}، أضفه من صفحة الفنادق`);
+    const vatRate = await this.vatRate(db);
+    const vat = Math.round((priced.amount * vatRate) / (100 + vatRate));
+    return {
+      hotel,
+      checkInDate,
+      checkOutDate,
+      nights,
+      rooms: priced.rooms,
+      total: priced.amount,
+      vat,
+      publicQuote: {
+        hotelId: hotel.id,
+        hotelName: hotel.name,
+        city: hotel.city.trim(),
+        checkIn: dto.checkIn,
+        checkOut: dto.checkOut,
+        nights,
+        guests: dto.guests,
+        rooms: priced.rooms,
+        roomCapacity: hotel.privateRoomCapacity,
+        roomPrice: money(hotel.privateRoomPrice),
+        vatRate,
+        subtotal: toSar(priced.amount - vat),
+        vatAmount: toSar(vat),
+        total: toSar(priced.amount),
+      },
+    };
+  }
+
+  async branchQuote(dto: BranchStayQuoteDto) {
+    return (await this.computeBranchQuote(this.prisma, dto)).publicQuote;
+  }
+
+  /**
+   * A stay an office employee books for a customer at the counter. The customer's account is found or made from the phone,
+   * as for a counter trip booking, so the stay shows in their app too. Payment may be partial: cash goes into the employee's
+   * drawer, and what is left is collected later.
+   */
+  async branchCreate(actor: CashActor, dto: CreateBranchStayDto) {
+    const payments = dto.payments ?? [];
+    if (payments.length > 0 && !actor.permissions.includes('collections.collect')) {
+      throw new ForbiddenException('ليست لديك صلاحية تحصيل الدفعات، سجّل الحجز دون دفع');
+    }
+    if (new Set(payments.map((payment) => payment.method)).size !== payments.length) throw new BadRequestException('طريقة الدفع مكررة');
+    if (dto.guestList.length !== dto.guests) throw new BadRequestException('عدد النزلاء لا يطابق بياناتهم');
+
+    const key = dto.idempotencyKey ? `${actor.userId}:branch:${dto.idempotencyKey}` : undefined;
+    if (key) {
+      const repeated = await this.prisma.stayBooking.findUnique({ where: { idempotencyKey: key }, select: { id: true } });
+      if (repeated) return this.adminDetail(repeated.id);
+    }
+
+    const branchId = await this.branchBookings.sellingBranch(actor, dto.branchId);
+    const takesCash = payments.some((payment) => payment.method === 'CASH');
+    if (takesCash) await this.cash.assertBranchAccess(actor, branchId);
+    const phone = normalizeSaudiPhone(dto.customer.phone);
+    const guestList = dto.guestList.map((guest, index) => ({
+      fullName: guest.fullName,
+      idNumber: guest.nationalId || (index === 0 ? dto.customer.idNumber : null) || null,
+      phone: guest.phone?.trim() ? normalizeSaudiPhone(guest.phone) : index === 0 ? phone : null,
+      gender: guest.gender ?? (index === 0 ? dto.customer.gender : null) ?? null,
+      nationality: guest.nationality ?? (index === 0 ? dto.customer.nationality : null) ?? null,
+    }));
+
+    try {
+      const id = await this.prisma.$transaction(async (tx) => {
+        // Branch first, the same order as every other drawer write, so these cannot deadlock.
+        if (takesCash) await this.cash.openDrawer(tx, branchId, actor);
+        const quote = await this.computeBranchQuote(tx, dto);
+        const paying = payments.reduce((sum, payment) => sum + toHalalas(payment.amount), 0);
+        if (paying > quote.total) throw new BadRequestException(`مجموع الدفعات أكبر من قيمة الحجز (${toSar(quote.total)} ر.س)`);
+        const customer = await this.branchBookings.customerFor(tx, phone, dto.customer);
+        const reference = `ST-${randomCode(8)}`;
+        const stay = await tx.stayBooking.create({
+          data: {
+            reference,
+            userId: customer.id,
+            hotelId: quote.hotel.id,
+            city: quote.hotel.city.trim(),
+            checkIn: quote.checkInDate,
+            checkOut: quote.checkOutDate,
+            nights: quote.nights,
+            roomChoice: 'PRIVATE',
+            guests: dto.guests,
+            rooms: quote.rooms,
+            guestNames: guestList.map((guest) => guest.fullName),
+            guestList,
+            notes: dto.notes || null,
+            subtotal: toSar(quote.total),
+            vatAmount: toSar(quote.vat),
+            totalPrice: toSar(quote.total),
+            paymentMethod: '',
+            paymentStatus: quote.total === 0 ? 'COMPLETED' : 'PENDING',
+            source: 'BRANCH',
+            branchId,
+            createdById: actor.userId,
+            createdByName: actor.name ?? null,
+            idempotencyKey: key,
+          },
+        });
+        for (const payment of payments) await this.collectInTx(tx, actor, stay.id, { ...payment, branchId });
+        await this.notifications.toUser(tx, 'STAY_CONFIRMED', customer.id, {
+          bookingReference: reference,
+          hotelName: quote.hotel.name,
+          checkInDate: dayOf(quote.checkInDate),
+          nights: quote.nights,
+          totalPrice: formatSar(toSar(quote.total)),
+        });
+        return stay.id;
+      }, TX_OPTIONS);
+      return this.adminDetail(id);
+    } catch (err) {
+      // A retry that lost the race with itself gets the stay its twin already saved.
+      if (key && err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
+        const repeated = await this.prisma.stayBooking.findUnique({ where: { idempotencyKey: key }, select: { id: true } });
+        if (repeated) return this.adminDetail(repeated.id);
+      }
+      throw err;
+    }
+  }
+
+  /** Money taken later for a stay that still owes part of its price. */
+  async collect(actor: CashActor, id: string, dto: CollectStayDto) {
+    const stay = await this.prisma.stayBooking.findUnique({ where: { id }, select: { branchId: true } });
+    if (!stay) throw new NotFoundException('حجز السكن غير موجود');
+    const branchId = dto.branchId ?? stay.branchId ?? (await this.branchBookings.sellingBranch(actor));
+    if (dto.method === 'CASH') await this.cash.assertBranchAccess(actor, branchId);
+    await this.prisma.$transaction(async (tx) => {
+      if (dto.method === 'CASH') await this.cash.openDrawer(tx, branchId, actor);
+      await this.collectInTx(tx, actor, id, { ...dto, branchId }, dto.idempotencyKey);
+    }, TX_OPTIONS);
+    return this.adminDetail(id);
+  }
+
+  /** Records one payment for a stay; cash also enters the employee's drawer, which the caller has already locked. */
+  private async collectInTx(tx: Prisma.TransactionClient, actor: CashActor, id: string, payment: StayPaymentDto & { branchId: string }, idempotencyKey?: string) {
+    const fullKey = idempotencyKey ? `${actor.userId}:${idempotencyKey}` : null;
+    if (fullKey && (await tx.stayCollection.findUnique({ where: { idempotencyKey: fullKey } }))) return;
+    const stay = await this.lockStay(tx, id);
+    if (stay.status === 'CANCELLED') throw new ConflictException('هذا الحجز ملغى');
+    const remaining = toHalalas(stay.totalPrice) - this.paidOf(stay);
+    const amount = toHalalas(payment.amount);
+    if (remaining <= 0) throw new ConflictException('لا يوجد مبلغ مستحق على هذا الحجز');
+    if (amount <= 0 || amount > remaining) throw new BadRequestException(`المبلغ المستحق على الحجز ${formatSar(toSar(remaining))}`);
+    await tx.stayCollection.create({
+      data: {
+        stayBookingId: id,
+        method: payment.method,
+        amount: payment.amount,
+        branchId: payment.branchId,
+        reference: payment.reference || null,
+        idempotencyKey: fullKey,
+        createdById: actor.userId,
+        createdByName: actor.name ?? null,
+      },
+    });
+    if (payment.method === 'CASH') {
+      const drawer = await this.cash.openDrawer(tx, payment.branchId, actor);
+      await this.cash.addMovement(tx, actor, drawer.id, 'BOOKING_RECEIPT', payment.amount, { stayBookingId: id });
+    }
+    const methods = new Set([...stay.collections.map((row) => row.method), payment.method]);
+    const left = remaining - amount;
+    await tx.stayBooking.update({
+      where: { id },
+      data: {
+        paymentMethod: methods.size > 1 ? 'mixed' : PAYMENT_METHOD[payment.method],
+        paymentStatus: left === 0 ? 'COMPLETED' : 'PARTIAL',
+      },
+    });
   }
 
   async hotelRatings(hotelId: string) {

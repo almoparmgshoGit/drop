@@ -18,7 +18,7 @@ import { NotificationsService, tripValues } from '../../common/services/notifica
 import { TicketAlertsService } from '../../common/services/ticket-alerts.service';
 import { TicketCompensationService } from '../../common/services/ticket-compensation.service';
 import { RoomAllocationService } from '../../common/services/room-allocation.service';
-import { BOOKING_TYPES, includesHousing } from '../../common/utils/booking-types.util';
+import { BOOKING_TYPES, includesHousing, isLandmarkTour } from '../../common/utils/booking-types.util';
 import { BOOKING_TYPE_LABELS } from '../../common/booking-type-labels';
 import { HousingTerms, startingSeatPrice } from '../../common/utils/housing-price.util';
 import { normalizePricingRules, PricedSeatTrip, seatPricingSar } from '../../common/utils/dynamic-pricing.util';
@@ -327,6 +327,19 @@ type OutboundTimes = { direction: string; departureTime: Date; arrivalTime: Date
 const reachesDestinationAt = (trip: OutboundTimes) =>
   trip.estimatedArrivalAt ?? (trip.direction === 'ONE_WAY' ? trip.arrivalTime : trip.departureTime);
 
+/**
+ * A landmarks tour (زيارة معالم فقط) tours one city and brings its passengers back to the gathering point: its destination is
+ * its city, it runs one way, and it has no way back to open. Whatever an older panel sent, the trip is saved that way.
+ */
+function asLandmarkTour(dto: { origin?: string; destination?: string; direction?: 'ONE_WAY' | 'ROUND_TRIP'; reverseEnabled?: boolean; reverseDepartureAt?: string; reversePrice?: number }, bookingType?: string) {
+  if (!isLandmarkTour(bookingType)) return;
+  if (dto.origin !== undefined) dto.destination = dto.origin;
+  dto.direction = 'ONE_WAY';
+  dto.reverseEnabled = false;
+  delete dto.reverseDepartureAt;
+  delete dto.reversePrice;
+}
+
 const sameMembers = (a: string[], b: string[]) => a.length === b.length && a.every((id) => b.includes(id));
 
 /**
@@ -342,7 +355,10 @@ export const bookingTypeWhere = (bookingType: string): Prisma.TripWhereInput =>
     : // The app's transport + stay: any seat sold alone, to which the customer adds a hotel, and a trip whose price includes its own.
       bookingType === 'WITH_STAY'
       ? { OR: [SEAT_SELLS_ALONE, { bookingType: 'WITH_HOTEL', housingPriceMode: 'INCLUDED_IN_BASE' }] }
-      : { bookingType };
+      : // The app's landmarks tab: trips with a visits programme and the city tours (زيارة معالم فقط).
+        bookingType === 'WITH_VISITS'
+        ? { bookingType: { in: ['WITH_VISITS', 'VISITS_ONLY'] } }
+        : { bookingType };
 
 /** Sold as a package, a trip goes on sale with it: while the package is a draft or archived, the packages tab leaves it out. */
 const onSalePackage = (packageId: string): Prisma.TripWhereInput => ({ packageDepartures: { some: { packageId, package: { status: 'PUBLISHED' } } } });
@@ -1197,8 +1213,8 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
           ],
         },
         visits: {
-          create: source.visits.map(({ title, desc, imageUrl, lat, lng, visitDate, expectedTime, duration, sortOrder }) => ({
-            title, desc, imageUrl, lat, lng, expectedTime, duration, sortOrder, visitDate: shift(visitDate),
+          create: source.visits.map(({ title, desc, imageUrl, lat, lng, visitDate, expectedTime, duration, stopMinutes, travelMinutes, activity, sortOrder }) => ({
+            title, desc, imageUrl, lat, lng, expectedTime, duration, stopMinutes, travelMinutes, activity, sortOrder, visitDate: shift(visitDate),
           })),
         },
         accommodations: {
@@ -1771,6 +1787,7 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
   }
 
   async createTrip(dto: CreateTripDto, actor?: CrewActor) {
+    asLandmarkTour(dto, dto.bookingType);
     const departure = new Date(dto.departureTime);
     const estimatedArrivalAt = dto.estimatedArrivalAt ? new Date(dto.estimatedArrivalAt) : null;
     // A one-way trip is over when the bus gets there, so the bus and crew are not held for longer.
@@ -1788,7 +1805,7 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
     if (dto.tripStatus === 'PUBLISHED' && !dto.boardingPoints?.length) {
       throw new BadRequestException('أضف نقطة صعود واحدة على الأقل قبل نشر الرحلة');
     }
-    if (dto.origin.trim() === dto.destination.trim()) {
+    if (!isLandmarkTour(dto.bookingType) && dto.origin.trim() === dto.destination.trim()) {
       throw new BadRequestException('نقطة الانطلاق والوجهة يجب أن تكونا مختلفتين');
     }
     const reverseDepartureAt = dto.reverseDepartureAt ? new Date(dto.reverseDepartureAt) : null;
@@ -2127,6 +2144,9 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
       visitDate: v.visitDate ? new Date(v.visitDate) : null,
       expectedTime: v.expectedTime || null,
       duration: v.duration || null,
+      stopMinutes: v.stopMinutes ?? null,
+      travelMinutes: v.travelMinutes ?? null,
+      activity: v.activity?.trim() || null,
       sortOrder,
     };
   }
@@ -2227,6 +2247,7 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
       throw new BadRequestException('استخدم إجراء إلغاء الرحلة حتى تُعالج حجوزاتها');
     }
 
+    asLandmarkTour(dto, dto.bookingType);
     const flags = { startsSeries: false };
     const multiBus = !!dto.extraBuses?.length || (await this.prisma.trip.count({ where: { convoyLeadId: id, tripStatus: { not: 'CANCELLED' } } })) > 0;
     const { result, followerIds } = await this.prisma.$transaction(async (tx) => {

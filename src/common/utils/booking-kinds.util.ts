@@ -27,6 +27,7 @@ export const BOOKING_SERVICE_LABELS: Record<BookingServiceType, string> = {
   WITH_HOTEL: 'نقل مع سكن',
   WITH_VISITS: 'نقل مع زيارة معالم',
   WITH_HOTEL_VISITS: 'نقل مع سكن مع زيارة معالم',
+  VISITS_ONLY: 'زيارة معالم',
 };
 
 /** Which way the booking goes, read from its kind. */
@@ -41,10 +42,14 @@ export const BOOKING_KIND_DIRECTIONS: Record<BookingKind, string> = {
 };
 
 const HOTEL_SERVICES: BookingServiceType[] = ['WITH_HOTEL', 'WITH_HOTEL_VISITS'];
-const VISIT_SERVICES: BookingServiceType[] = ['WITH_VISITS', 'WITH_HOTEL_VISITS'];
+const VISIT_SERVICES: BookingServiceType[] = ['WITH_VISITS', 'WITH_HOTEL_VISITS', 'VISITS_ONLY'];
 
 export const serviceTypeOf = (stay: boolean, visits: boolean): BookingServiceType =>
   stay ? (visits ? 'WITH_HOTEL_VISITS' : 'WITH_HOTEL') : visits ? 'WITH_VISITS' : 'TRANSPORT_ONLY';
+
+/** What a booking on this trip bought: a landmarks tour is always the tour itself, whatever else was asked. */
+export const bookingServiceTypeFor = (tripBookingType: string | null | undefined, stay: boolean, visits: boolean): BookingServiceType =>
+  tripBookingType === 'VISITS_ONLY' ? 'VISITS_ONLY' : serviceTypeOf(stay, visits);
 export const serviceHasStay = (serviceType: string | null | undefined) => HOTEL_SERVICES.includes(serviceType as BookingServiceType);
 export const serviceHasVisits = (serviceType: string | null | undefined) => VISIT_SERVICES.includes(serviceType as BookingServiceType);
 
@@ -71,6 +76,7 @@ export function bookingTypeLabel(booking: {
 }) {
   const service = BOOKING_SERVICE_LABELS[(booking.serviceType ?? 'TRANSPORT_ONLY') as BookingServiceType] ?? BOOKING_SERVICE_LABELS.TRANSPORT_ONLY;
   const kind = booking.kind as BookingKind | null | undefined;
-  const direction = kind ? BOOKING_KIND_DIRECTIONS[kind] : null;
+  // A landmarks tour starts and ends at its gathering point, so it has no direction to name.
+  const direction = kind && booking.serviceType !== 'VISITS_ONLY' ? BOOKING_KIND_DIRECTIONS[kind] : null;
   return [isPackageBooking(booking) ? 'باقة' : null, service, direction].filter(Boolean).join(' · ');
 }
