@@ -77,6 +77,33 @@ const ACCOUNT_SELECT = {
 
 type AccountTrip = Prisma.TripGetPayload<{ select: typeof ACCOUNT_SELECT }>;
 
+/** One employee's takings on a trip at one branch, in riyals, by method; otherBranch is the part for another branch's bookings. */
+type Collector = {
+  key: string;
+  name: string;
+  branchName: string | null;
+  cash: number;
+  network: number;
+  transfer: number;
+  online: number;
+  total: number;
+  otherBranch: number;
+};
+
+/** A journey's legs added up per employee and branch. */
+function mergeCollectors(rows: Collector[]): Collector[] {
+  const byKey = new Map<string, Collector>();
+  for (const row of rows) {
+    const lead = byKey.get(row.key);
+    if (!lead) {
+      byKey.set(row.key, { ...row });
+      continue;
+    }
+    for (const field of ['cash', 'network', 'transfer', 'online', 'total', 'otherBranch'] as const) lead[field] = sar(halalas(lead[field]) + halalas(row[field]));
+  }
+  return [...byKey.values()].sort((a, b) => b.total - a.total);
+}
+
 type PostedLine = { chargedTo: AccountParty; settlement: EntrySettlement };
 
 /**
@@ -417,18 +444,74 @@ export class TripAccountsService {
       const paid = figures.collected + figures.otherIncome;
       return { collected: sar(figures.collected), expenses: sar(figures.expenses), profit: sar(paid - figures.expenses) };
     };
+    const collectors = await this.collectorsByTrip(trips.flatMap((trip) => legsOf(trip).map((leg) => leg.id)));
     // The journey's profit sits on its way there; the way back shows its own share and which journey it belongs to.
     return Object.fromEntries(
       trips.flatMap((trip) => {
         const legs = legsOf(trip);
-        const journey = { ...profitOf(journeyFigures(legs)), journeyCode: journeyCodeOf(trip), isJourney: legs.length > 1 };
+        const journey = {
+          ...profitOf(journeyFigures(legs)),
+          journeyCode: journeyCodeOf(trip),
+          isJourney: legs.length > 1,
+          collectors: mergeCollectors(legs.flatMap((leg) => collectors.get(leg.id) ?? [])),
+        };
         const back = legs[1];
         return [
           [trip.id, journey],
-          ...(back ? [[back.id, { ...profitOf(accountFigures(back)), journeyCode: journeyCodeOf(trip), partOfTripId: trip.id }]] : []),
+          ...(back ? [[back.id, { ...profitOf(accountFigures(back)), journeyCode: journeyCodeOf(trip), partOfTripId: trip.id, collectors: collectors.get(back.id) ?? [] }]] : []),
         ];
       }),
     );
+  }
+
+  /**
+   * Who took each trip's money at a branch: every employee with the branch they took it at, by payment method,
+   * and how much of it was for bookings made at another branch. Money paid in the app is a line of its own.
+   */
+  private async collectorsByTrip(tripIds: string[]) {
+    const result = new Map<string, Collector[]>();
+    if (tripIds.length === 0) return result;
+    const [collections, online] = await Promise.all([
+      this.prisma.bookingCollection.findMany({
+        where: { booking: { tripId: { in: tripIds } } },
+        select: {
+          amount: true,
+          method: true,
+          branchId: true,
+          createdById: true,
+          createdByName: true,
+          branch: { select: { name: true } },
+          booking: { select: { tripId: true, branchId: true } },
+        },
+      }),
+      this.prisma.paymentTransaction.findMany({
+        where: { type: 'CHARGE', status: 'SUCCEEDED', processedById: null, booking: { tripId: { in: tripIds } } },
+        select: { amount: true, booking: { select: { tripId: true } } },
+      }),
+    ]);
+    const add = (tripId: string, key: string, base: Omit<Collector, 'cash' | 'network' | 'transfer' | 'online' | 'total' | 'otherBranch'>, amount: number, method: 'cash' | 'network' | 'transfer' | 'online', otherBranch: boolean) => {
+      const list = result.get(tripId) ?? [];
+      result.set(tripId, list);
+      let row = list.find((item) => item.key === key);
+      if (!row) list.push((row = { ...base, cash: 0, network: 0, transfer: 0, online: 0, total: 0, otherBranch: 0 }));
+      row[method] = sar(halalas(row[method]) + amount);
+      row.total = sar(halalas(row.total) + amount);
+      if (otherBranch) row.otherBranch = sar(halalas(row.otherBranch) + amount);
+    };
+    const METHOD = { CASH: 'cash', NETWORK: 'network', TRANSFER: 'transfer' } as const;
+    for (const row of collections) {
+      add(
+        row.booking.tripId,
+        `${row.createdById}:${row.branchId ?? ''}`,
+        { key: `${row.createdById}:${row.branchId ?? ''}`, name: row.createdByName ?? 'موظف', branchName: row.branch?.name ?? null },
+        halalas(row.amount),
+        METHOD[row.method],
+        !!row.branchId && !!row.booking.branchId && row.branchId !== row.booking.branchId,
+      );
+    }
+    for (const row of online) add(row.booking.tripId, 'online', { key: 'online', name: 'التطبيق (دفع إلكتروني)', branchName: null }, halalas(row.amount), 'online', false);
+    for (const list of result.values()) list.sort((a, b) => b.total - a.total);
+    return result;
   }
 
   async detail(id: string) {
