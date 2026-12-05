@@ -147,6 +147,8 @@ export const PERMISSION_GROUPS = [
       { key: 'companies.view', label: 'عرض الشركات العملاء وفواتيرها وكشوف حساباتها' },
       { key: 'companies.manage', label: 'إضافة الشركات وتعديلها وإصدار فواتير الشركات وإلغاؤها' },
       { key: 'suppliers.manage', label: 'إضافة الموردين وتعديلهم وإيقافهم' },
+      { key: 'supplier_requests.view', label: 'عرض طلبات الموردين (استئجار الباصات وحجز الغرف) وعروض الأسعار وطباعتها' },
+      { key: 'supplier_requests.manage', label: 'إنشاء طلبات الموردين وعروض الأسعار وتعديلها وإرسالها وتسجيل تأكيد المورد أو قبول العميل وإلغاؤها' },
     ],
   },
   {
