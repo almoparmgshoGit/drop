@@ -4,7 +4,7 @@ import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../common/services/prisma.service';
 import { riyadhDaysRange, riyadhMonth, riyadhMonthRange } from '../../common/utils/time.util';
 import { toHalalas, toSar } from '../bookings/bookings.service';
-import { fillContractRent, routeKey } from '../../common/utils/contract-rent.util';
+import { fillContractRent, routeKey, syncTripRent } from '../../common/utils/contract-rent.util';
 import { CreateBusOfficeDto, CreateOfficePaymentDto, UpdateBusOfficeDto, UpdateTripCostDto } from './buses.dto';
 import { TripAccountsService } from '../invoices/trip-accounts.service';
 
@@ -95,8 +95,8 @@ export class BusAccountsService {
       if (rates) {
         await tx.busOfficeRate.deleteMany({ where: { officeId: id } });
         await tx.busOfficeRate.createMany({ data: rates.map((rate) => ({ ...rate, officeId: id })) });
-        // Trips that got this office's bus before the table listed their route take the price now.
-        await fillContractRent(tx, { bus: { officeId: id } });
+        // Every trip of the office's buses still on the settings price, and not yet closed, takes the new price.
+        await syncTripRent(tx, { bus: { officeId: id } });
       }
       // Buses show their owner through this text, including to customers in the app.
       if (dto.name && dto.name !== office.name) await tx.bus.updateMany({ where: { officeId: id }, data: { company: dto.name } });
@@ -216,7 +216,14 @@ export class BusAccountsService {
         const closed = !!(current.financeClosedAt || current.reverseOf?.financeClosedAt);
         const byOwner = !!actor.permissions?.includes('owner.confirm');
         if (changed && !(closed && byOwner)) await assertTripAccountOpen(tx, tripId, 'تعديل إيجار الباص');
-        await tx.trip.update({ where: { id: tripId }, data: { busRentalPrice } });
+        // Typed here, the rent is the trip's own from now on: the price tables no longer replace it. A leg of a split
+        // round-trip rent leaves the split, and the other leg keeps its half as its own price.
+        await tx.trip.update({ where: { id: tripId }, data: { busRentalPrice, busRentManual: true, busRentRoundTotal: null } });
+        const outboundId = current.reverseOfTripId ?? tripId;
+        const split = await tx.trip.findUnique({ where: { id: outboundId }, select: { busRentRoundTotal: true } });
+        if (changed && split?.busRentRoundTotal) {
+          await tx.trip.updateMany({ where: { OR: [{ id: outboundId }, { reverseOfTripId: outboundId }] }, data: { busRentManual: true, busRentRoundTotal: null } });
+        }
         if (changed && closed) await this.tripAccounts.postProfit(tx, current.reverseOfTripId ?? tripId, { at: new Date(), byName: actor.name ?? null });
       }
       await tx.tripBusCost.upsert({ where: { tripId }, create: { tripId, ...cost }, update: cost });

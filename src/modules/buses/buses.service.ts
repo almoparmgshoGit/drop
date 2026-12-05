@@ -3,7 +3,7 @@ import { BusStatus, Prisma, SoloTravelerPolicy, VehicleKind } from '@prisma/clie
 import { PrismaService } from '../../common/services/prisma.service';
 import { AppSettingsService } from '../../common/services/app-settings.service';
 import { applyBusServices } from '../../common/utils/bus-services.util';
-import { fillContractRent } from '../../common/utils/contract-rent.util';
+import { routeKey, syncTripRent } from '../../common/utils/contract-rent.util';
 import { BUS_SEAT_COUNT, seatLayoutFor, seatLimitsFor } from '../../common/utils/bus-layout.util';
 import { SinglesRange, assertSinglesFitRange, assertValidSinglesRange } from '../../common/utils/singles-seats.util';
 import { BusSeatsRow, VehicleType, resolveBusSingles } from '../../common/utils/vehicle-types.util';
@@ -12,7 +12,22 @@ import { PublicService, SERVICE_SELECT } from '../../common/utils/services.util'
 import { GALLERY_SELECT, galleryRows } from '../../common/utils/gallery.util';
 import { DRIVER_ELIGIBLE } from '../../common/utils/crew-eligibility.util';
 
+type BusRateInput = { origin: string; destination: string; price?: number | null; roundTripPrice?: number | null };
+
+/** A bus's rate rows as saved: each route once, each with a price. */
+const rateRows = (rates: BusRateInput[]) => {
+  const routes = rates.map((rate) => routeKey(rate.origin, rate.destination));
+  if (new Set(routes).size !== routes.length) throw new BadRequestException('يوجد مسار مكرر في أسعار إيجار الباص');
+  if (rates.some((rate) => rate.price == null && rate.roundTripPrice == null)) throw new BadRequestException('أدخل سعر الذهاب أو سعر الذهاب والعودة لكل مسار');
+  return rates.map((rate) => ({ origin: rate.origin.trim(), destination: rate.destination.trim(), price: rate.price ?? null, roundTripPrice: rate.roundTripPrice ?? null }));
+};
+
+/** The rent is for those who manage trips or see the rates; the rest of the buses page does without it. */
+export const withoutBusRatesFor = <T extends { rates?: unknown }>(actor: { permissions?: string[] } | undefined, bus: T) =>
+  !actor || actor.permissions?.includes('buses.rates') || actor.permissions?.includes('trips.manage') ? bus : { ...bus, rates: undefined };
+
 interface BusInput {
+  rates?: BusRateInput[];
   plateNumber?: string;
   model?: string;
   color?: string;
@@ -136,9 +151,10 @@ export class BusesService {
     return type;
   }
 
-  async getAllBuses() {
+  async getAllBuses(actor?: { permissions?: string[] }) {
     const buses = await this.prisma.bus.findMany({
       include: {
+        rates: { orderBy: { origin: 'asc' } },
         office: OFFICE_SELECT,
         services: SERVICES_SELECT,
         images: GALLERY_SELECT,
@@ -148,7 +164,7 @@ export class BusesService {
       },
       orderBy: { createdAt: 'desc' },
     });
-    return this.withSeatRules(buses.map(({ trips, _count, ...bus }) => ({ ...withServices(bus), tripCount: _count.trips, ...splitOpenTrips(trips) })));
+    return this.withSeatRules(buses.map(({ trips, _count, ...bus }) => withoutBusRatesFor(actor, { ...withServices(bus), tripCount: _count.trips, ...splitOpenTrips(trips) })));
   }
 
   async getBusById(id: string) {
@@ -159,6 +175,7 @@ export class BusesService {
         services: SERVICES_SELECT,
         images: GALLERY_SELECT,
         fixedDriver: FIXED_DRIVER_SELECT,
+        rates: { orderBy: { origin: 'asc' } },
         trips: { select: { id: true, tripCode: true, departureTime: true, tripStatus: true } },
       },
     });
@@ -190,6 +207,7 @@ export class BusesService {
     const serviceIds = await this.knownServices(dto.serviceIds);
     const gallery = galleryOf(dto) ?? [];
     const company = dto.officeId ? await this.companyOf(dto.officeId) : dto.company || 'دروب الهجرة للنقل';
+    const rates = dto.rates ? rateRows(dto.rates) : [];
     return this.prisma.$transaction(async (tx) => {
       const bus = await tx.bus.create({
         data: {
@@ -209,6 +227,7 @@ export class BusesService {
           status: dto.status ?? 'ACTIVE',
           services: serviceIds?.length ? { create: serviceIds.map((serviceId) => ({ serviceId })) } : undefined,
           images: gallery.length ? { create: galleryRows(gallery) } : undefined,
+          rates: rates.length ? { create: rates } : undefined,
         },
         select: { id: true },
       });
@@ -270,7 +289,12 @@ export class BusesService {
         : dto.company || 'دروب الهجرة للنقل';
     const serviceIds = await this.knownServices(dto.serviceIds);
     const gallery = galleryOf(dto);
+    const rates = dto.rates ? rateRows(dto.rates) : undefined;
     return this.prisma.$transaction(async (tx) => {
+      if (rates) {
+        await tx.busRate.deleteMany({ where: { busId: id } });
+        if (rates.length) await tx.busRate.createMany({ data: rates.map((rate) => ({ ...rate, busId: id })) });
+      }
       if (gallery) {
         await tx.busImage.deleteMany({ where: { busId: id } });
         await tx.busImage.createMany({ data: galleryRows(gallery).map((row) => ({ ...row, busId: id })) });
@@ -308,8 +332,8 @@ export class BusesService {
         select: { id: true },
       });
       if (dto.fixedDriverId !== undefined) await setFixedDriver(tx, updated.id, dto.fixedDriverId || null);
-      // A bus newly linked to an office brings its trips' rent onto that office's statement.
-      if (officeChanges && officeId) await fillContractRent(tx, { busId: id });
+      // Its trips still on the settings price, and not yet closed, follow the new rates (or the new office's table).
+      if (rates || officeChanges) await syncTripRent(tx, { busId: id });
       const saved = await tx.bus.findUniqueOrThrow({
         where: { id },
         include: { services: SERVICES_SELECT, images: GALLERY_SELECT, fixedDriver: FIXED_DRIVER_SELECT },

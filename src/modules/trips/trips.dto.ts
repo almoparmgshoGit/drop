@@ -512,6 +512,29 @@ export class CreateTripDto {
   @Max(10000000)
   busRentalPrice?: number;
 
+  /** True: the rent was typed for this trip and the bus's price table no longer replaces it. False: it follows the table. */
+  @IsOptional()
+  @IsBoolean()
+  busRentManual?: boolean;
+
+  /** Typed with busRentManual: one rent for the way there and back, half on this trip and half on its way back. */
+  @IsOptional()
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0)
+  @Max(20000000)
+  busRentRoundTotal?: number | null;
+
+  /** The way back's own rent, from the outbound's form: typed (true, with returnBusRentalPrice) or from the table (false). */
+  @IsOptional()
+  @IsBoolean()
+  returnBusRentManual?: boolean;
+
+  @IsOptional()
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0)
+  @Max(10000000)
+  returnBusRentalPrice?: number | null;
+
   /** The bed price: charged per person when added to the base price, or its value inside it for reports. */
   @IsOptional()
   @IsNumber({ maxDecimalPlaces: 2 })

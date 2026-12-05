@@ -189,6 +189,13 @@ export class TripsController {
     return this.tripsService.stopSeries(seriesId, dto.deleteDrafts);
   }
 
+  @Get('admin/bus-rent')
+  @RequirePermission('trips.manage', 'buses.rates')
+  @ApiOperation({ summary: "The rent a bus's settings give a route (one way and round trip), for the trip form" })
+  busRentQuote(@Query() query: { busId?: string; origin?: string; destination?: string }) {
+    return this.tripsService.busRentQuote(query);
+  }
+
   @Get('admin/:id')
   @RequirePermission('trips.view', 'trips.manage')
   @ApiBearerAuth()

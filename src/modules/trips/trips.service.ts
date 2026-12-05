@@ -31,7 +31,7 @@ import { tripRatingSummaries } from '../../common/utils/trip-ratings.util';
 import { RIYADH_OFFSET_MS, addDays, formatRiyadhDate, formatRiyadhTime, riyadhDate, riyadhDayRange, riyadhMonth, riyadhMonthRange, startOfRiyadhMonth, toHijriLabel } from '../../common/utils/time.util';
 import { bookingOpenedWhere, bookingOpensAtFor, startOfNextRiyadhMonth } from '../../common/utils/booking-opens.util';
 import { applyBusServices, busServiceRows } from '../../common/utils/bus-services.util';
-import { fillContractRent } from '../../common/utils/contract-rent.util';
+import { fillContractRent, outboundShare, rentQuote, syncTripRent } from '../../common/utils/contract-rent.util';
 import { WEEKLY_HORIZON_DAYS, nextWeeklyDate, nextYearlyDate, riyadhWeekday } from '../../common/utils/recurrence.util';
 import { AppSettingsService } from '../../common/services/app-settings.service';
 
@@ -114,8 +114,9 @@ const ADMIN_TRIP_INCLUDE = {
   visits: { orderBy: { sortOrder: 'asc' } },
   accommodations: true,
   hotelBookings: { where: { status: 'CONFIRMED' }, orderBy: { number: 'asc' }, select: { hotelId: true } },
-  reverseTrip: { select: { id: true, tripCode: true, tripStatus: true } },
-  reverseOf: { select: { id: true, tripCode: true, departureTime: true, direction: true } },
+  // The way back's rent, so the outbound's form edits both legs' rent in one place.
+  reverseTrip: { select: { id: true, tripCode: true, tripStatus: true, busId: true, busRentalPrice: true, busRentManual: true } },
+  reverseOf: { select: { id: true, tripCode: true, departureTime: true, direction: true, busRentRoundTotal: true } },
   drivers: { include: { user: STAFF_USER_SELECT } },
   supervisors: { include: { user: STAFF_USER_SELECT } },
   _count: { select: { bookings: true } },
@@ -144,10 +145,19 @@ const ADMIN_TRIP_INCLUDE = {
 type RentActor = { userId?: string; permissions: string[] };
 
 /** The list reaches many sections through their trip filters, but rent belongs to those who manage trips or see the rates. */
-const withoutRentFor = <T extends { busRentalPrice?: unknown; convoyFollowers?: { busRentalPrice?: unknown }[] }>(actor: RentActor, trip: T) =>
+const withoutRentFor = <
+  T extends { busRentalPrice?: unknown; busRentRoundTotal?: unknown; convoyFollowers?: { busRentalPrice?: unknown }[]; reverseTrip?: object | null; reverseOf?: object | null },
+>(actor: RentActor, trip: T) =>
   actor.permissions.includes('buses.rates') || actor.permissions.includes('trips.manage')
     ? trip
-    : { ...trip, busRentalPrice: undefined, convoyFollowers: trip.convoyFollowers?.map((bus) => ({ ...bus, busRentalPrice: undefined })) };
+    : {
+        ...trip,
+        busRentalPrice: undefined,
+        busRentRoundTotal: undefined,
+        convoyFollowers: trip.convoyFollowers?.map((bus) => ({ ...bus, busRentalPrice: undefined })),
+        reverseTrip: trip.reverseTrip && { ...trip.reverseTrip, busRentalPrice: undefined },
+        reverseOf: trip.reverseOf && { ...trip.reverseOf, busRentRoundTotal: undefined },
+      };
 
 /** A one-off schedule, for the extra buses of a trip: only the first bus's trip repeats, and it brings the others along. */
 const ONE_OFF_SCHEDULE: Schedule = { scheduleType: 'TEMPORARY', recurrenceCalendar: null, repeatWeekdays: [], repeatUntil: null };
@@ -159,6 +169,7 @@ const convoyCodeOf = (leadCode: string, order: number) => `${leadCode}-B${order}
 const sharedConvoyEdit = (dto: UpdateTripDto): UpdateTripDto => {
   const {
     busId: _bus, driverIds: _drivers, supervisorIds: _supervisors, extraBuses: _extra, busRentalPrice: _rent,
+    busRentManual: _rentManual, busRentRoundTotal: _rentRound, returnBusRentManual: _backManual, returnBusRentalPrice: _backRent,
     scheduleType: _type, recurrenceCalendar: _calendar, repeatWeekdays: _weekdays, repeatUntil: _until,
     ...shared
   } = dto;
@@ -167,6 +178,8 @@ const sharedConvoyEdit = (dto: UpdateTripDto): UpdateTripDto => {
 
 const INTERNAL_TRIP_FIELDS = [
   'busRentalPrice',
+  'busRentManual',
+  'busRentRoundTotal',
   'reverseEnabled',
   'reverseReadyAnnouncedAt',
   'reverseOpenPercent',
@@ -1174,6 +1187,8 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
         packageDepartures: source.packageDepartures.length ? { create: source.packageDepartures.map((row) => ({ packageId: row.packageId })) } : undefined,
         busId: crew.busId,
         busRentalPrice: crew.busId ? source.busRentalPrice : null,
+        busRentManual: crew.busId ? source.busRentManual : false,
+        busRentRoundTotal: crew.busId ? source.busRentRoundTotal : null,
         housingPrice: source.housingPrice,
         privateRoomPrice: source.privateRoomPrice,
         privateRoomCapacity: source.privateRoomCapacity,
@@ -1227,6 +1242,8 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
       },
     });
 
+    // A copy whose rent follows the settings takes today's price, not the one the source was priced at.
+    await syncTripRent(tx, { id: draft.id });
     for (const stay of source.hotelBookings) {
       if (!stay.hotel.isActive) continue;
       const nights = Math.round((stay.checkOut.getTime() - stay.checkIn.getTime()) / DAY_MS);
@@ -1634,50 +1651,61 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  /** The rent agreed with the bus's office for this route, or null when there is no contract price. */
-  private async contractRent(db: Prisma.TransactionClient, busId: string | null | undefined, origin: string, destination: string) {
-    if (!busId) return null;
-    const rate = await db.busOfficeRate.findFirst({
-      where: { origin: origin.trim(), destination: destination.trim(), office: { buses: { some: { id: busId } } } },
-      select: { price: true },
-    });
-    return rate?.price ?? null;
+  /** The rent the trip form offers for a bus on a route: the bus's settings first, then its office's table. */
+  async busRentQuote(query: { busId?: string; origin?: string; destination?: string }) {
+    const quote = await rentQuote(this.prisma, query.busId, query.origin ?? '', query.destination ?? '');
+    return { oneWay: quote.oneWay === null ? null : Number(quote.oneWay), roundTrip: quote.roundTrip === null ? null : Number(quote.roundTrip), source: quote.source };
   }
 
   /**
-   * The rent a trip keeps after an edit. An empty price picks up the contract once a bus is chosen. A price that came from
-   * the contract follows it when the bus or the route changes (the form sends the price it loaded, so an unchanged figure
-   * counts as untouched); a price someone typed in is never overwritten.
+   * The rent fields a save sets on the trip itself. busRentManual false hands the rent back to the bus's settings (the
+   * sync after the save prices it); true keeps what was typed, a round-trip total being split with the way back. A client
+   * that sends only a price marks it typed in when it differs from what the trip has. Nothing here leaves the rent alone.
    */
-  private async rentAfterEdit(
-    tx: Prisma.TransactionClient,
-    existing: { id: string; busId: string | null; origin: string; destination: string; busRentalPrice: Prisma.Decimal | null },
-    next: { busId: string | null; origin: string; destination: string },
-    dto: { busId?: string | null; busRentalPrice?: number },
-  ) {
-    const rent = await this.rentAfterEditUnchecked(tx, existing, next, dto);
-    // Once the trip's account is closed its rent is part of the profit already posted, so it changes only after reopening.
-    const changes = rent !== undefined && rent !== null && (existing.busRentalPrice === null || !existing.busRentalPrice.equals(rent));
-    if (changes) await assertTripAccountOpen(tx, existing.id, 'تغيير إيجار الباص');
-    return rent;
+  private rentFields(
+    dto: { busRentalPrice?: number | null; busRentManual?: boolean; busRentRoundTotal?: number | null },
+    existing?: { busRentalPrice: Prisma.Decimal | null },
+  ): { busRentManual?: boolean; busRentRoundTotal?: Prisma.Decimal | null; busRentalPrice?: Prisma.Decimal | null } {
+    if (dto.busRentManual === false) return { busRentManual: false };
+    if (dto.busRentManual === true) {
+      if (dto.busRentRoundTotal !== undefined && dto.busRentRoundTotal !== null) {
+        const total = new Prisma.Decimal(dto.busRentRoundTotal);
+        return { busRentManual: true, busRentRoundTotal: total, busRentalPrice: outboundShare(total) };
+      }
+      return { busRentManual: true, busRentRoundTotal: null, busRentalPrice: dto.busRentalPrice == null ? null : new Prisma.Decimal(dto.busRentalPrice) };
+    }
+    if (dto.busRentalPrice === undefined || dto.busRentalPrice === null) return {};
+    if (existing?.busRentalPrice?.equals(dto.busRentalPrice)) return {};
+    return { busRentManual: true, busRentRoundTotal: null, busRentalPrice: new Prisma.Decimal(dto.busRentalPrice) };
   }
 
-  private async rentAfterEditUnchecked(
+  /**
+   * Saves the rent of a trip and of its way back as the form sent them, then prices whatever follows the settings. Once the
+   * journey's account is closed its rent is part of the profit already posted, so a change is refused until it is reopened.
+   */
+  private async saveTripRent(
     tx: Prisma.TransactionClient,
-    existing: { busId: string | null; origin: string; destination: string; busRentalPrice: Prisma.Decimal | null },
-    next: { busId: string | null; origin: string; destination: string },
-    dto: { busId?: string | null; busRentalPrice?: number },
+    trip: { id: string; busRentalPrice: Prisma.Decimal | null; busRentManual: boolean; busRentRoundTotal: Prisma.Decimal | null },
+    dto: UpdateTripDto,
   ) {
-    const untouched = dto.busRentalPrice === undefined || (existing.busRentalPrice !== null && existing.busRentalPrice.equals(dto.busRentalPrice));
-    if (!untouched) return dto.busRentalPrice;
-    const moved = next.busId !== existing.busId || next.origin.trim() !== existing.origin.trim() || next.destination.trim() !== existing.destination.trim();
-    if (existing.busRentalPrice === null) {
-      return dto.busId !== undefined || moved ? ((await this.contractRent(tx, next.busId, next.origin, next.destination)) ?? undefined) : dto.busRentalPrice;
+    const before = await this.rentSnapshot(tx, trip.id);
+    const own = this.rentFields(dto, trip);
+    if (Object.keys(own).length) await tx.trip.update({ where: { id: trip.id }, data: own });
+    // The way back's own price, from the outbound's form; with a round-trip total it takes its half instead.
+    const back = await tx.trip.findUnique({ where: { reverseOfTripId: trip.id }, select: { id: true, busRentalPrice: true } });
+    if (back && dto.returnBusRentManual !== undefined && !(dto.busRentManual && dto.busRentRoundTotal != null)) {
+      const fields = this.rentFields({ busRentManual: dto.returnBusRentManual, busRentalPrice: dto.returnBusRentalPrice }, back);
+      await tx.trip.update({ where: { id: back.id }, data: { ...fields, busRentRoundTotal: null } });
     }
-    if (!moved) return dto.busRentalPrice;
-    const before = await this.contractRent(tx, existing.busId, existing.origin, existing.destination);
-    if (!before?.equals(existing.busRentalPrice)) return dto.busRentalPrice;
-    return this.contractRent(tx, next.busId, next.origin, next.destination);
+    await syncTripRent(tx, { id: { in: [trip.id, ...(back ? [back.id] : [])] } });
+    const after = await this.rentSnapshot(tx, trip.id);
+    if (before !== after) await assertTripAccountOpen(tx, trip.id, 'تغيير إيجار الباص');
+  }
+
+  /** The rents of a trip and its way back, as one string to compare before and after a save. */
+  private async rentSnapshot(tx: Prisma.TransactionClient, id: string) {
+    const rows = await tx.trip.findMany({ where: { OR: [{ id }, { reverseOfTripId: id }] }, select: { id: true, busRentalPrice: true }, orderBy: { id: 'asc' } });
+    return rows.map((row) => `${row.id}:${row.busRentalPrice?.toString() ?? '-'}`).join('|');
   }
 
   private async assertNoScheduleConflict(
@@ -1900,7 +1928,7 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
           bookingType: dto.bookingType || 'TRANSPORT_ONLY',
           busId: dto.busId || null,
           packageDepartures: packageIds.length ? { create: packageIds.map((packageId) => ({ packageId })) } : undefined,
-          busRentalPrice: dto.busRentalPrice ?? (await this.contractRent(tx, dto.busId, dto.origin, dto.destination)),
+          ...this.rentFields(dto),
           housingPrice: dto.housingPrice ?? null,
           privateRoomPrice: dto.privateRoomPrice ?? null,
           privateRoomCapacity: dto.privateRoomCapacity ?? null,
@@ -1949,6 +1977,8 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
       await this.logCrew(tx, trip.id, { drivers: [], supervisors: [] }, { drivers: dto.driverIds ?? [], supervisors: dto.supervisorIds ?? [] }, actor);
       // Crew only see published trips, so a draft is announced when it is published.
       if (trip.tripStatus === 'PUBLISHED') await this.notifications.toTripCrew(tx, 'CREW_TRIP_ASSIGNED', trip.id);
+      // Left to the settings, the rent is priced from the bus's table now, so the form and the accounts show it at once.
+      await syncTripRent(tx, { id: trip.id });
       for (const [idx, entry] of (dto.extraBuses ?? []).entries()) await this.addConvoyBus(tx, trip, entry, idx + 2, actor);
       await this.syncDraftReverse(tx, trip.id);
       // The month's numbers follow the departure dates, so a trip made later for an earlier day takes the earlier number.
@@ -2465,7 +2495,6 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
                 create: packageIds.filter((packageId) => !packagesBefore.includes(packageId)).map((packageId) => ({ packageId })),
               }
             : undefined,
-          busRentalPrice: await this.rentAfterEdit(tx, existing, { busId, origin: dto.origin ?? existing.origin, destination: dto.destination ?? existing.destination }, dto),
           housingPrice: dto.housingPrice,
           privateRoomPrice: dto.privateRoomPrice,
           privateRoomCapacity: dto.privateRoomCapacity,
@@ -2486,6 +2515,8 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
           bookingOpensAt,
         },
       });
+      // After the bus and the route are saved, so a rent that follows the settings takes the new bus's price for the new route.
+      await this.saveTripRent(tx, existing, dto);
 
       // The admin's new capacity also governs shared rooms already in use, or the supervisor would stay refused at the old one.
       if (dto.sharedRoomCapacity !== undefined && dto.sharedRoomCapacity !== existing.sharedRoomCapacity) {
@@ -2615,13 +2646,14 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
         arrivalTime: arrival,
         estimatedArrivalAt,
         ...(change.moved !== 0 && { hijriDate: toHijriLabel(departure), crewOpenAnnouncedAt: null, boardingOpenAnnouncedAt: null, boardingCloseAnnouncedAt: null }),
-        ...(busChanged && {
-          busId: change.busId,
-          busRentalPrice: await this.rentAfterEdit(tx, reverse, { busId: change.busId, origin: reverse.origin, destination: reverse.destination }, { busId: change.busId }),
-        }),
+        ...(busChanged && { busId: change.busId }),
       },
     });
-    if (busChanged) await applyBusServices(tx, reverse.id, change.busId);
+    if (busChanged) {
+      await applyBusServices(tx, reverse.id, change.busId);
+      // A rent following the settings takes the new bus's price; half of a round-trip rent typed on the outbound stays.
+      await syncTripRent(tx, { id: reverse.id });
+    }
     if (crewChanged) {
       await tx.tripDriver.deleteMany({ where: { tripId: reverse.id } });
       await tx.tripDriver.createMany({ data: driverIds.map((userId, idx) => ({ tripId: reverse.id, userId, isPrimary: idx === 0 })) });
@@ -2970,7 +3002,6 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
           tripStatus: 'PUBLISHED',
           direction: 'ONE_WAY',
           busId: trip.busId,
-          busRentalPrice: await this.contractRent(tx, trip.busId, trip.destination, trip.origin),
           reverseOfTripId: trip.id,
           channelApp: dto.channelApp ?? true,
           channelBranch: dto.channelBranch ?? true,
@@ -2993,6 +3024,8 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
         actor,
         'فتح الرحلة العكسية بطاقم الذهاب',
       );
+      // Its rent: half the outbound's round-trip rent, or the bus's one-way price for the way back.
+      if (await syncTripRent(tx, { id: reverse.id })) reverse.busRentalPrice = (await tx.trip.findUniqueOrThrow({ where: { id: reverse.id }, select: { busRentalPrice: true } })).busRentalPrice;
       await this.notifications.toTripCrew(tx, 'CREW_TRIP_ASSIGNED', reverse.id);
       await this.linkConvoyReverses(tx, trip.convoyLeadId ?? trip.id);
       return withSeatPrice(reverse);
@@ -3096,8 +3129,8 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
       },
       include: ADMIN_TRIP_INCLUDE,
     });
-    // The way back comes back on the outbound's bus; with no rent of its own yet it takes that office's contract price.
-    if (await fillContractRent(tx, { id: reverse.id })) reverse.busRentalPrice = (await tx.trip.findUniqueOrThrow({ where: { id: reverse.id }, select: { busRentalPrice: true } })).busRentalPrice;
+    // The way back comes back on the outbound's bus; with no rent of its own yet it takes the bus's price, or half the outbound's round-trip rent.
+    if (await syncTripRent(tx, { id: reverse.id })) reverse.busRentalPrice = (await tx.trip.findUniqueOrThrow({ where: { id: reverse.id }, select: { busRentalPrice: true } })).busRentalPrice;
     await this.notifications.toTripCrew(tx, 'CREW_TRIP_ASSIGNED', reverse.id);
     return withSeatPrice(reverse);
   }

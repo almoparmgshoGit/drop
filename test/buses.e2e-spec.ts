@@ -352,7 +352,7 @@ describe('Buses, drivers and office statements (e2e)', () => {
       expect(Number(kept.body.busRentalPrice)).toBe(500);
     });
 
-    it('refuses the same route twice in a rate table and leaves old trips alone when rates change', async () => {
+    it('refuses the same route twice in a rate table and moves trips still on the table to the new price', async () => {
       const office = await createOffice();
       const route = { origin: 'ينبع', destination: 'جدة', price: 900 };
       await request(http()).patch(`${API}/bus-offices/${office.id}`).set(admin.auth).send({ rates: [route, route] }).expect(400);
@@ -360,7 +360,59 @@ describe('Buses, drivers and office statements (e2e)', () => {
       const trip = await createTrip(await createBus(office.id));
       await request(http()).patch(`${API}/bus-offices/${office.id}`).set(admin.auth).send({ rates: [{ origin: 'ينبع', destination: 'مكة المكرمة', price: 2500 }] }).expect(200);
       const saved = await prisma.trip.findUniqueOrThrow({ where: { id: trip.id } });
-      expect(Number(saved.busRentalPrice)).toBe(1800);
+      expect(Number(saved.busRentalPrice)).toBe(2500);
+    });
+  });
+
+  describe('bus rates', () => {
+    const route = (extra = {}) => ({ origin: 'ينبع', destination: 'مكة المكرمة', price: 2000, ...extra });
+    const withBack = () => ({
+      direction: 'ROUND_TRIP',
+      reverseEnabled: true,
+      reverseOpenPercent: 0,
+      reverseDepartureAt: new Date(Date.now() + 3000 * 24 * 3600000).toISOString(),
+      reversePrice: 100,
+    });
+    const rentOf = async (id: string) => (await prisma.trip.findUniqueOrThrow({ where: { id } })).busRentalPrice;
+
+    it("prices a trip from the bus's settings before its office's table, in either direction", async () => {
+      const bus = await createBus((await createOffice()).id, { rates: [{ origin: 'مكة المكرمة', destination: 'ينبع', price: 2000, roundTripPrice: 3600 }] });
+      const trip = await createTrip(bus);
+      expect(Number(trip.busRentalPrice)).toBe(2000);
+      const quote = await request(http()).get(`${API}/trips/admin/bus-rent`).query({ busId: bus.id, origin: 'ينبع', destination: 'مكة المكرمة' }).set(admin.auth).expect(200);
+      expect(quote.body).toEqual({ oneWay: 2000, roundTrip: 3600, source: 'BUS' });
+    });
+
+    it('splits the round-trip price in half between the way there and its way back', async () => {
+      const bus = await createBus(null, { rates: [route({ roundTripPrice: 3600 })] });
+      const outbound = await createTrip(bus, withBack());
+      const back = await prisma.trip.findFirstOrThrow({ where: { reverseOfTripId: outbound.id } });
+      expect(Number(await rentOf(outbound.id))).toBe(1800);
+      expect(Number(back.busRentalPrice)).toBe(1800);
+    });
+
+    it('moves trips on the settings price when the rates change, never a typed one, until handed back', async () => {
+      const bus = await createBus(null, { rates: [route()] });
+      const auto = await createTrip(bus);
+      const typed = await createTrip(bus, { busRentManual: true, busRentalPrice: 900 });
+      await request(http()).put(`${API}/buses/${bus.id}`).set(admin.auth).send({ rates: [route({ price: 2200 })] }).expect(200);
+      expect(Number(await rentOf(auto.id))).toBe(2200);
+      expect(Number(await rentOf(typed.id))).toBe(900);
+      await request(http()).put(`${API}/trips/${typed.id}`).set(admin.auth).send({ busRentManual: false }).expect(200);
+      expect(Number(await rentOf(typed.id))).toBe(2200);
+    });
+
+    it('puts half of a round-trip rent typed on the outbound on its way back', async () => {
+      const bus = await createBus(null, { rates: [route()] });
+      const outbound = await createTrip(bus, withBack());
+      const back = await prisma.trip.findFirstOrThrow({ where: { reverseOfTripId: outbound.id } });
+      await request(http()).put(`${API}/trips/${outbound.id}`).set(admin.auth).send({ busRentManual: true, busRentRoundTotal: 5000.01 }).expect(200);
+      expect(Number(await rentOf(outbound.id))).toBe(2500.01);
+      expect(Number(await rentOf(back.id))).toBe(2500);
+      // Its own price for the way back, typed on the outbound's form.
+      await request(http()).put(`${API}/trips/${outbound.id}`).set(admin.auth).send({ busRentManual: true, busRentalPrice: 2100, returnBusRentManual: true, returnBusRentalPrice: 1900 }).expect(200);
+      expect(Number(await rentOf(outbound.id))).toBe(2100);
+      expect(Number(await rentOf(back.id))).toBe(1900);
     });
   });
 

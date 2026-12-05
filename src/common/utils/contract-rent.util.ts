@@ -2,27 +2,135 @@ import { Prisma } from '@prisma/client';
 
 export const routeKey = (origin: string, destination: string) => `${origin.trim()}→${destination.trim()}`;
 
-/**
- * Gives every trip that has a bus but no rent yet the price of its route in that bus's office's rate table, so the rent
- * lands on the office's statement as soon as a bus is assigned. A price someone already entered is never touched, and a
- * route the table does not list stays empty for the accountant to fill. Returns how many trips were priced.
- */
-export async function fillContractRent(db: Prisma.TransactionClient, where: Prisma.TripWhereInput = {}) {
-  const trips = await db.trip.findMany({
-    where: { AND: [where, { busRentalPrice: null, tripStatus: { not: 'CANCELLED' }, bus: { officeId: { not: null } } }] },
-    select: { id: true, origin: true, destination: true, bus: { select: { officeId: true } } },
+type Money = Prisma.Decimal | null;
+type RateRow = { origin: string; destination: string; price: Money; roundTripPrice?: Money };
+
+/** What a bus's settings say a route costs: one way, and there and back. */
+export type RentQuote = { oneWay: Money; roundTrip: Money; source: 'BUS' | 'OFFICE' | null };
+
+const NO_QUOTE: RentQuote = { oneWay: null, roundTrip: null, source: null };
+
+/** The rate for a route, in either direction: the rent of a route is the same both ways unless a direction is listed. */
+const rateFor = <T extends RateRow>(rates: T[], origin: string, destination: string) =>
+  rates.find((rate) => routeKey(rate.origin, rate.destination) === routeKey(origin, destination)) ??
+  rates.find((rate) => routeKey(rate.origin, rate.destination) === routeKey(destination, origin));
+
+/** The bus's own price table first, then its office's (which has one-way prices only). */
+const quoteFrom = (busRates: RateRow[], officeRates: RateRow[], origin: string, destination: string): RentQuote => {
+  const own = rateFor(busRates, origin, destination);
+  if (own && (own.price !== null || own.roundTripPrice)) return { oneWay: own.price, roundTrip: own.roundTripPrice ?? null, source: 'BUS' };
+  const office = rateFor(officeRates, origin, destination);
+  return office ? { oneWay: office.price, roundTrip: null, source: 'OFFICE' } : NO_QUOTE;
+};
+
+/** The rent the trip form shows for a bus on a route, before anyone types one in. */
+export async function rentQuote(db: Prisma.TransactionClient, busId: string | null | undefined, origin: string, destination: string): Promise<RentQuote> {
+  if (!busId || !origin?.trim() || !destination?.trim()) return NO_QUOTE;
+  const bus = await db.bus.findUnique({
+    where: { id: busId },
+    select: { rates: true, office: { select: { rates: true } } },
   });
-  if (trips.length === 0) return 0;
-  const officeIds = [...new Set(trips.map((trip) => trip.bus!.officeId!))];
-  const rates = await db.busOfficeRate.findMany({ where: { officeId: { in: officeIds } }, select: { officeId: true, origin: true, destination: true, price: true } });
-  const priceOf = new Map(rates.map((rate) => [`${rate.officeId}|${routeKey(rate.origin, rate.destination)}`, rate.price]));
-  let filled = 0;
-  for (const trip of trips) {
-    const price = priceOf.get(`${trip.bus!.officeId}|${routeKey(trip.origin, trip.destination)}`);
-    if (price === undefined) continue;
-    // Only while still empty, so a price typed in at the same moment wins.
-    const { count } = await db.trip.updateMany({ where: { id: trip.id, busRentalPrice: null }, data: { busRentalPrice: price } });
-    filled += count;
-  }
-  return filled;
+  if (!bus) return NO_QUOTE;
+  return quoteFrom(bus.rates, bus.office?.rates ?? [], origin, destination);
 }
+
+/** A round-trip rent's share on the way there; the way back takes the rest, so the two always add up to it. */
+export const outboundShare = (total: Prisma.Decimal) => new Prisma.Decimal(Math.ceil(total.mul(100).toNumber() / 2)).div(100);
+export const returnShare = (total: Prisma.Decimal) => total.sub(outboundShare(total));
+
+const same = (a: Money, b: Money) => (a === null ? b === null : b !== null && a.equals(b));
+
+const SYNC_SELECT = {
+  id: true,
+  busId: true,
+  origin: true,
+  destination: true,
+  direction: true,
+  reverseEnabled: true,
+  tripStatus: true,
+  busRentManual: true,
+  busRentRoundTotal: true,
+  busRentalPrice: true,
+  financeClosedAt: true,
+  reverseOfTripId: true,
+  reverseTrip: { select: { id: true } },
+} satisfies Prisma.TripSelect;
+type SyncTrip = Prisma.TripGetPayload<{ select: typeof SYNC_SELECT }>;
+
+/**
+ * Brings the rent of the matching trips in line with their bus's settings: every trip whose rent was not typed in by hand
+ * takes the price of its route from its bus's table (or its office's), and an outbound with a way back takes the bus's
+ * round-trip price, split in half between the two legs. A way back whose outbound carries a round-trip rent always takes
+ * its half. Cancelled trips and trips whose account is closed (on the outbound) keep what they have. Returns how many
+ * trips changed.
+ */
+export async function syncTripRent(db: Prisma.TransactionClient, where: Prisma.TripWhereInput = {}) {
+  const open: Prisma.TripWhereInput = {
+    tripStatus: { not: 'CANCELLED' },
+    financeClosedAt: null,
+    OR: [{ reverseOfTripId: null }, { reverseOf: { financeClosedAt: null } }],
+  };
+  const found = await db.trip.findMany({ where: { AND: [where, open] }, select: SYNC_SELECT });
+  if (found.length === 0) return 0;
+
+  // An outbound's rent decides its way back's, so the ways back of the matching outbounds are brought along.
+  const known = new Set(found.map((trip) => trip.id));
+  const backIds = found.flatMap((trip) => (trip.reverseTrip && !known.has(trip.reverseTrip.id) ? [trip.reverseTrip.id] : []));
+  const backs = backIds.length ? await db.trip.findMany({ where: { AND: [{ id: { in: backIds } }, open] }, select: SYNC_SELECT }) : [];
+  const trips = [...found, ...backs];
+
+  const outboundIds = [...new Set(trips.flatMap((trip) => (trip.reverseOfTripId ? [trip.reverseOfTripId] : [])))].filter((id) => !trips.some((trip) => trip.id === id));
+  const outsideOutbounds = outboundIds.length
+    ? await db.trip.findMany({ where: { id: { in: outboundIds } }, select: { id: true, busId: true, busRentManual: true, busRentRoundTotal: true } })
+    : [];
+
+  const busIds = [...new Set(trips.flatMap((trip) => (trip.busId ? [trip.busId] : [])))];
+  const buses = await db.bus.findMany({ where: { id: { in: busIds } }, select: { id: true, rates: true, office: { select: { rates: true } } } });
+  const busOf = new Map(buses.map((bus) => [bus.id, bus]));
+  const quote = (trip: SyncTrip) => {
+    const bus = trip.busId ? busOf.get(trip.busId) : undefined;
+    return bus ? quoteFrom(bus.rates, bus.office?.rates ?? [], trip.origin, trip.destination) : NO_QUOTE;
+  };
+
+  let changed = 0;
+  const outbounds = new Map<string, { busId: string | null; busRentManual: boolean; busRentRoundTotal: Money }>(
+    outsideOutbounds.map((trip) => [trip.id, trip]),
+  );
+  // Outbounds first, so each way back reads its outbound's rent as it now stands.
+  for (const trip of trips.filter((row) => !row.reverseOfTripId)) {
+    let rent = trip.busRentalPrice;
+    let total = trip.busRentRoundTotal;
+    if (!trip.busRentManual) {
+      const { oneWay, roundTrip } = quote(trip);
+      const goesBack = trip.direction === 'ROUND_TRIP' || trip.reverseEnabled || !!trip.reverseTrip;
+      total = goesBack && roundTrip ? roundTrip : null;
+      rent = total ? outboundShare(total) : oneWay;
+    } else if (total) {
+      rent = outboundShare(total);
+    }
+    outbounds.set(trip.id, { busId: trip.busId, busRentManual: trip.busRentManual, busRentRoundTotal: total });
+    if (same(rent, trip.busRentalPrice) && same(total, trip.busRentRoundTotal)) continue;
+    await db.trip.update({ where: { id: trip.id }, data: { busRentalPrice: rent, busRentRoundTotal: total } });
+    changed += 1;
+  }
+  for (const trip of trips.filter((row) => row.reverseOfTripId)) {
+    const outbound = outbounds.get(trip.reverseOfTripId!);
+    // A round-trip rent typed on the outbound covers its way back whatever bus it takes; one from the settings only on the same bus.
+    const split = outbound?.busRentRoundTotal && (outbound.busRentManual || outbound.busId === trip.busId) ? outbound.busRentRoundTotal : null;
+    let rent = trip.busRentalPrice;
+    let manual = trip.busRentManual;
+    if (split) {
+      rent = returnShare(split);
+      manual = false;
+    } else if (!trip.busRentManual) {
+      rent = quote(trip).oneWay;
+    }
+    if (same(rent, trip.busRentalPrice) && manual === trip.busRentManual && trip.busRentRoundTotal === null) continue;
+    await db.trip.update({ where: { id: trip.id }, data: { busRentalPrice: rent, busRentManual: manual, busRentRoundTotal: null } });
+    changed += 1;
+  }
+  return changed;
+}
+
+/** Prices only the matching trips still without a rent, for reads that must not move a price (a statement, an arrival). */
+export const fillContractRent = (db: Prisma.TransactionClient, where: Prisma.TripWhereInput = {}) => syncTripRent(db, { AND: [where, { busRentalPrice: null }] });

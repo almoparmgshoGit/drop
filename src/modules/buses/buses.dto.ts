@@ -30,6 +30,31 @@ const DAY = /^\d{4}-\d{2}-\d{2}$/;
 
 export const PAYMENT_METHODS = ['CASH', 'TRANSFER', 'CHEQUE'] as const;
 
+/** A route's rent in a bus's settings: one way, round trip, or both. */
+export class BusRateDto {
+  @trimmed()
+  @IsString()
+  @Length(2, 100)
+  origin: string;
+
+  @trimmed()
+  @IsString()
+  @Length(2, 100)
+  destination: string;
+
+  @IsOptional()
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0)
+  @Max(1000000)
+  price?: number | null;
+
+  @IsOptional()
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0)
+  @Max(2000000)
+  roundTripPrice?: number | null;
+}
+
 export class CreateBusDto {
   @trimmed()
   @IsString()
@@ -121,6 +146,14 @@ export class CreateBusDto {
   @IsOptional()
   @IsString()
   fixedDriverId?: string | null;
+
+  /** The bus's rent per route; replaces the whole table when sent. Trips still on the settings price follow it. */
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(60)
+  @ValidateNested({ each: true })
+  @Type(() => BusRateDto)
+  rates?: BusRateDto[];
 }
 
 export class UpdateBusDto extends PartialType(CreateBusDto) {}

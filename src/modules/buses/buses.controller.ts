@@ -13,7 +13,7 @@ import {
   UpdateTripCostDto,
   VoidOfficePaymentDto,
 } from './buses.dto';
-import { BusesService } from './buses.service';
+import { BusesService, withoutBusRatesFor } from './buses.service';
 import { CreateMaintenanceDto, UpdateMaintenanceDto } from './bus-maintenance.dto';
 import { BusMaintenanceService } from './bus-maintenance.service';
 import { DriversService } from './drivers.service';
@@ -31,8 +31,8 @@ export class BusesController {
   @Get()
   @RequirePermission('buses.view', 'trips.manage')
   @ApiOperation({ summary: 'Get all buses' })
-  async getAllBuses() {
-    return this.busesService.getAllBuses();
+  async getAllBuses(@Req() req) {
+    return this.busesService.getAllBuses(req.user);
   }
 
   @Get(':id/maintenance')
@@ -66,8 +66,8 @@ export class BusesController {
   @Get(':id')
   @RequirePermission('buses.view')
   @ApiOperation({ summary: 'Get bus by ID' })
-  async getBusById(@Param('id') id: string) {
-    return this.busesService.getBusById(id);
+  async getBusById(@Req() req, @Param('id') id: string) {
+    return withoutBusRatesFor(req.user, await this.busesService.getBusById(id));
   }
 
   @Post()

@@ -8,8 +8,8 @@ export const COLLECTION_PERIODS = ['week', 'today', 'overdue', 'all'] as const;
 export type CollectionPeriod = (typeof COLLECTION_PERIODS)[number];
 export const COLLECTION_STATES = ['all', 'unpaid', 'partial'] as const;
 export type CollectionState = (typeof COLLECTION_STATES)[number];
-export const COLLECTION_PHASES = ['all', 'upcoming', 'late', 'departed', 'onRoad', 'stopped', 'ended'] as const;
-export type CollectionPhase = (typeof COLLECTION_PHASES)[number];
+export const COLLECTION_STAGES = ['all', 'overdue', 'dueToday', 'unpaid', 'partial'] as const;
+export type CollectionStage = (typeof COLLECTION_STAGES)[number];
 
 export class CollectionsQuery {
   @IsOptional()
@@ -39,10 +39,10 @@ export class CollectionsQuery {
   @IsIn(COLLECTION_STATES)
   state?: CollectionState;
 
-  /** Where the row's trip stands on the road, as coloured in the trips table. */
+  /** Where the row stands for collection: overdue, due today, unpaid or part paid. */
   @IsOptional()
-  @IsIn(COLLECTION_PHASES)
-  phase?: CollectionPhase;
+  @IsIn(COLLECTION_STAGES)
+  stage?: CollectionStage;
 }
 
 export class CollectPaymentDto {
