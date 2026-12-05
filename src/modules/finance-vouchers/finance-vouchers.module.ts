@@ -161,6 +161,13 @@ export class ClientCompaniesController {
     return this.companies.createCompany(req.user, dto);
   }
 
+  @Get('meta')
+  @RequirePermission('companies.view', 'companies.manage')
+  @ApiOperation({ summary: 'The branches and VAT rate the invoice form uses' })
+  meta() {
+    return this.companies.meta();
+  }
+
   @Get('invoices')
   @RequirePermission('companies.view', 'companies.manage')
   @ApiOperation({ summary: 'Company invoices with what is paid and left on each' })

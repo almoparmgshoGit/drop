@@ -22,6 +22,15 @@ export class CompaniesService {
 
   // ---------------------------------------------------------------- companies
 
+  /** What the invoice form needs: the active branches and today's VAT rate. */
+  async meta() {
+    const [branches, vatRate] = await Promise.all([
+      this.prisma.branch.findMany({ where: { isActive: true }, orderBy: { createdAt: 'asc' }, select: { id: true, name: true } }),
+      this.ledger.vatRate(this.prisma),
+    ]);
+    return { branches, vatRate };
+  }
+
   async listCompanies(q?: string) {
     const companies = await this.prisma.clientCompany.findMany({
       where: q ? { OR: [{ name: { contains: q, mode: 'insensitive' } }, { vatNumber: { contains: q } }, { phone: { contains: q } }] } : {},

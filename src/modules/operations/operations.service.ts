@@ -68,9 +68,10 @@ const TRIP_SELECT = {
   bus: { select: { id: true, plateNumber: true, model: true } },
   drivers: { orderBy: { isPrimary: 'desc' }, select: { isPrimary: true, user: { select: { id: true, name: true, phone: true } } } },
   supervisors: { orderBy: { isPrimary: 'desc' }, select: { isPrimary: true, user: { select: { id: true, name: true, phone: true } } } },
-  boardingPoints: { select: { id: true, name: true, time: true } },
+  currentBoardingPointId: true,
+  boardingPoints: { select: { id: true, name: true, time: true, lat: true, lng: true } },
   location: { select: { lat: true, lng: true, speed: true, recordedAt: true, source: true } },
-  statusUpdates: { orderBy: { createdAt: 'asc' }, select: { status: true, pointName: true, createdAt: true } },
+  statusUpdates: { orderBy: { createdAt: 'asc' }, select: { status: true, boardingPointId: true, pointName: true, createdAt: true } },
 } satisfies Prisma.TripSelect;
 
 const RIDER_SELECT = {
@@ -250,6 +251,11 @@ export class OperationsService {
       crewCard: extra.crewCard,
       openIncidents: extra.openIncidents,
       currentPointName: trip.currentBoardingPoint?.name ?? null,
+      /** The gathering points in travel order with where the crew said the bus was, for the map and the real distance driven. */
+      points: inTravelOrder(trip.boardingPoints).map((point) => {
+        const reachedAt = trip.statusUpdates.find((row) => row.status === 'AT_POINT' && (row.boardingPointId === point.id || row.pointName === point.name))?.createdAt ?? null;
+        return { id: point.id, name: point.name, time: point.time, lat: point.lat, lng: point.lng, isCurrent: point.id === trip.currentBoardingPointId, reached: !!reachedAt, reachedAt };
+      }),
     };
   }
 
