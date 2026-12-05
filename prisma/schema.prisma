@@ -309,6 +309,10 @@ enum CashMovementType {
   CASHIER_HANDOVER
   /// Out of a cashier's box: what the cashier handed to the main box during the day.
   CASHIER_HANDOVER_OUT
+  /// Into the main box: a cash receipt voucher (سند قبض), or a voided payment voucher's cash put back.
+  VOUCHER_IN
+  /// Out of the main box: a cash payment voucher (سند صرف), or a voided receipt voucher's cash given back.
+  VOUCHER_OUT
 }
 
 enum CustodyStatus {
@@ -891,23 +895,23 @@ model StaffPenalty {
 }
 
 model TripVisit {
-  id           String    @id @default(uuid())
-  tripId       String
-  trip         Trip      @relation(fields: [tripId], references: [id], onDelete: Cascade)
-  title        String
-  desc         String?
-  imageUrl     String?
-  lat          Float?
-  lng          Float?
-  visitDate    DateTime?
-  expectedTime String?
-  duration     String?
+  id            String    @id @default(uuid())
+  tripId        String
+  trip          Trip      @relation(fields: [tripId], references: [id], onDelete: Cascade)
+  title         String
+  desc          String?
+  imageUrl      String?
+  lat           Float?
+  lng           Float?
+  visitDate     DateTime?
+  expectedTime  String?
+  duration      String?
   /// A landmarks tour (VISITS_ONLY): minutes spent at the landmark, minutes by bus from the stop before it, and what is
   /// done there (زيارة، صلاة، تسوق). The tour's times are worked out from these and its start.
   stopMinutes   Int?
   travelMinutes Int?
   activity      String?
-  sortOrder    Int       @default(0)
+  sortOrder     Int       @default(0)
 }
 
 model Accommodation {
@@ -2098,6 +2102,8 @@ model Branch {
   remittances          CashRemittance[]
   fixedExpenses        FixedExpense[]
   fixedExpensePayments FixedExpensePayment[]
+  financeVouchers      FinanceVoucher[]
+  companyInvoices      CompanyInvoice[]
 
   @@index([managerId])
 }
@@ -2184,6 +2190,8 @@ model CashMovement {
   remittanceId     String?
   /// The cashier box a float went out to, or whose closing cash came back in.
   cashierSessionId String?
+  /// The receipt or payment voucher (سند) this cash came in or went out with.
+  voucherId        String?
   createdById      String
   createdByName    String?
   createdAt        DateTime         @default(now())
@@ -2193,6 +2201,7 @@ model CashMovement {
   @@index([bookingId])
   @@index([stayBookingId])
   @@index([advanceId])
+  @@index([voucherId])
 }
 
 /// Cash handed to an employee from a drawer. Names are copied in, so the record survives later account edits.
@@ -4032,4 +4041,282 @@ model TripProfitPosting {
   @@index([postedAt])
   @@index([tripId])
   @@index([columnKey, postedAt])
+}
+
+/// Money a trip's supervisor (or its driver, if it has none) took on the bus for an unpaid booking, recorded from the
+/// operations room. The booking is paid the moment the money is taken; cash stays the holder's custody until the office
+/// receives it into a cashier's own box (handedAt), as a booking receipt in that box.
+model CrewCollection {
+  id              String           @id @default(uuid())
+  tripId          String
+  bookingId       String
+  /// The BookingCollection this created.
+  collectionId    String           @unique
+  holderId        String
+  holderName      String?
+  method          CollectionMethod
+  amount          Decimal          @db.Decimal(12, 2)
+  createdById     String
+  createdByName   String?
+  createdAt       DateTime         @default(now())
+  handedAt        DateTime?
+  handedById      String?
+  handedByName    String?
+  /// The cashier box the cash went into.
+  handedSessionId String?
+
+  @@index([holderId, handedAt])
+  @@index([tripId])
+  @@index([createdAt])
+}
+
+/// What the operations room did on a trip: status commands, rest stops, new stop points, notices and calls. Names are
+/// copied in, so the log survives later account edits.
+model TripOpsLog {
+  id        String   @id @default(uuid())
+  tripId    String
+  kind      String
+  text      String
+  detail    String?
+  actorId   String
+  actorName String?
+  createdAt DateTime @default(now())
+
+  @@index([tripId, createdAt])
+}
+
+// ----------------------------------------------------------------------------------------------------------------------
+// Vouchers (السندات): receipt and payment vouchers, the client companies invoiced by hand, and the general suppliers.
+// ----------------------------------------------------------------------------------------------------------------------
+
+/// A company the office invoices by hand (a school, a firm sending its staff): not a passenger account.
+model ClientCompany {
+  id            String           @id @default(uuid())
+  number        Int              @unique @default(autoincrement())
+  name          String
+  vatNumber     String?
+  crNumber      String?
+  phone         String?
+  email         String?
+  city          String?
+  address       String?
+  contactName   String?
+  notes         String?
+  isActive      Boolean          @default(true)
+  createdById   String
+  createdByName String?
+  createdAt     DateTime         @default(now())
+  updatedAt     DateTime         @updatedAt
+  invoices      CompanyInvoice[]
+  vouchers      FinanceVoucher[]
+
+  @@index([name])
+}
+
+/// An invoice to a client company, numbered INV-B-<YYMM>-<n>. Paid by receipt vouchers; what is left is its total less
+/// the receipts against it that stand. A mistake is voided with its reason, never deleted.
+model CompanyInvoice {
+  id             String           @id @default(uuid())
+  code           String           @unique
+  companyId      String
+  company        ClientCompany    @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  branchId       String?
+  branch         Branch?          @relation(fields: [branchId], references: [id], onDelete: Restrict)
+  issueDate      DateTime         @db.Date
+  dueDate        DateTime?        @db.Date
+  description    String
+  /// [{ description, quantity, unitPrice }], prices before VAT.
+  lines          Json
+  subtotal       Decimal          @db.Decimal(12, 2)
+  vatRate        Decimal          @db.Decimal(5, 2)
+  vat            Decimal          @db.Decimal(12, 2)
+  total          Decimal          @db.Decimal(12, 2)
+  notes          String?
+  /// The company as it stood when invoiced, so a later edit of its record cannot rewrite the invoice.
+  buyer          Json
+  idempotencyKey String?          @unique
+  createdById    String
+  createdByName  String?
+  createdAt      DateTime         @default(now())
+  voidedAt       DateTime?
+  voidedByName   String?
+  voidReason     String?
+  vouchers       FinanceVoucher[]
+
+  @@index([companyId, issueDate])
+  @@index([issueDate])
+}
+
+/// A supplier outside the hotels and bus offices (a printing shop, a caterer). Its balance is what it was owed when
+/// entered less the payment vouchers that stand.
+model Supplier {
+  id             String           @id @default(uuid())
+  number         Int              @unique @default(autoincrement())
+  name           String
+  category       String?
+  vatNumber      String?
+  phone          String?
+  city           String?
+  iban           String?
+  /// What the company owed it when it was entered.
+  openingBalance Decimal          @default(0) @db.Decimal(12, 2)
+  notes          String?
+  isActive       Boolean          @default(true)
+  createdById    String
+  createdByName  String?
+  createdAt      DateTime         @default(now())
+  updatedAt      DateTime         @updatedAt
+  vouchers       FinanceVoucher[]
+
+  @@index([name])
+}
+
+enum FinanceVoucherKind {
+  /// سند قبض: money received.
+  RECEIPT
+  /// سند صرف: money paid out.
+  PAYMENT
+}
+
+enum FinanceVoucherStatus {
+  /// A payment voucher kept to finish later: no effect on anything.
+  DRAFT
+  /// A payment voucher above the approval limit, waiting for someone who may approve it. No cash has moved.
+  PENDING
+  /// In force: its cash moved and its invoice or supplier balance changed. Not yet posted to the accounts.
+  APPROVED
+  /// Posted to the accounts (المكتب، الباصات، الفندق، أخرى); final apart from voiding.
+  POSTED
+  /// Refused by the approver, with the reason. No cash ever moved.
+  REJECTED
+  /// Cancelled with its reason; anything it did was reversed by an opposite entry.
+  VOIDED
+}
+
+enum VoucherParty {
+  /// A passenger account (عميل).
+  CUSTOMER
+  COMPANY
+  EMPLOYEE
+  SUPPLIER
+  HOTEL
+  BUS_OFFICE
+  /// A name typed by hand (اسم حر).
+  FREE
+}
+
+/// Where a payment voucher is posted.
+enum VoucherPostTarget {
+  /// المكتب: a general expense of the branch or head office, under one of its categories.
+  OFFICE
+  /// الباصات: a payment on a bus office's statement.
+  BUS
+  /// الفندق: a payment on a hotel's statement.
+  HOTEL
+  /// أخرى: a general expense under «other».
+  OTHER
+}
+
+enum ReceiptPurpose {
+  /// سداد فاتورة: pays a company invoice.
+  INVOICE_PAYMENT
+  /// دفعة مقدمة: paid ahead, kept to the company's credit on its statement.
+  ADVANCE
+  /// إيراد آخر.
+  OTHER_INCOME
+}
+
+/// A receipt voucher (RV-<YYMM>-<n>) or a payment voucher (PV-<YYMM>-<n>). Names are copied in so the voucher reads the same
+/// after the records it names change. Never deleted once it took effect: a mistake is voided and reversed.
+model FinanceVoucher {
+  id                 String                     @id @default(uuid())
+  code               String                     @unique
+  kind               FinanceVoucherKind
+  status             FinanceVoucherStatus
+  date               DateTime                   @db.Date
+  branchId           String?
+  branch             Branch?                    @relation(fields: [branchId], references: [id], onDelete: Restrict)
+  branchName         String?
+  partyType          VoucherParty
+  partyName          String
+  /// A second line under the name: the VAT number, phone or city.
+  partyDetail        String?
+  customerId         String?
+  employeeId         String?
+  hotelId            String?
+  busOfficeId        String?
+  companyId          String?
+  company            ClientCompany?             @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  supplierId         String?
+  supplier           Supplier?                  @relation(fields: [supplierId], references: [id], onDelete: Restrict)
+  amount             Decimal                    @db.Decimal(12, 2)
+  method             CollectionMethod
+  reference          String?
+  description        String
+  /// Receipts: what the money was for.
+  purpose            ReceiptPurpose?
+  companyInvoiceId   String?
+  companyInvoice     CompanyInvoice?            @relation(fields: [companyInvoiceId], references: [id], onDelete: Restrict)
+  /// Payments: where they are posted, and under which general-expense category for the office.
+  postTarget         VoucherPostTarget?
+  expenseCategory    GeneralExpenseCategory?
+  tripId             String?
+  tripCode           String?
+  /// The statement month (YYYY-MM) a hotel or bus office payment is set against.
+  statementMonth     String?
+  /// The party's balance (or the invoice's remaining) just before this voucher, as printed.
+  balanceBefore      Decimal?                   @db.Decimal(12, 2)
+  invoiceTotal       Decimal?                   @db.Decimal(12, 2)
+  needsApproval      Boolean                    @default(false)
+  approvedById       String?
+  approvedByName     String?
+  approvedAt         DateTime?
+  rejectedByName     String?
+  rejectedAt         DateTime?
+  rejectReason       String?
+  /// The drawer its cash moved through.
+  cashSessionId      String?
+  postedById         String?
+  postedByName       String?
+  postedAt           DateTime?
+  generalExpenseId   String?
+  hotelPaymentId     String?
+  busOfficePaymentId String?
+  idempotencyKey     String?                    @unique
+  createdById        String
+  createdByName      String?
+  createdAt          DateTime                   @default(now())
+  updatedAt          DateTime                   @updatedAt
+  voidedAt           DateTime?
+  voidedByName       String?
+  voidReason         String?
+  attachments        FinanceVoucherAttachment[]
+
+  @@index([kind, date])
+  @@index([status])
+  @@index([branchId, date])
+  @@index([companyId])
+  @@index([supplierId])
+  @@index([companyInvoiceId])
+}
+
+/// The receipt or invoice behind a voucher. Stored in the database so it is only reachable through the API's checks.
+model FinanceVoucherAttachment {
+  id           String         @id @default(uuid())
+  voucherId    String
+  voucher      FinanceVoucher @relation(fields: [voucherId], references: [id], onDelete: Cascade)
+  fileName     String
+  mimeType     String
+  size         Int
+  data         Bytes
+  uploadedById String
+  createdAt    DateTime       @default(now())
+
+  @@index([voucherId])
+}
+
+/// The running number of each voucher and invoice series per month, such as RV-2611 or INV-B-2611.
+model DocumentCounter {
+  key   String @id
+  value Int    @default(0)
 }

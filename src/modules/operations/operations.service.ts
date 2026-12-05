@@ -1,0 +1,876 @@
+import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { Prisma, TripReportCategory, TripReportType } from '@prisma/client';
+import { randomUUID } from 'crypto';
+import { AppSettingsService } from '../../common/services/app-settings.service';
+import { NotificationsService } from '../../common/services/notifications.service';
+import { PrismaService } from '../../common/services/prisma.service';
+import { RealtimeService } from '../../common/services/realtime.service';
+import { SmsService } from '../../common/services/sms.service';
+import { cityTripWhere, servedCity } from '../../common/utils/branch-city.util';
+import { returningBookingIds } from '../../common/utils/linked-seats.util';
+import { paymentFigures } from '../../common/utils/payment.util';
+import { compareSeats, seatLabel } from '../../common/utils/seat-label.util';
+import { inTravelOrder } from '../../common/utils/trip-route.util';
+import { TRIP_STATUS_SELECT, tripStatusActions, tripStatusView } from '../../common/utils/trip-status.util';
+import { formatRiyadhTime, riyadhDate, riyadhDayRange } from '../../common/utils/time.util';
+import { toSar } from '../bookings/bookings.service';
+import { CashService } from '../cash/cash.service';
+import { CollectionsService } from '../cash/collections.service';
+import { TripStatusService } from '../trip-status/trip-status.service';
+import { OpsCommandDto, OpsCollectDto, OpsNotifyDto } from './operations.dto';
+
+export interface OpsActor {
+  userId: string;
+  role: string;
+  permissions: string[];
+  name?: string | null;
+}
+
+/** The states the operations room sorts trips by, the same words the design uses. */
+export type OpsState = 'road' | 'late' | 'board' | 'ready' | 'incomplete' | 'done';
+
+const TRAVELLING = ['CONFIRMED', 'BOARDED', 'PENDING_CANCELLATION_REVIEW'] as const;
+/** Bookings that ride and still may owe money; a booking under cancellation review is not chased for more. */
+const OWING = ['CONFIRMED', 'BOARDED'] as const;
+const MINUTE_MS = 60_000;
+const DAY_MS = 24 * 60 * MINUTE_MS;
+/** A location this fresh is shown as live, like the tracking page. */
+const LIVE_FOR_MS = 5 * MINUTE_MS;
+/** On the road this long past the expected arrival, the trip is shown late. */
+const LATE_ON_ROAD_MS = 30 * MINUTE_MS;
+const LOG_LIMIT = 40;
+
+const REPORT_TYPE_LABELS: Record<TripReportType, string> = {
+  DELAY: 'تأخير',
+  BREAKDOWN: 'عطل باص',
+  ACCIDENT: 'حادث',
+  PASSENGER: 'راكب',
+  OTHER: 'بلاغ آخر',
+};
+const CATEGORY_LABELS: Partial<Record<TripReportCategory, string>> = { SOS: 'نداء استغاثة', HELP: 'طلب مساعدة' };
+const COMPLAINT_CATEGORY_LABELS: Record<string, string> = { APP: 'شكوى على التطبيق', TRIP: 'شكوى على الرحلة', SUPERVISOR: 'شكوى على المشرف', BUS: 'شكوى على الباص', OTHER: 'شكوى' };
+const COMPLAINT_PRIORITY: Record<string, string> = { URGENT: 'عاجل', HIGH: 'عالٍ', NORMAL: 'متوسط', LOW: 'منخفض' };
+const CREW_ALERT_LABELS: Record<string, string> = { SUPERVISOR_APP_NOT_OPENED: 'المشرف لم يفتح التطبيق', TRACKING_SILENT: 'انقطاع التتبع' };
+
+const reportPriority = (category: TripReportCategory, type: TripReportType) =>
+  category === 'SOS' || type === 'ACCIDENT' ? 'عاجل' : category === 'HELP' || type === 'BREAKDOWN' ? 'عالٍ' : type === 'OTHER' ? 'منخفض' : 'متوسط';
+
+const minutesLabel = (minutes: number) => (minutes < 60 ? `${minutes} دقيقة` : `${Math.floor(minutes / 60)} ساعة${minutes % 60 ? ` و${minutes % 60} دقيقة` : ''}`);
+
+const TRIP_SELECT = {
+  ...TRIP_STATUS_SELECT,
+  origin: true,
+  destination: true,
+  estimatedArrivalAt: true,
+  reverseOfTripId: true,
+  liveStatusAt: true,
+  executedAt: true,
+  bus: { select: { id: true, plateNumber: true, model: true } },
+  drivers: { orderBy: { isPrimary: 'desc' }, select: { isPrimary: true, user: { select: { id: true, name: true, phone: true } } } },
+  supervisors: { orderBy: { isPrimary: 'desc' }, select: { isPrimary: true, user: { select: { id: true, name: true, phone: true } } } },
+  boardingPoints: { select: { id: true, name: true, time: true } },
+  location: { select: { lat: true, lng: true, speed: true, recordedAt: true, source: true } },
+  statusUpdates: { orderBy: { createdAt: 'asc' }, select: { status: true, pointName: true, createdAt: true } },
+} satisfies Prisma.TripSelect;
+
+const RIDER_SELECT = {
+  id: true,
+  tripId: true,
+  updatedAt: true,
+  bookingReference: true,
+  source: true,
+  packageId: true,
+  customPackageId: true,
+  status: true,
+  branch: { select: { name: true } },
+  user: { select: { name: true, phone: true } },
+  payment: { select: { amount: true, walletAmount: true, status: true } },
+  collections: { select: { amount: true } },
+  passengers: {
+    where: { cancelled: false },
+    select: { id: true, fullName: true, phone: true, seatNumber: true, ticket: { select: { isBoarded: true, returnBoardedAt: true, status: true } } },
+  },
+} satisfies Prisma.BookingSelect;
+
+type RiderBooking = Prisma.BookingGetPayload<{ select: typeof RIDER_SELECT }>;
+type OpsTripRow = Prisma.TripGetPayload<{ select: typeof TRIP_SELECT }>;
+type Person = { id: string; name: string; phone: string | null };
+
+@Injectable()
+export class OperationsService {
+  constructor(
+    private prisma: PrismaService,
+    private appSettings: AppSettingsService,
+    private notifications: NotificationsService,
+    private realtime: RealtimeService,
+    private sms: SmsService,
+    private cash: CashService,
+    private collections: CollectionsService,
+    private tripStatus: TripStatusService,
+  ) {}
+
+  // ───────────────────────── the day ─────────────────────────
+
+  private dayWindow(date?: string) {
+    const day = date ?? riyadhDate(new Date());
+    const range = riyadhDayRange(day);
+    if (!range) throw new BadRequestException('تاريخ غير صالح');
+    return { day, ...range };
+  }
+
+  /** The trips of a Riyadh day the room watches: leaving that day, plus (on today) any still on the road from before. */
+  private async dayTrips(actor: OpsActor, date?: string) {
+    const { day, start, end } = this.dayWindow(date);
+    const isToday = day === riyadhDate(new Date());
+    const city = await servedCity(this.prisma, actor);
+    const window: Prisma.TripWhereInput = {
+      tripStatus: { in: ['PUBLISHED', 'COMPLETED'] },
+      OR: [
+        { departureTime: { gte: start, lt: end } },
+        ...(isToday ? [{ tripStatus: 'PUBLISHED' as const, liveStatus: { in: ['AT_POINT', 'ON_ROAD', 'STOPPED'] as ('AT_POINT' | 'ON_ROAD' | 'STOPPED')[] }, departureTime: { lt: start, gte: new Date(start.getTime() - 3 * DAY_MS) } }] : []),
+      ],
+    };
+    const trips = await this.prisma.trip.findMany({
+      where: { AND: [window, city ? cityTripWhere(city) : {}] },
+      orderBy: { departureTime: 'asc' },
+      take: 200,
+      select: TRIP_SELECT,
+    });
+    return { day, trips };
+  }
+
+  /** Who travels on each trip and who boarded: its own bookings, and on a reverse the outbound's riders coming back. */
+  private async ridersOf(trips: Pick<OpsTripRow, 'id' | 'reverseOfTripId' | 'tripStatus'>[]) {
+    const ids = trips.map((trip) => trip.id);
+    const own = await this.prisma.booking.findMany({ where: { tripId: { in: ids }, status: { in: [...TRAVELLING] } }, select: RIDER_SELECT });
+    const byTrip = new Map<string, { booking: RiderBooking; returning: boolean }[]>(ids.map((id) => [id, []]));
+    for (const booking of own) byTrip.get(booking.tripId)!.push({ booking, returning: false });
+    for (const trip of trips.filter((row) => row.reverseOfTripId && ['PUBLISHED', 'COMPLETED'].includes(row.tripStatus))) {
+      const bookingIds = await returningBookingIds(this.prisma, trip.reverseOfTripId!);
+      if (bookingIds.length === 0) continue;
+      const riders = await this.prisma.booking.findMany({ where: { id: { in: bookingIds } }, select: RIDER_SELECT });
+      for (const booking of riders) byTrip.get(trip.id)!.push({ booking, returning: true });
+    }
+    return byTrip;
+  }
+
+  private custodianOf(trip: Pick<OpsTripRow, 'drivers' | 'supervisors'>): (Person & { role: 'مشرف' | 'سائق' }) | null {
+    const supervisor = trip.supervisors[0]?.user;
+    if (supervisor) return { ...supervisor, role: 'مشرف' };
+    const driver = trip.drivers[0]?.user;
+    return driver ? { ...driver, role: 'سائق' } : null;
+  }
+
+  /** One trip as the room shows it: its state, who rides, money still owed and what needs attention. */
+  private describeTrip(trip: OpsTripRow, riders: { booking: RiderBooking; returning: boolean }[], extra: { openIncidents: number; crewCash: number; crewCard: number }, now: Date) {
+    const view = tripStatusView(trip, now);
+    const tickets = riders.flatMap(({ booking, returning }) =>
+      booking.passengers.filter((p) => p.ticket?.status !== 'CANCELLED').map((p) => (returning ? !!p.ticket?.returnBoardedAt : !!p.ticket?.isBoarded)),
+    );
+    const total = tickets.length;
+    const boarded = tickets.filter(Boolean).length;
+    const scheduledArrival = trip.estimatedArrivalAt ?? trip.arrivalTime;
+    const departedAt = trip.statusUpdates.find((row) => row.status === 'ON_ROAD')?.createdAt ?? (trip.liveStatus === 'ON_ROAD' ? trip.liveStatusAt : null);
+    const startedAt = trip.statusUpdates.find((row) => row.status === 'AT_POINT')?.createdAt ?? null;
+    const missing = [!trip.bus && 'باص', trip.drivers.length === 0 && 'سائق', trip.supervisors.length === 0 && 'مشرف', trip.boardingPoints.length === 0 && 'نقاط التجمع'].filter(Boolean) as string[];
+    const readiness = Math.round(((4 - missing.length) / 4) * 100);
+    const done = view.key === 'COMPLETED';
+
+    let state: OpsState;
+    if (done) state = 'done';
+    else if (trip.liveStatus === 'STOPPED') state = 'late';
+    else if (trip.liveStatus === 'AT_POINT') state = 'board';
+    else if (trip.liveStatus === 'ON_ROAD') state = now.getTime() > scheduledArrival.getTime() + LATE_ON_ROAD_MS ? 'late' : 'road';
+    else if (!trip.bus || trip.drivers.length === 0) state = 'incomplete';
+    else if (trip.departureTime <= now) state = 'late';
+    else state = 'ready';
+
+    // How far along by time: what share of the planned drive has passed since the bus left.
+    const plannedMs = Math.max(scheduledArrival.getTime() - trip.departureTime.getTime(), MINUTE_MS);
+    const progress = done ? 100 : departedAt && trip.liveStatus !== 'AT_POINT' ? Math.min(99, Math.max(0, Math.round(((now.getTime() - departedAt.getTime()) / plannedMs) * 100))) : 0;
+    const expectedArrival = departedAt && !done ? new Date(Math.max(departedAt.getTime() + plannedMs, now.getTime())) : scheduledArrival;
+    const location = trip.location
+      ? { lat: trip.location.lat, lng: trip.location.lng, speedKmh: trip.location.speed === null ? null : Math.round(trip.location.speed * 3.6), recordedAt: trip.location.recordedAt, source: trip.location.source, isLive: now.getTime() - trip.location.recordedAt.getTime() <= LIVE_FOR_MS }
+      : null;
+
+    const ago = (date: Date) => {
+      const minutes = Math.max(0, Math.round((now.getTime() - date.getTime()) / MINUTE_MS));
+      return minutes < 1 ? 'الآن' : `قبل ${minutesLabel(minutes)}`;
+    };
+    let note: string;
+    if (done) note = `وصلت ${formatRiyadhTime(trip.liveStatusAt ?? scheduledArrival)}`;
+    else if (trip.liveStatus === 'STOPPED') note = `${view.label}${trip.stopNote ? ` · ${trip.stopNote}` : ''}`;
+    else if (trip.liveStatus === 'AT_POINT') note = `الحافلة في ${trip.currentBoardingPoint?.name ?? 'نقطة التجمع'}${startedAt ? ` منذ ${formatRiyadhTime(startedAt)}` : ''} · الانطلاق ${formatRiyadhTime(trip.departureTime)}`;
+    else if (trip.liveStatus === 'ON_ROAD') {
+      const lastPoint = [...trip.statusUpdates].reverse().find((row) => row.pointName)?.pointName;
+      note = location ? `آخر موقع ${ago(location.recordedAt)}${lastPoint ? ` · بعد ${lastPoint}` : ''}` : 'في الطريق · لا يصل موقع الحافلة';
+      if (state === 'late') note = `تجاوزت موعد الوصول ${formatRiyadhTime(scheduledArrival)} · ${note}`;
+    } else if (missing.length) note = `الجاهزية ${readiness}% · ينقص: ${missing.join('، ')}`;
+    else note = `الجاهزية 100% · الانطلاق ${formatRiyadhTime(trip.departureTime)}`;
+    if (state === 'late' && trip.liveStatus === 'NOT_STARTED') {
+      note = `تجاوزت موعد الانطلاق بـ ${minutesLabel(Math.round((now.getTime() - trip.departureTime.getTime()) / MINUTE_MS))} ولم تنطلق${missing.length ? ` · ينقص: ${missing.join('، ')}` : ''}`;
+    }
+    if (view.delayLabel && trip.liveStatus === 'NOT_STARTED') note = `${view.delayLabel}${view.delayReason ? ` (${view.delayReason})` : ''} · ${note}`;
+
+    const owed = riders
+      .filter(({ returning, booking }) => !returning && (OWING as readonly string[]).includes(booking.status))
+      .reduce((sum, { booking }) => sum + paymentFigures(booking.payment, booking.collections).remaining, 0);
+    const custodian = this.custodianOf(trip);
+    const drivers = trip.drivers.map((row) => row.user);
+    const supervisors = trip.supervisors.map((row) => row.user);
+
+    return {
+      id: trip.id,
+      tripCode: trip.tripCode,
+      origin: trip.origin,
+      destination: trip.destination,
+      departureTime: trip.departureTime,
+      scheduledArrivalAt: scheduledArrival,
+      expectedArrivalAt: expectedArrival,
+      state,
+      statusLabel: view.label,
+      statusKey: view.key,
+      liveStatus: trip.liveStatus,
+      bus: trip.bus,
+      drivers,
+      supervisors,
+      custodian,
+      total,
+      boarded,
+      notBoarded: total - boarded,
+      progress,
+      location,
+      note,
+      missing,
+      readiness,
+      delayMinutes: view.delayMinutes,
+      /** Halalas still owed on the trip's own bookings. */
+      unpaid: toSar(owed),
+      crewCash: extra.crewCash,
+      crewCard: extra.crewCard,
+      openIncidents: extra.openIncidents,
+      currentPointName: trip.currentBoardingPoint?.name ?? null,
+    };
+  }
+
+  private async incidentCounts(tripIds: string[]) {
+    if (tripIds.length === 0) return new Map<string, number>();
+    const [reports, complaints, alerts] = await Promise.all([
+      this.prisma.tripReport.groupBy({ by: ['tripId'], where: { tripId: { in: tripIds }, status: { not: 'RESOLVED' } }, _count: true }),
+      this.prisma.customerComplaint.groupBy({ by: ['tripId'], where: { tripId: { in: tripIds }, status: 'OPEN' }, _count: true }),
+      this.prisma.tripCrewAlert.groupBy({ by: ['tripId'], where: { tripId: { in: tripIds }, resolvedAt: null }, _count: true }),
+    ]);
+    const counts = new Map<string, number>();
+    for (const row of [...reports, ...complaints, ...alerts]) if (row.tripId) counts.set(row.tripId, (counts.get(row.tripId) ?? 0) + row._count);
+    return counts;
+  }
+
+  private async crewMoney(tripIds: string[]) {
+    const rows = tripIds.length
+      ? await this.prisma.crewCollection.groupBy({ by: ['tripId', 'method'], where: { tripId: { in: tripIds } }, _sum: { amount: true } })
+      : [];
+    const money = new Map<string, { cash: number; card: number }>();
+    for (const row of rows) {
+      const entry = money.get(row.tripId) ?? { cash: 0, card: 0 };
+      if (row.method === 'CASH') entry.cash += Number(row._sum.amount ?? 0);
+      else entry.card += Number(row._sum.amount ?? 0);
+      money.set(row.tripId, entry);
+    }
+    return money;
+  }
+
+  async day(actor: OpsActor, date?: string) {
+    const now = new Date();
+    const { day, trips } = await this.dayTrips(actor, date);
+    const ids = trips.map((trip) => trip.id);
+    const [riders, incidents, money, openReports] = await Promise.all([
+      this.ridersOf(trips),
+      this.incidentCounts(ids),
+      this.crewMoney(ids),
+      this.prisma.tripReport.count({ where: { status: 'OPEN', OR: [{ tripId: { in: ids } }, { category: 'SOS' }] } }),
+    ]);
+    const items = trips.map((trip) =>
+      this.describeTrip(trip, riders.get(trip.id) ?? [], {
+        openIncidents: incidents.get(trip.id) ?? 0,
+        crewCash: money.get(trip.id)?.cash ?? 0,
+        crewCard: money.get(trip.id)?.card ?? 0,
+      }, now),
+    );
+    // The system's own alarm: a trip past its departure that has not left counts as an open incident too.
+    const lateToLeave = items.filter((trip) => trip.state === 'late' && trip.liveStatus === 'NOT_STARTED').length;
+    return {
+      date: day,
+      serverTime: now,
+      trips: items,
+      openIncidents: [...incidents.values()].reduce((sum, count) => sum + count, 0) + lateToLeave,
+      openReports,
+    };
+  }
+
+  // ───────────────────────── control room ─────────────────────────
+
+  private async readTrip(id: string) {
+    const trip = await this.prisma.trip.findUnique({ where: { id }, select: TRIP_SELECT });
+    if (!trip) throw new NotFoundException('الرحلة غير موجودة');
+    return trip;
+  }
+
+  async control(actor: OpsActor, id: string) {
+    const now = new Date();
+    const trip = await this.readTrip(id);
+    const city = await servedCity(this.prisma, actor);
+    if (city && !(trip.origin.includes(city) || trip.destination.includes(city))) throw new ForbiddenException('هذه الرحلة خارج نطاق فرعك');
+    const [riders, incidents, money, crewRows, log, trackingGraceHours] = await Promise.all([
+      this.ridersOf([trip]).then((map) => map.get(trip.id) ?? []),
+      this.incidentCounts([trip.id]),
+      this.crewMoney([trip.id]),
+      this.prisma.crewCollection.findMany({ where: { tripId: trip.id }, orderBy: { createdAt: 'asc' } }),
+      this.logOf(trip.id),
+      this.appSettings.number('trackingClosesAfterHours'),
+    ]);
+    const base = this.describeTrip(trip, riders, { openIncidents: incidents.get(trip.id) ?? 0, crewCash: money.get(trip.id)?.cash ?? 0, crewCard: money.get(trip.id)?.card ?? 0 }, now);
+
+    const passengers = riders
+      .flatMap(({ booking, returning }) =>
+        booking.passengers
+          .filter((p) => p.ticket && p.ticket.status !== 'CANCELLED')
+          .map((p) => ({
+            passengerId: p.id,
+            bookingId: booking.id,
+            bookingUpdatedAt: booking.updatedAt,
+            bookingReference: booking.bookingReference,
+            name: p.fullName,
+            phone: p.phone ?? booking.user.phone,
+            seat: seatLabel(p.seatNumber),
+            seatNumber: p.seatNumber,
+            source: booking.packageId || booking.customPackageId ? 'حجز باقة' : booking.source === 'BRANCH' ? `مكتب ${booking.branch?.name ?? ''}`.trim() : 'تطبيق العملاء',
+            boarded: returning ? !!p.ticket!.returnBoardedAt : !!p.ticket!.isBoarded,
+            returning,
+          })),
+      )
+      .sort((a, b) => compareSeats(a.seatNumber, b.seatNumber));
+
+    // Money on the bus: each own booking still owing, and every booking the crew already collected for on this trip.
+    const crewByBooking = new Map<string, typeof crewRows>();
+    for (const row of crewRows) crewByBooking.set(row.bookingId, [...(crewByBooking.get(row.bookingId) ?? []), row]);
+    const payRows = riders
+      .filter(({ returning, booking }) => !returning && (OWING as readonly string[]).includes(booking.status))
+      .map(({ booking }) => {
+        const remaining = toSar(paymentFigures(booking.payment, booking.collections).remaining);
+        const crew = crewByBooking.get(booking.id) ?? [];
+        const seats = booking.passengers.map((p) => p.seatNumber).filter(Boolean).sort((a, b) => compareSeats(a, b));
+        return {
+          bookingId: booking.id,
+          bookingReference: booking.bookingReference,
+          name: booking.passengers[0]?.fullName ?? booking.user.name,
+          phone: booking.passengers[0]?.phone ?? booking.user.phone,
+          seats: seats.length ? seats.join('، ') : seatLabel(null),
+          remaining,
+          cash: crew.filter((row) => row.method === 'CASH').reduce((sum, row) => sum + Number(row.amount), 0),
+          card: crew.filter((row) => row.method !== 'CASH').reduce((sum, row) => sum + Number(row.amount), 0),
+          handed: crew.filter((row) => row.method === 'CASH').every((row) => !!row.handedAt),
+        };
+      })
+      .filter((row) => row.remaining > 0 || row.cash > 0 || row.card > 0);
+    const unhandedCash = crewRows.filter((row) => row.method === 'CASH' && !row.handedAt).reduce((sum, row) => sum + Number(row.amount), 0);
+
+    return {
+      ...base,
+      boardingPoints: inTravelOrder(trip.boardingPoints),
+      actions: tripStatusActions(trip, actor.permissions, { trackingGraceHours }),
+      passengers,
+      collection: {
+        custodian: base.custodian,
+        due: toSar(Math.round((base.unpaid + base.crewCash + base.crewCard) * 100)),
+        cash: base.crewCash,
+        card: base.crewCard,
+        left: base.unpaid,
+        unhandedCash,
+        rows: payRows,
+      },
+      log,
+    };
+  }
+
+  /** The room's own log of this trip, with the crew's and office's status changes beside it, newest first. */
+  private async logOf(tripId: string) {
+    const [own, statuses] = await Promise.all([
+      this.prisma.tripOpsLog.findMany({ where: { tripId }, orderBy: { createdAt: 'desc' }, take: LOG_LIMIT }),
+      this.prisma.tripStatusUpdate.findMany({ where: { tripId }, orderBy: { createdAt: 'desc' }, take: LOG_LIMIT, select: { id: true, status: true, pointName: true, actorName: true, createdAt: true } }),
+    ]);
+    const STATUS_TEXT: Record<string, string> = { NOT_STARTED: 'أُعيدت «لم تنطلق»', AT_POINT: 'الحافلة في نقطة تجمع', ON_ROAD: 'الحافلة في الطريق', ARRIVED: 'وصلت الرحلة', STOPPED: 'توقفت الرحلة' };
+    return [
+      ...own.map((row) => ({ id: row.id, at: row.createdAt, kind: row.kind, text: row.text, detail: row.detail, by: row.actorName, source: 'room' as const })),
+      ...statuses.map((row) => ({
+        id: row.id,
+        at: row.createdAt,
+        kind: `STATUS_${row.status}`,
+        text: `${STATUS_TEXT[row.status] ?? row.status}${row.pointName ? ` · ${row.pointName}` : ''}`,
+        detail: null,
+        by: row.actorName,
+        source: 'status' as const,
+      })),
+    ]
+      .sort((a, b) => b.at.getTime() - a.at.getTime())
+      .slice(0, LOG_LIMIT);
+  }
+
+  private async nameOf(actor: OpsActor) {
+    if (actor.name) return actor.name;
+    return (await this.prisma.user.findUnique({ where: { id: actor.userId }, select: { name: true } }))?.name ?? null;
+  }
+
+  private async record(tripId: string, actor: OpsActor, kind: string, text: string, detail?: string | null) {
+    await this.prisma.tripOpsLog.create({ data: { tripId, kind, text, detail: detail ?? null, actorId: actor.userId, actorName: await this.nameOf(actor) } });
+    this.realtime.tripChanged(tripId);
+  }
+
+  /**
+   * A command from the room. Status commands go through the trip's own status service, so passengers, crew and the
+   * system react exactly as when the crew sets them; the rest reach the crew's phones as a notification.
+   */
+  async command(actor: OpsActor, tripId: string, dto: OpsCommandDto) {
+    const trip = await this.readTrip(tripId);
+    const name = await this.nameOf(actor);
+    const toCrew = async (message: string) => {
+      await this.prisma.$transaction((tx) => this.notifications.toTripCrew(tx, 'OFFICE_CREW_NOTICE', tripId, { exceptUserId: actor.userId, extra: { senderName: name, message } }));
+    };
+    switch (dto.kind) {
+      case 'START_BOARDING': {
+        await this.tripStatus.apply(actor, tripId, { action: 'START' });
+        await this.record(tripId, actor, dto.kind, 'بدء الصعود', 'الحافلة في أول نقطة تجمع ومسح التذاكر مفتوح');
+        break;
+      }
+      case 'DEPART': {
+        await this.tripStatus.apply(actor, tripId, { action: 'ON_ROAD' });
+        await this.record(tripId, actor, dto.kind, 'إغلاق الصعود والانطلاق');
+        break;
+      }
+      case 'AT_POINT': {
+        if (!dto.boardingPointId) throw new BadRequestException('اختر نقطة التجمع');
+        await this.tripStatus.apply(actor, tripId, { action: 'AT_POINT', boardingPointId: dto.boardingPointId });
+        const point = trip.boardingPoints.find((row) => row.id === dto.boardingPointId);
+        await this.record(tripId, actor, dto.kind, `الحافلة في ${point?.name ?? 'نقطة التجمع'}`);
+        break;
+      }
+      case 'ARRIVE': {
+        await this.tripStatus.apply(actor, tripId, { action: 'ARRIVED' });
+        await this.record(tripId, actor, dto.kind, 'تأكيد الوصول وإنهاء الرحلة');
+        break;
+      }
+      case 'EMERGENCY': {
+        const note = dto.note?.trim();
+        if (!note) throw new BadRequestException('اكتب سبب تنبيه الطوارئ');
+        await this.tripStatus.apply(actor, tripId, { action: 'STOP', stopReason: 'EMERGENCY', note });
+        await toCrew(`تنبيه طوارئ من غرفة التحكم: ${note}`);
+        await this.record(tripId, actor, dto.kind, 'تنبيه طوارئ', note);
+        break;
+      }
+      case 'RESUME': {
+        await this.tripStatus.apply(actor, tripId, { action: 'RESUME' });
+        await this.record(tripId, actor, dto.kind, 'استئناف الرحلة');
+        break;
+      }
+      case 'DELAY': {
+        if (!dto.minutes) throw new BadRequestException('حدد مدة التأخير بالدقائق');
+        await this.tripStatus.apply(actor, tripId, { action: 'DELAY', minutes: dto.minutes, note: dto.note });
+        await this.record(tripId, actor, dto.kind, `تأخير الانطلاق ${minutesLabel(Math.abs(dto.minutes))}`, dto.note);
+        break;
+      }
+      case 'REST_STOP': {
+        if (!['AT_POINT', 'ON_ROAD'].includes(trip.liveStatus)) throw new ConflictException('الاستراحة لرحلة انطلقت ولم تصل');
+        const minutes = dto.minutes ?? 15;
+        if (minutes < 5 || minutes > 180) throw new BadRequestException('مدة الاستراحة بين 5 و180 دقيقة');
+        const place = dto.place?.trim();
+        const message = `توقف استراحة ${minutesLabel(minutes)}${place ? ` في ${place}` : ''}.`;
+        await toCrew(`${message}${dto.note ? ` ${dto.note}` : ''}`);
+        if (dto.notifyPassengers) await this.notifyPassengers(trip, 'all', `سنتوقف للاستراحة ${minutesLabel(minutes)}${place ? ` في ${place}` : ''}. نرجو العودة للحافلة في الموعد.`, { app: true });
+        await this.record(tripId, actor, dto.kind, message, dto.notifyPassengers ? 'أُبلغ الطاقم والركاب' : 'أُبلغ الطاقم');
+        break;
+      }
+      case 'CHANGE_STOP': {
+        const place = dto.place?.trim();
+        if (!place) throw new BadRequestException('اكتب نقطة التوقف الجديدة');
+        const link = dto.mapUrl?.trim();
+        await toCrew(`نقطة التوقف الجديدة: ${place}${link ? ` · الموقع: ${link}` : ''}${dto.note ? ` · ${dto.note}` : ''}`);
+        await this.record(tripId, actor, dto.kind, `تغيير نقطة التوقف إلى ${place}`, link ?? dto.note);
+        break;
+      }
+      case 'CALL_DRIVER':
+      case 'CALL_SUPERVISOR': {
+        const people = dto.kind === 'CALL_DRIVER' ? trip.drivers : trip.supervisors;
+        const person = people[0]?.user;
+        if (!person) throw new ConflictException(dto.kind === 'CALL_DRIVER' ? 'لا يوجد سائق لهذه الرحلة' : 'لا يوجد مشرف لهذه الرحلة');
+        await this.record(tripId, actor, dto.kind, `اتصال ب${dto.kind === 'CALL_DRIVER' ? 'السائق' : 'المشرف'} ${person.name}`, person.phone);
+        return { phone: person.phone, name: person.name };
+      }
+      case 'CREW_MESSAGE': {
+        const note = dto.note?.trim();
+        if (!note) throw new BadRequestException('اكتب نص الرسالة');
+        await toCrew(note);
+        await this.record(tripId, actor, dto.kind, 'رسالة للطاقم', note);
+        break;
+      }
+      default:
+        throw new BadRequestException('أمر غير معروف');
+    }
+    return { ok: true };
+  }
+
+  // ───────────────────────── notifications ─────────────────────────
+
+  async notifyOptions() {
+    const [passengerTemplate, crewTemplate, smsEnabled] = await Promise.all([
+      this.prisma.notificationTemplate.findUnique({ where: { event: 'OFFICE_TRIP_NOTICE' }, select: { isActive: true, whatsappEnabled: true } }),
+      this.prisma.notificationTemplate.findUnique({ where: { event: 'OFFICE_CREW_NOTICE' }, select: { isActive: true, whatsappEnabled: true } }),
+      this.sms.isEnabled(),
+    ]);
+    return {
+      app: passengerTemplate?.isActive ?? true,
+      whatsapp: !!passengerTemplate?.whatsappEnabled,
+      sms: smsEnabled,
+      crewApp: crewTemplate?.isActive ?? true,
+    };
+  }
+
+  /** Who a notice reaches on the trip: every rider, those who boarded, or those who did not. */
+  private async passengerTargets(trip: OpsTripRow, target: 'all' | 'up' | 'down') {
+    const riders = (await this.ridersOf([trip])).get(trip.id) ?? [];
+    const bookingIds = new Set<string>();
+    const phones: string[] = [];
+    for (const { booking, returning } of riders) {
+      const chosen = booking.passengers.filter((p) => {
+        if (!p.ticket || p.ticket.status === 'CANCELLED') return false;
+        const boarded = returning ? !!p.ticket.returnBoardedAt : p.ticket.isBoarded;
+        return target === 'all' || (target === 'up' ? boarded : !boarded);
+      });
+      if (chosen.length === 0) continue;
+      bookingIds.add(booking.id);
+      phones.push(...chosen.map((p) => p.phone ?? booking.user.phone ?? ''), booking.user.phone ?? '');
+    }
+    return { bookingIds: [...bookingIds], phones };
+  }
+
+  private async notifyPassengers(trip: OpsTripRow, target: 'all' | 'up' | 'down', message: string, channels: { app?: boolean; whatsapp?: boolean; sms?: boolean }) {
+    const { bookingIds, phones } = await this.passengerTargets(trip, target);
+    if (bookingIds.length === 0) return { bookings: 0, sms: null };
+    if (channels.app || channels.whatsapp) {
+      await this.prisma.$transaction(
+        (tx) => this.notifications.toBookingOwners(tx, 'OFFICE_TRIP_NOTICE', bookingIds, { message }, { inApp: !!channels.app, whatsapp: !!channels.whatsapp }),
+        { timeout: 30_000 },
+      );
+    }
+    const sms = channels.sms ? await this.sms.send(phones, `دروب الهجرة · رحلة ${trip.tripCode}: ${message}`) : null;
+    return { bookings: bookingIds.length, sms };
+  }
+
+  async notify(actor: OpsActor, tripId: string, dto: OpsNotifyDto) {
+    const trip = await this.readTrip(tripId);
+    const message = dto.message.trim();
+    if (!dto.channels.app && !dto.channels.whatsapp && !dto.channels.sms) throw new BadRequestException('اختر قناة واحدة على الأقل');
+    if (dto.channels.sms && !(await this.sms.isEnabled())) throw new ConflictException('لم يُربط مزوّد SMS بعد: اربطه من الإعدادات ثم الربط والتكاملات');
+    const TARGET_LABEL = { all: 'الرحلة كاملة', up: 'من صعد', down: 'من لم يصعد', crew: 'السائق والمشرف' } as const;
+    if (dto.target === 'crew') {
+      const name = await this.nameOf(actor);
+      await this.prisma.$transaction((tx) => this.notifications.toTripCrew(tx, 'OFFICE_CREW_NOTICE', tripId, { exceptUserId: actor.userId, extra: { senderName: name, message } }));
+      let sms = null;
+      if (dto.channels.sms) sms = await this.sms.send([...trip.drivers, ...trip.supervisors].map((row) => row.user.phone), `دروب الهجرة · غرفة التحكم · رحلة ${trip.tripCode}: ${message}`);
+      await this.record(tripId, actor, 'NOTICE', `إشعار إلى ${TARGET_LABEL.crew}`, message);
+      return { recipients: trip.drivers.length + trip.supervisors.length, sms };
+    }
+    const result = await this.notifyPassengers(trip, dto.target, message, dto.channels);
+    if (result.bookings === 0) throw new ConflictException('لا يوجد ركاب في هذه الفئة');
+    const channels = [dto.channels.app && 'التطبيق', dto.channels.whatsapp && 'واتساب', dto.channels.sms && 'SMS'].filter(Boolean).join('، ');
+    await this.record(tripId, actor, 'NOTICE', `إشعار إلى ${TARGET_LABEL[dto.target]} (${result.bookings} حجز) عبر ${channels}`, message);
+    return { recipients: result.bookings, sms: result.sms };
+  }
+
+  // ───────────────────────── collection & custody ─────────────────────────
+
+  /**
+   * Records money the trip's supervisor (or driver) took on the bus for an unpaid booking. The booking is paid in full at
+   * once, by the same code as a branch collection; cash stays the holder's custody until a cashier receives it.
+   */
+  async collect(actor: OpsActor, tripId: string, dto: OpsCollectDto) {
+    const trip = await this.readTrip(tripId);
+    const holder = this.custodianOf(trip);
+    if (!holder) throw new ConflictException('لا يوجد مشرف ولا سائق لهذه الرحلة ليحصّل المبلغ');
+    await this.collections.assertBookingVisible(actor, dto.bookingId);
+    const name = await this.nameOf(actor);
+    const cashActor = { ...actor, name };
+    const result = await this.prisma.$transaction(
+      async (tx) => {
+        const booking = await tx.booking.findUnique({ where: { id: dto.bookingId }, include: { payment: true, collections: { select: { amount: true } } } });
+        if (!booking || booking.tripId !== tripId) throw new NotFoundException('الحجز ليس على هذه الرحلة');
+        const remaining = paymentFigures(booking.payment, booking.collections).remaining;
+        if (remaining === 0) throw new ConflictException('لا يوجد مبلغ مستحق على هذا الحجز');
+        const amount = dto.amount !== undefined ? Math.round(dto.amount * 100) : remaining;
+        if (amount <= 0 || amount > remaining) throw new BadRequestException(`المستحق على الحجز ${toSar(remaining)} ر.س`);
+        const collection = await this.collections.collectInTx(tx, cashActor, {
+          bookingId: booking.id,
+          method: dto.method,
+          amount: toSar(amount),
+          crewCustody: dto.method === 'CASH',
+          reference: `حصّله ${holder.role} الرحلة ${holder.name}`,
+          idempotencyKey: dto.idempotencyKey ?? randomUUID(),
+        });
+        // A repeated submit finds the collection it already made, and the crew row with it.
+        const existing = await tx.crewCollection.findUnique({ where: { collectionId: collection.id } });
+        if (existing) return existing;
+        return tx.crewCollection.create({
+          data: {
+            tripId,
+            bookingId: booking.id,
+            collectionId: collection.id,
+            holderId: holder.id,
+            holderName: holder.name,
+            method: dto.method,
+            amount: toSar(amount),
+            createdById: actor.userId,
+            createdByName: name,
+          },
+        });
+      },
+      { maxWait: 10_000, timeout: 30_000 },
+    );
+    await this.record(
+      tripId,
+      actor,
+      'COLLECT',
+      `تحصيل ${Number(result.amount)} ر.س ${dto.method === 'CASH' ? 'نقداً (عهدة على ' + holder.name + ')' : 'شبكة'}`,
+      null,
+    );
+    return result;
+  }
+
+  /** Each holder's custody: what their trips of the day were owed and collected, what they handed in, and what they still hold. */
+  async custody(actor: OpsActor, date?: string) {
+    const now = new Date();
+    const { day, trips } = await this.dayTrips(actor, date);
+    const ids = trips.map((trip) => trip.id);
+    const [riders, dayRows] = await Promise.all([
+      this.ridersOf(trips),
+      ids.length ? this.prisma.crewCollection.findMany({ where: { tripId: { in: ids } } }) : Promise.resolve([]),
+    ]);
+    type Group = { holderId: string | null; name: string; role: string | null; phone: string | null; trips: string[]; tripIds: string[]; due: number; cash: number; card: number; handed: number; left: number; balance: number };
+    const groups = new Map<string, Group>();
+    for (const trip of trips) {
+      const holder = this.custodianOf(trip);
+      const key = holder?.id ?? 'none';
+      const rows = dayRows.filter((row) => row.tripId === trip.id);
+      const owed = (riders.get(trip.id) ?? [])
+        .filter(({ returning, booking }) => !returning && (OWING as readonly string[]).includes(booking.status))
+        .reduce((sum, { booking }) => sum + paymentFigures(booking.payment, booking.collections).remaining, 0);
+      const cash = rows.filter((row) => row.method === 'CASH').reduce((sum, row) => sum + Number(row.amount), 0);
+      const card = rows.filter((row) => row.method !== 'CASH').reduce((sum, row) => sum + Number(row.amount), 0);
+      if (owed === 0 && cash === 0 && card === 0) continue;
+      // Money a previous holder took stays theirs; the trip is listed under whoever holds its custody now.
+      const group = groups.get(key) ?? { holderId: holder?.id ?? null, name: holder?.name ?? 'لم يُسند بعد', role: holder?.role ?? null, phone: holder?.phone ?? null, trips: [], tripIds: [], due: 0, cash: 0, card: 0, handed: 0, left: 0, balance: 0 };
+      group.trips.push(trip.tripCode);
+      group.tripIds.push(trip.id);
+      group.due += toSar(owed) + cash + card;
+      group.cash += cash;
+      group.card += card;
+      group.handed += rows.filter((row) => row.method === 'CASH' && row.handedAt).reduce((sum, row) => sum + Number(row.amount), 0);
+      group.left += toSar(owed);
+      groups.set(key, group);
+    }
+    // What each holder still has in hand, whatever day they took it.
+    const holderIds = [...groups.values()].map((group) => group.holderId).filter((id): id is string => !!id);
+    const balances = holderIds.length
+      ? await this.prisma.crewCollection.groupBy({ by: ['holderId'], where: { holderId: { in: holderIds }, method: 'CASH', handedAt: null }, _sum: { amount: true } })
+      : [];
+    for (const row of balances) {
+      const group = [...groups.values()].find((entry) => entry.holderId === row.holderId);
+      if (group) group.balance = Number(row._sum.amount ?? 0);
+    }
+    // Holders with cash still in hand from earlier days appear too, so nothing is forgotten.
+    const others = await this.prisma.crewCollection.groupBy({
+      by: ['holderId', 'holderName'],
+      where: { method: 'CASH', handedAt: null, ...(holderIds.length ? { holderId: { notIn: holderIds } } : {}) },
+      _sum: { amount: true },
+    });
+    for (const row of others) {
+      groups.set(row.holderId, { holderId: row.holderId, name: row.holderName ?? '—', role: null, phone: null, trips: [], tripIds: [], due: 0, cash: 0, card: 0, handed: 0, left: 0, balance: Number(row._sum.amount ?? 0) });
+    }
+    const round = (value: number) => Math.round(value * 100) / 100;
+    const rows = [...groups.values()].map((group) => ({ ...group, due: round(group.due), cash: round(group.cash), card: round(group.card), handed: round(group.handed), left: round(group.left), balance: round(group.balance) }));
+    return {
+      date: day,
+      serverTime: now,
+      rows,
+      totals: {
+        due: round(rows.reduce((sum, row) => sum + row.due, 0)),
+        inHand: round(rows.reduce((sum, row) => sum + row.balance, 0)),
+        handed: round(rows.reduce((sum, row) => sum + row.handed, 0)),
+        left: round(rows.reduce((sum, row) => sum + row.left, 0)),
+      },
+    };
+  }
+
+  /** The holder's cash collections waiting to be handed in, for the handover dialog. */
+  async pendingCustody(holderId: string) {
+    const rows = await this.prisma.crewCollection.findMany({ where: { holderId, method: 'CASH', handedAt: null }, orderBy: { createdAt: 'asc' } });
+    const trips = await this.prisma.trip.findMany({ where: { id: { in: [...new Set(rows.map((row) => row.tripId))] } }, select: { id: true, tripCode: true } });
+    const codes = new Map(trips.map((trip) => [trip.id, trip.tripCode]));
+    return {
+      holderId,
+      holderName: rows[0]?.holderName ?? null,
+      total: Math.round(rows.reduce((sum, row) => sum + Number(row.amount), 0) * 100) / 100,
+      rows: rows.map((row) => ({ id: row.id, tripCode: codes.get(row.tripId) ?? null, amount: Number(row.amount), createdAt: row.createdAt, createdByName: row.createdByName })),
+    };
+  }
+
+  /**
+   * The office receives a holder's cash: it enters the receiving cashier's own open box as booking receipts (cash never
+   * goes into a main box directly), and the collections are marked handed. All of it or nothing.
+   */
+  async handover(actor: OpsActor, holderId: string) {
+    const name = await this.nameOf(actor);
+    const cashActor = { ...actor, name };
+    const own = await this.prisma.cashSession.findFirst({ where: { holderId: actor.userId, kind: 'CASHIER', status: 'OPEN' }, select: { branchId: true } });
+    if (!own) throw new ConflictException('يستلم العهدة كاشير صندوقه مفتوح: افتح صندوقك من صفحة الصندوق أولًا');
+    const result = await this.prisma.$transaction(
+      async (tx) => {
+        const drawer = await this.cash.openDrawer(tx, own.branchId, cashActor);
+        const pending = await tx.$queryRaw<{ id: string }[]>`SELECT "id" FROM "CrewCollection" WHERE "holderId" = ${holderId} AND "method" = 'CASH' AND "handedAt" IS NULL FOR UPDATE`;
+        if (pending.length === 0) throw new ConflictException('لا توجد عهدة نقدية لدى هذا الموظف');
+        const rows = await tx.crewCollection.findMany({ where: { id: { in: pending.map((row) => row.id) } } });
+        for (const row of rows) await this.cash.addMovement(tx, cashActor, drawer.id, 'BOOKING_RECEIPT', Number(row.amount), { bookingId: row.bookingId });
+        const now = new Date();
+        await tx.crewCollection.updateMany({ where: { id: { in: rows.map((row) => row.id) } }, data: { handedAt: now, handedById: actor.userId, handedByName: name, handedSessionId: drawer.id } });
+        return { count: rows.length, amount: Math.round(rows.reduce((sum, row) => sum + Number(row.amount), 0) * 100) / 100, holderName: rows[0].holderName, tripIds: [...new Set(rows.map((row) => row.tripId))] };
+      },
+      { maxWait: 10_000, timeout: 30_000 },
+    );
+    for (const tripId of result.tripIds) await this.record(tripId, actor, 'HANDOVER', `استلم المكتب عهدة ${result.holderName ?? ''} (${result.amount} ر.س) وقُيِّدت في صندوق ${name ?? 'الكاشير'}`);
+    return result;
+  }
+
+  // ───────────────────────── incidents ─────────────────────────
+
+  async incidents(actor: OpsActor, date?: string) {
+    const now = new Date();
+    const { trips } = await this.dayTrips(actor, date);
+    const byId = new Map(trips.map((trip) => [trip.id, trip]));
+    const ids = trips.map((trip) => trip.id);
+    const [reports, complaints, alerts] = await Promise.all([
+      this.prisma.tripReport.findMany({
+        // The day's trips, and any report still open (an SOS never waits for a date filter).
+        where: { OR: [{ tripId: { in: ids } }, { status: { not: 'RESOLVED' } }] },
+        orderBy: { createdAt: 'desc' },
+        take: 200,
+        select: {
+          id: true,
+          number: true,
+          tripId: true,
+          category: true,
+          type: true,
+          status: true,
+          details: true,
+          pointNameAtReport: true,
+          createdById: true,
+          createdByName: true,
+          createdAt: true,
+          acknowledgedByName: true,
+          trip: { select: { tripCode: true, drivers: { select: { userId: true } } } },
+          updates: { where: { fromOffice: true }, orderBy: { createdAt: 'desc' }, take: 1, select: { actorName: true } },
+        },
+      }),
+      ids.length
+        ? this.prisma.customerComplaint.findMany({
+            where: { tripId: { in: ids } },
+            orderBy: { createdAt: 'desc' },
+            take: 100,
+            select: { id: true, number: true, tripId: true, tripCode: true, category: true, status: true, details: true, customerName: true, createdAt: true, assignedToName: true, priority: true },
+          })
+        : Promise.resolve([]),
+      ids.length
+        ? this.prisma.tripCrewAlert.findMany({ where: { tripId: { in: ids } }, orderBy: { createdAt: 'desc' }, select: { id: true, tripId: true, kind: true, createdAt: true, resolvedAt: true } })
+        : Promise.resolve([]),
+    ]);
+
+    const STATE = { OPEN: 'open', IN_PROGRESS: 'progress', RESOLVED: 'closed' } as const;
+    const items = [
+      ...reports.map((report) => {
+        const isDriver = report.trip.drivers.some((row) => row.userId === report.createdById);
+        return {
+          key: `report:${report.id}`,
+          kind: 'report' as const,
+          id: report.id,
+          code: `BL-${String(report.number).padStart(4, '0')}`,
+          type: CATEGORY_LABELS[report.category] ? `${CATEGORY_LABELS[report.category]} · ${REPORT_TYPE_LABELS[report.type]}` : REPORT_TYPE_LABELS[report.type],
+          tripId: report.tripId,
+          tripCode: report.trip.tripCode,
+          source: `${isDriver ? 'السائق' : 'المشرف'} · ${report.createdByName ?? '—'}`,
+          at: report.createdAt,
+          priority: reportPriority(report.category, report.type),
+          status: STATE[report.status],
+          owner: report.updates[0]?.actorName ?? report.acknowledgedByName ?? 'لم يُسند',
+          place: report.pointNameAtReport ?? '—',
+          text: report.details,
+          actionable: true,
+        };
+      }),
+      ...complaints.map((complaint) => ({
+        key: `complaint:${complaint.id}`,
+        kind: 'complaint' as const,
+        id: complaint.id,
+        code: `CS-${String(complaint.number).padStart(4, '0')}`,
+        type: COMPLAINT_CATEGORY_LABELS[complaint.category] ?? 'شكوى',
+        tripId: complaint.tripId,
+        tripCode: complaint.tripCode ?? (complaint.tripId ? byId.get(complaint.tripId)?.tripCode ?? null : null),
+        source: `عميل · ${complaint.customerName ?? 'تطبيق العملاء'}`,
+        at: complaint.createdAt,
+        priority: COMPLAINT_PRIORITY[complaint.priority] ?? 'متوسط',
+        status: complaint.status === 'RESOLVED' ? ('closed' as const) : complaint.assignedToName ? ('progress' as const) : ('open' as const),
+        owner: complaint.assignedToName ?? 'لم يُسند',
+        place: complaint.tripId ? byId.get(complaint.tripId)?.origin ?? '—' : '—',
+        text: complaint.details,
+        actionable: true,
+      })),
+      ...alerts.map((alert) => {
+        const trip = byId.get(alert.tripId);
+        return {
+          key: `alert:${alert.id}`,
+          kind: 'alert' as const,
+          id: alert.id,
+          code: `SY-${alert.id.slice(0, 4).toUpperCase()}`,
+          type: CREW_ALERT_LABELS[alert.kind] ?? 'تنبيه النظام',
+          tripId: alert.tripId,
+          tripCode: trip?.tripCode ?? null,
+          source: 'النظام · تنبيه تلقائي',
+          at: alert.createdAt,
+          priority: 'عالٍ',
+          status: alert.resolvedAt ? ('closed' as const) : ('open' as const),
+          owner: 'يُغلق تلقائيًا عند زوال السبب',
+          place: trip?.origin ?? '—',
+          text: alert.kind === 'TRACKING_SILENT' ? 'توقف وصول موقع الحافلة من جوال الطاقم وجهاز التتبع.' : 'اقترب موعد الرحلة ولم يفتح المشرف تطبيق الطاقم.',
+          actionable: false,
+        };
+      }),
+      // A trip past its departure that has not left: the system raises it while it lasts.
+      ...trips
+        .filter((trip) => trip.tripStatus === 'PUBLISHED' && trip.liveStatus === 'NOT_STARTED' && trip.departureTime <= now)
+        .map((trip) => ({
+          key: `late:${trip.id}`,
+          kind: 'late' as const,
+          id: trip.id,
+          code: `SY-${trip.tripCode.slice(0, 4)}`,
+          type: 'تأخر الانطلاق',
+          tripId: trip.id,
+          tripCode: trip.tripCode,
+          source: 'النظام · تنبيه تلقائي',
+          at: trip.departureTime,
+          priority: 'عالٍ',
+          status: 'open' as const,
+          owner: 'يُغلق تلقائيًا عند الانطلاق',
+          place: trip.origin,
+          text: `تجاوز وقت الانطلاق ${formatRiyadhTime(trip.departureTime)} بـ ${minutesLabel(Math.round((now.getTime() - trip.departureTime.getTime()) / MINUTE_MS))} دون بدء الرحلة.`,
+          actionable: false,
+        })),
+    ].sort((a, b) => b.at.getTime() - a.at.getTime());
+    return { serverTime: now, items };
+  }
+}
+

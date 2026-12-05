@@ -86,5 +86,6 @@ export class TripStatusController {
   imports: [TripsModule, TicketsModule],
   controllers: [TripStatusController],
   providers: [TripStatusService],
+  exports: [TripStatusService],
 })
 export class TripStatusModule {}

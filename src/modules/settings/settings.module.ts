@@ -494,6 +494,18 @@ class UpdateSettingsDto {
 
   @IsOptional()
   @IsInt()
+  @Min(0)
+  @Max(10_000_000)
+  voucherApprovalLimit?: number;
+
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(10_000_000)
+  voucherAttachmentAbove?: number;
+
+  @IsOptional()
+  @IsInt()
   @Min(1)
   @Max(1_000_000)
   campaignMaxRecipients?: number;
@@ -605,6 +617,8 @@ const LIMIT_SETTING_PERMISSIONS: Record<string, string> = {
   walletAdjustDailyLimit: 'wallet.adjust_unlimited',
   loyaltyAdjustDailyLimit: 'loyalty.adjust_unlimited',
   campaignMaxRecipients: 'notifications.campaigns_unlimited',
+  // The approval limit is the approvers' own line, so only they may move it.
+  voucherApprovalLimit: 'vouchers.approve',
   customerLookupDailyLimit: 'customers.list',
   // Salary rules move money on every payroll, so they belong to whoever approves payrolls.
   ...Object.fromEntries(

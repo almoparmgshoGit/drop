@@ -477,6 +477,9 @@ export class ClosingsService {
         if (row.type === 'EXPENSE_REVERSAL') entry.expensesPaid -= amount;
         if (row.type === 'REMITTANCE_OUT') entry.remitted += amount;
         if (row.type === 'REMITTANCE_RETURN') entry.remitted -= amount;
+        // Cash vouchers (السندات): money in counts with the receipts, money out with the expenses paid from the drawer.
+        if (row.type === 'VOUCHER_IN') entry.receipts += amount;
+        if (row.type === 'VOUCHER_OUT') entry.expensesPaid += amount;
       }
       branches.set(session.branchId, entry);
     }

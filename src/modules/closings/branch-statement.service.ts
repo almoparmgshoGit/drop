@@ -26,6 +26,8 @@ const MOVEMENTS: Partial<Record<CashMovementType, { label: string; sign: 1 | -1;
   EXPENSE_REVERSAL: { label: 'إلغاء سداد مصروف', sign: 1, group: 'expenses' },
   REMITTANCE_OUT: { label: 'توريد للمالك أو البنك', sign: -1, group: 'remitted' },
   REMITTANCE_RETURN: { label: 'إرجاع توريد ملغى', sign: 1, group: 'remitted' },
+  VOUCHER_IN: { label: 'سند قبض نقدي (أو إلغاء سند صرف)', sign: 1, group: 'receipts' },
+  VOUCHER_OUT: { label: 'سند صرف نقدي (أو إلغاء سند قبض)', sign: -1, group: 'expenses' },
   // CASHIER_FLOAT, CASHIER_HANDOVER and CASHIER_HANDOVER_OUT move cash between the branch's own boxes, so the statement leaves them out.
 };
 const COLLECTION_LABELS: Record<string, string> = { NETWORK: 'تحصيل حجز شبكة / مدى', TRANSFER: 'تحصيل حجز تحويل بنكي' };
@@ -401,12 +403,13 @@ export class BranchStatementService {
         closedAt: session.closedAt?.toISOString() ?? null,
         closedBy: session.closedByName,
         opening: sar(b.opening),
-        receipts: sar(b.receipts),
+        // Cash receipt vouchers come in with the receipts, cash payment vouchers go out with the expenses.
+        receipts: sar(b.receipts + b.vouchersIn),
         refunds: sar(b.refunds),
         custody: sar(b.custodyIssued - b.custodyReturned),
         advances: sar(b.advancesIssued - b.advancesRepaid),
         salaries: sar(b.salariesPaid),
-        expenses: sar(b.expensesPaid),
+        expenses: sar(b.expensesPaid + b.vouchersOut),
         remitted: sar(b.remitted),
         floats: sar(b.cashierFloats),
         handovers: sar(b.cashierHandovers),

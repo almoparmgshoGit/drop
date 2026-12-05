@@ -16,6 +16,7 @@ import { TripsModule } from './modules/trips/trips.module';
 import { BookingsModule } from './modules/bookings/bookings.module';
 import { TicketsModule } from './modules/tickets/tickets.module';
 import { TripStatusModule } from './modules/trip-status/trip-status.module';
+import { OperationsModule } from './modules/operations/operations.module';
 import { UsersModule } from './modules/users/users.module';
 import { BusesModule } from './modules/buses/buses.module';
 import { PackagesModule } from './modules/packages/packages.module';
@@ -32,6 +33,7 @@ import { RoomCardsModule } from './modules/room-cards/room-cards.module';
 import { TrackingModule } from './modules/tracking/tracking.module';
 import { LoyaltyModule } from './modules/loyalty/loyalty.module';
 import { VouchersModule } from './modules/vouchers/vouchers.module';
+import { FinanceVouchersModule } from './modules/finance-vouchers/finance-vouchers.module';
 import { RanksModule } from './modules/ranks/ranks.module';
 import { NotificationsModule } from './modules/notifications/notifications.module';
 import { CashModule } from './modules/cash/cash.module';
@@ -75,6 +77,7 @@ import { StaysModule } from './modules/stays/stays.module';
     BookingsModule,
     TicketsModule,
     TripStatusModule,
+    OperationsModule,
     UsersModule,
     BusesModule,
     PackagesModule,
@@ -91,6 +94,7 @@ import { StaysModule } from './modules/stays/stays.module';
     TrackingModule,
     LoyaltyModule,
     VouchersModule,
+    FinanceVouchersModule,
     RanksModule,
     NotificationsModule,
     CashModule,

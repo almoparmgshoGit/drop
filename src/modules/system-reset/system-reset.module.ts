@@ -69,7 +69,7 @@ export const RESET_GROUPS: Group[] = [
   {
     key: 'finance',
     title: 'الصندوق والعهد والمصروفات والتصفيات',
-    description: 'جلسات الصندوق وحركاتها والعهد ومصروفاتها وحسابات الرحلات والمصروفات العامة والثابتة والتصفيات الشهرية والتوريدات.',
+    description: 'جلسات الصندوق وحركاتها والعهد ومصروفاتها وحسابات الرحلات والمصروفات العامة والثابتة والتصفيات الشهرية والتوريدات، وسندات القبض والصرف وفواتير الشركات والشركات والموردين.',
     roots: [
       { table: 'CashSession' },
       { table: 'CashMovement' },
@@ -81,6 +81,11 @@ export const RESET_GROUPS: Group[] = [
       { table: 'AccountClosing' },
       { table: 'MonthSettlementApproval' },
       { table: 'CashRemittance' },
+      { table: 'FinanceVoucher' },
+      { table: 'CompanyInvoice' },
+      { table: 'ClientCompany' },
+      { table: 'Supplier' },
+      { table: 'DocumentCounter' },
     ],
   },
   {

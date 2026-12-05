@@ -86,6 +86,8 @@ const linesOf = (balance: Balance) => ({
   cashierFloats: toSar(balance.cashierFloats),
   cashierHandovers: toSar(balance.cashierHandovers),
   handedOver: toSar(balance.handedOver),
+  vouchersIn: toSar(balance.vouchersIn),
+  vouchersOut: toSar(balance.vouchersOut),
   expected: toSar(balance.expected),
 });
 
@@ -691,6 +693,9 @@ export class CashService {
     const cashierHandovers = sum('CASHIER_HANDOVER');
     // A cashier's box: the cash its cashier handed to the main box during the day.
     const handedOver = sum('CASHIER_HANDOVER_OUT');
+    // Receipt and payment vouchers (السندات) paid in cash, each voided one reversed by the opposite entry.
+    const vouchersIn = sum('VOUCHER_IN');
+    const vouchersOut = sum('VOUCHER_OUT');
     return {
       opening,
       receipts,
@@ -705,8 +710,10 @@ export class CashService {
       cashierFloats,
       cashierHandovers,
       handedOver,
+      vouchersIn,
+      vouchersOut,
       expected:
-        opening + receipts - refunds - custodyIssued + custodyReturned - advancesIssued + advancesRepaid - salariesPaid - expensesPaid - remitted - cashierFloats + cashierHandovers - handedOver,
+        opening + receipts - refunds - custodyIssued + custodyReturned - advancesIssued + advancesRepaid - salariesPaid - expensesPaid - remitted - cashierFloats + cashierHandovers - handedOver + vouchersIn - vouchersOut,
     };
   }
 
@@ -786,6 +793,21 @@ export class CashService {
       if (toHalalas(amount) > expected) throw new ConflictException(`المبلغ أكبر من الرصيد المتوقع في صندوق ${branch.name} (${formatSar(toSar(expected))})`);
     }
     await tx.cashMovement.create({ data: { sessionId: drawer.id, type, amount, ...link, createdById: actor.userId, createdByName: actor.name ?? null } });
+    return drawer;
+  }
+
+  /**
+   * Cash in or out of the branch's main box for a receipt or payment voucher (سند), under the branch lock like every other
+   * drawer write. Cash out cannot exceed what the box should hold. Returns the box it went through.
+   */
+  async voucherMovement(tx: Db, actor: CashActor, branchId: string, type: 'VOUCHER_IN' | 'VOUCHER_OUT', amount: number, voucherId: string) {
+    const branch = await this.lockBranch(tx, branchId);
+    const drawer = await this.currentMain(tx, branchId);
+    if (type === 'VOUCHER_OUT') {
+      const { expected } = await this.balanceOf(tx, drawer);
+      if (toHalalas(amount) > expected) throw new ConflictException(`المبلغ أكبر من الرصيد المتوقع في صندوق ${branch.name} (${formatSar(toSar(expected))})`);
+    }
+    await tx.cashMovement.create({ data: { sessionId: drawer.id, type, amount, voucherId, createdById: actor.userId, createdByName: actor.name ?? null } });
     return drawer;
   }
 

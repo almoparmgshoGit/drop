@@ -272,11 +272,13 @@ export class CollectionsService {
   async collectInTx(
     tx: Prisma.TransactionClient,
     actor: CashActor,
-    input: { bookingId: string; method: CollectionMethod; amount: number; branchId?: string; reference?: string; followUpNote?: string; idempotencyKey?: string; quiet?: boolean },
+    input: { bookingId: string; method: CollectionMethod; amount: number; branchId?: string; reference?: string; followUpNote?: string; idempotencyKey?: string; quiet?: boolean; crewCustody?: boolean },
   ) {
-    if (input.method === 'CASH' && !input.branchId) throw new BadRequestException('اختر صندوق الفرع الذي يستلم النقد');
+    // Cash a trip's supervisor took on the bus stays their custody: it reaches a cashier's box only when they hand it in.
+    const intoDrawer = input.method === 'CASH' && !input.crewCustody;
+    if (intoDrawer && !input.branchId) throw new BadRequestException('اختر صندوق الفرع الذي يستلم النقد');
     // Branch before booking, the same order as every other drawer write, so these cannot deadlock.
-    const drawer = input.method === 'CASH' ? await this.cash.openDrawer(tx, input.branchId!, actor) : null;
+    const drawer = intoDrawer ? await this.cash.openDrawer(tx, input.branchId!, actor) : null;
     await this.events.lock(tx, input.bookingId);
 
     const idempotencyKey = input.idempotencyKey ? `${actor.userId}:${input.idempotencyKey}` : null;

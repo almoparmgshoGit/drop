@@ -51,6 +51,13 @@ const WHATSAPP_OPTIONS: IntegrationOption[] = [
     requires: ['ultramsgInstanceId', 'ultramsgToken'],
   },
 ];
+export const SMS_PROVIDER_KEY = 'smsProvider';
+const SMS_OPTIONS: IntegrationOption[] = [
+  { value: '', label: 'متوقف', help: 'لا تُرسل رسائل SMS، ويظهر خيار SMS في نافذة الإشعار معطّلًا.', requires: [] },
+  { value: 'taqnyat', label: 'تقنيات (Taqnyat)', help: 'أنشئ مفتاح Bearer من portal.taqnyat.sa (المطورون ثم التطبيقات)، واكتب اسم المرسل المعتمد كما هو في حسابك.', requires: ['smsApiKey', 'smsSender'] },
+  { value: 'msegat', label: 'مسجات (Msegat)', help: 'من لوحة msegat.com انسخ API Key واسم المستخدم، واكتب اسم المرسل المعتمد.', requires: ['smsApiKey', 'smsSender', 'smsUsername'] },
+  { value: 'unifonic', label: 'يونيفونك (Unifonic)', help: 'الصق AppSid في خانة المفتاح، واكتب اسم المرسل (Sender ID) المعتمد.', requires: ['smsApiKey', 'smsSender'] },
+];
 const DEFAULT_MAPBOX_STYLE = 'mapbox/streets-v12';
 const MAPBOX_ATTRIBUTION = '&copy; <a href="https://www.mapbox.com/about/maps/">Mapbox</a> &copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>';
 
@@ -70,6 +77,7 @@ export const INTEGRATION_GROUPS = [
   { id: 'maps', title: 'الخرائط والمواقع', description: 'خريطة التتبع في التطبيق وخريطة تحديد نقاط التجمع في اللوحة. يسري أي تغيير هنا فور الحفظ، ويظهر في التطبيق عند فتحه من جديد.' },
   { id: 'routing', title: 'حساب الطرق ووقت الوصول', description: 'يحسب الخادم وقت وصول الحافلة إلى محطة الراكب ويرسله إلى التطبيق، ولا يصل المفتاح إلى الأجهزة. يسري أي تغيير هنا فور الحفظ.' },
   { id: 'whatsapp', title: 'واتساب أعمال', description: 'الإشعارات عبر واتساب، وتُدار من صفحة الإشعارات. مع Meta تحتاج كل رسالة قالبًا معتمدًا ويُرسل رمز الدخول عبر قالب المصادقة، ومع UltraMsg يُرسل النص مباشرة دون قوالب. دون ربط مكتمل لا يعمل دخول العملاء في الإنتاج.' },
+  { id: 'sms', title: 'الرسائل النصية (SMS)', description: 'تُرسل منها رسائل لوحة التشغيل لركاب الرحلات عند اختيار قناة SMS. يسري أي تغيير هنا فور الحفظ.' },
   { id: 'payments', title: 'بوابة الدفع', description: 'الدفع الإلكتروني من التطبيق.' },
   {
     id: 'push',
@@ -197,6 +205,19 @@ export const INTEGRATION_FIELDS: IntegrationField[] = [
     patternMessage: 'رمز اللغة كما في Meta، مثل ar أو en_US',
     help: 'فارغ يعني ar. يجب أن يطابق لغة القالب المعتمد.',
   },
+  {
+    key: SMS_PROVIDER_KEY,
+    group: 'sms',
+    label: 'مزوّد الرسائل',
+    secret: false,
+    inUse: true,
+    options: SMS_OPTIONS,
+    pattern: new RegExp(`^(${SMS_OPTIONS.map((option) => option.value).filter(Boolean).join('|')})$`),
+    patternMessage: 'مزوّد غير معروف',
+  },
+  { key: 'smsApiKey', group: 'sms', label: 'مفتاح الربط (API Key / AppSid)', secret: true, inUse: true, showFor: ['taqnyat', 'msegat', 'unifonic'] },
+  { key: 'smsSender', group: 'sms', label: 'اسم المرسل المعتمد', secret: false, inUse: true, showFor: ['taqnyat', 'msegat', 'unifonic'], pattern: /^[\w .&-]{2,11}$/, patternMessage: 'اسم المرسل من 2 إلى 11 حرفًا إنجليزيًا أو رقمًا كما اعتمده المزوّد' },
+  { key: 'smsUsername', group: 'sms', label: 'اسم المستخدم في مسجات', secret: false, inUse: true, showFor: ['msegat'] },
   { key: 'paymentGatewayName', group: 'payments', label: 'اسم البوابة', secret: false },
   { key: 'paymentPublishableKey', group: 'payments', label: 'المفتاح العام', secret: false },
   { key: 'paymentSecretKey', group: 'payments', label: 'المفتاح السري', secret: true },

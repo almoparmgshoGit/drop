@@ -35,6 +35,10 @@ export const NUMBER_SETTINGS = {
   loginMaxFailures: 5,
   loginLockMinutes: 15,
   walletAdjustDailyLimit: 1000,
+  /** A payment voucher (سند صرف) above this waits for someone who may approve vouchers before any cash leaves. */
+  voucherApprovalLimit: 3000,
+  /** A payment voucher above this needs its invoice or receipt attached. */
+  voucherAttachmentAbove: 1000,
   loyaltyAdjustDailyLimit: 1000,
   campaignMaxRecipients: 5000,
   /** Searches a day for an employee who may not browse customers or bookings, shared by both pages. */
