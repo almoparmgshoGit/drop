@@ -24,6 +24,15 @@ export class RequestPartyDto {
  * - quotation: description, detail, quantity, unitLabel, unitPrice.
  */
 export class RequestLineDto {
+  /** Quotations: تأجير باص، سكن فندق، or any other service. */
+  @IsOptional() @IsIn(['BUS', 'HOTEL', 'OTHER']) type?: 'BUS' | 'HOTEL' | 'OTHER';
+  /** Quotation bus lines: how many buses, for how many days from date. */
+  @IsOptional() @IsInt() @Min(1) @Max(100) busCount?: number;
+  @IsOptional() @IsInt() @Min(1) @Max(60) days?: number;
+  /** Quotation hotel lines: the hotel from the register, or its name typed by hand. */
+  @IsOptional() @blankToUndefined() @IsString() @MaxLength(60) hotelId?: string;
+  @IsOptional() @blankToUndefined() @trimmed() @IsString() @MaxLength(150) hotelName?: string;
+  @IsOptional() @blankToUndefined() @trimmed() @IsString() @MaxLength(60) city?: string;
   @IsOptional() @blankToUndefined() @Matches(DAY, { message: 'تاريخ البند غير صحيح' }) date?: string;
   @IsOptional() @blankToUndefined() @trimmed() @IsString() @MaxLength(60) service?: string;
   @IsOptional() @blankToUndefined() @trimmed() @IsString() @MaxLength(200) route?: string;
@@ -113,4 +122,11 @@ export class TripLinesQuery {
   /** A bus office: only the trips on its buses. A hotel: its rooms on the trip. */
   @IsOptional() @IsString() @MaxLength(60) partyId?: string;
   @IsOptional() @IsString() @MaxLength(60) tripId?: string;
+}
+
+/** Make the bus and hotel requests from an accepted quotation's lines. */
+export class GenerateRequestsDto {
+  /** The bus office the bus lines go to; empty: a name typed by hand. */
+  @IsOptional() @blankToUndefined() @IsString() @MaxLength(60) busOfficeId?: string;
+  @IsOptional() @blankToUndefined() @trimmed() @IsString() @MaxLength(150) busOfficeName?: string;
 }

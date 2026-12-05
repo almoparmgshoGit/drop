@@ -4397,6 +4397,9 @@ model SupplierRequest {
   /// The company invoice an accepted quotation was turned into.
   companyInvoiceId    String?               @unique
   companyInvoiceCode  String?
+  /// The accepted quotation this request was made from (its bus or hotel lines).
+  sourceId            String?
+  sourceCode          String?
   idempotencyKey      String?               @unique
   createdById         String
   createdByName       String?
@@ -4407,4 +4410,5 @@ model SupplierRequest {
   @@index([status])
   @@index([partyId])
   @@index([tripId])
+  @@index([sourceId])
 }

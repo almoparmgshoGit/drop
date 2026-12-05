@@ -3,7 +3,7 @@ import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
 import { RequirePermission } from '../../common/decorators/auth.decorators';
 import { CompaniesService } from '../finance-vouchers/companies.service';
-import { ConfirmRequestDto, NextRequestCodeQuery, RequestReasonDto, RequestsQuery, SupplierRequestDto, TripLinesQuery } from './supplier-requests.dto';
+import { ConfirmRequestDto, GenerateRequestsDto, NextRequestCodeQuery, RequestReasonDto, RequestsQuery, SupplierRequestDto, TripLinesQuery } from './supplier-requests.dto';
 import { SupplierRequestsService } from './supplier-requests.service';
 
 @ApiTags('Supplier requests (طلبات الموردين)')
@@ -103,6 +103,14 @@ export class SupplierRequestsController {
   @ApiOperation({ summary: 'Reopen a refused or cancelled request' })
   reopen(@Param('id') id: string) {
     return this.requests.reopen(id);
+  }
+
+  @Post(':id/generate')
+  @RequirePermission('supplier_requests.manage')
+  @Throttle({ default: { limit: 20, ttl: 60_000 } })
+  @ApiOperation({ summary: "Make draft bus and hotel requests from an accepted quotation's lines" })
+  generate(@Req() req, @Param('id') id: string, @Body() dto: GenerateRequestsDto) {
+    return this.requests.generate(req.user, id, dto);
   }
 
   @Post(':id/invoice')

@@ -8,11 +8,42 @@ import { formatRiyadhTime, riyadhDate, riyadhDaysRange } from '../../common/util
 import { CashActor } from '../cash/cash.service';
 import { CompaniesService } from '../finance-vouchers/companies.service';
 import { nextCode, peekCode } from '../finance-vouchers/vouchers.util';
-import { ConfirmRequestDto, NextRequestCodeQuery, RequestLineDto, RequestsQuery, SupplierRequestDto, TripLinesQuery } from './supplier-requests.dto';
+import { ConfirmRequestDto, GenerateRequestsDto, NextRequestCodeQuery, RequestLineDto, RequestsQuery, SupplierRequestDto, TripLinesQuery } from './supplier-requests.dto';
 
 export type BusLine = { date: string; service: string; route: string; tripCode: string | null; busType: string; qty: number; reportTime: string | null };
 export type RoomLine = { roomType: string; detail: string | null; guests: number; rooms: number; checkIn: string; checkOut: string; nights: number; early: boolean; earlyTime: string | null };
-export type QuoteLine = { description: string; detail: string | null; quantity: number; unitLabel: string | null; unitPrice: number; amount: number };
+/**
+ * A quotation line: تأجير باص (buses × days at a price per bus a day), سكن فندق (rooms × nights at a price per room a
+ * night) or any other service. Bus and hotel lines keep what the supplier requests are later made from.
+ */
+export type QuoteLine = {
+  type: 'BUS' | 'HOTEL' | 'OTHER';
+  description: string;
+  detail: string | null;
+  quantity: number;
+  unitLabel: string | null;
+  unitPrice: number;
+  amount: number;
+  // BUS
+  date?: string;
+  days?: number;
+  busCount?: number;
+  service?: string;
+  route?: string;
+  busType?: string;
+  reportTime?: string | null;
+  // HOTEL
+  hotelId?: string | null;
+  hotelName?: string;
+  city?: string | null;
+  roomType?: string;
+  guests?: number;
+  rooms?: number;
+  checkIn?: string;
+  checkOut?: string;
+  nights?: number;
+  early?: boolean;
+};
 type Line = BusLine | RoomLine | QuoteLine;
 type Party = { name: string; attn?: string | null; mobile?: string | null; city?: string | null; vatNumber?: string | null };
 
@@ -45,6 +76,9 @@ const VEHICLE_NAMES = { BUS: 'باص', VAN: 'فان', MINIBUS: 'كوستر' } as
 const DAY_MS = 86_400_000;
 const nightsBetween = (from: string, to: string) => Math.round((Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / DAY_MS);
 const dayOf = (date: Date) => date.toISOString().slice(0, 10);
+const addDays = (day: string, days: number) => new Date(Date.parse(`${day}T00:00:00Z`) + days * DAY_MS).toISOString().slice(0, 10);
+/** 2026-11-28 → 28/11, as a line's second row reads. */
+const shortDay = (day: string) => `${day.slice(8, 10)}/${day.slice(5, 7)}`;
 const toDate = (day: string) => new Date(`${day}T00:00:00Z`);
 const halalas = (value: number) => Math.round(value * 100);
 const can = (actor: CashActor, permission: string) => actor.permissions.includes(permission);
@@ -185,13 +219,28 @@ export class SupplierRequestsService {
       ];
     }
     const rows = await this.prisma.supplierRequest.findMany({ where, orderBy: [{ date: 'desc' }, { createdAt: 'desc' }], take: 500 });
-    return rows.map((row) => this.row(row, today));
+    const generated = await this.generatedOf(rows.filter((row) => row.kind === 'QUOTATION').map((row) => row.id));
+    return rows.map((row) => this.row(row, today, generated.get(row.id)));
   }
 
   async detail(id: string) {
     const request = await this.prisma.supplierRequest.findUnique({ where: { id } });
     if (!request) throw new NotFoundException('الطلب غير موجود');
-    return this.row(request, riyadhDate(new Date()));
+    const generated = request.kind === 'QUOTATION' ? await this.generatedOf([request.id]) : null;
+    return this.row(request, riyadhDate(new Date()), generated?.get(request.id));
+  }
+
+  /** The bus and hotel requests made from each quotation, by quotation. */
+  private async generatedOf(ids: string[]) {
+    const byQuote = new Map<string, { id: string; code: string; kind: SupplierRequestKind; status: SupplierRequestStatus; partyName: string }[]>();
+    if (!ids.length) return byQuote;
+    const children = await this.prisma.supplierRequest.findMany({ where: { sourceId: { in: ids } }, orderBy: { createdAt: 'asc' }, select: { id: true, code: true, kind: true, status: true, party: true, sourceId: true } });
+    for (const child of children) {
+      const list = byQuote.get(child.sourceId!) ?? [];
+      list.push({ id: child.id, code: child.code, kind: child.kind, status: child.status, partyName: (child.party as Party).name });
+      byQuote.set(child.sourceId!, list);
+    }
+    return byQuote;
   }
 
   /** The request as printed: the row, the seller from the invoice settings and the branches for the footer. */
@@ -209,7 +258,7 @@ export class SupplierRequestsService {
     };
   }
 
-  private row(request: SupplierRequest, today: string) {
+  private row(request: SupplierRequest, today: string, generated: { id: string; code: string; kind: SupplierRequestKind; status: SupplierRequestStatus; partyName: string }[] = []) {
     const lines = request.lines as unknown as Line[];
     const expired = request.kind === 'QUOTATION' && request.status === 'SENT' && !!request.replyBy && dayOf(request.replyBy) < today;
     const displayStatus = expired ? 'EXPIRED' : request.status;
@@ -256,6 +305,9 @@ export class SupplierRequestsService {
       closedByName: request.closedByName,
       companyInvoiceId: request.companyInvoiceId,
       companyInvoiceCode: request.companyInvoiceCode,
+      sourceId: request.sourceId,
+      sourceCode: request.sourceCode,
+      generated,
       createdById: request.createdById,
       createdByName: request.createdByName,
       createdAt: request.createdAt,
@@ -316,10 +368,64 @@ export class SupplierRequestsService {
           earlyTime: line.early ? line.earlyTime ?? null : null,
         } satisfies RoomLine;
       }
+      const unitPrice = line.unitPrice ?? 0;
+      const amount = (quantity: number) => Math.round(quantity * unitPrice * 100) / 100;
+      if (line.type === 'BUS') {
+        if (!line.date) throw new BadRequestException(`${at}: اختر يوم الخدمة`);
+        if (!line.route || line.route.length < 2) throw new BadRequestException(`${at}: اكتب المسار`);
+        if (!line.busType) throw new BadRequestException(`${at}: اختر نوع الباص`);
+        const busCount = line.busCount ?? 1;
+        const days = line.days ?? 1;
+        const last = addDays(line.date, days - 1);
+        return {
+          type: 'BUS',
+          description: line.description || `تأجير ${line.busType} · ${line.route}`,
+          detail: line.detail || [line.service, days > 1 ? `${shortDay(line.date)} – ${shortDay(last)}` : shortDay(line.date)].filter(Boolean).join(' · '),
+          quantity: busCount * days,
+          unitLabel: `${busCount > 1 ? `${busCount} باص × ` : ''}${days} يوم`,
+          unitPrice,
+          amount: amount(busCount * days),
+          date: line.date,
+          days,
+          busCount,
+          service: line.service ?? (days > 1 ? 'تأجير يومي كامل' : 'ذهاب'),
+          route: line.route,
+          busType: line.busType,
+          reportTime: line.reportTime ?? null,
+        } satisfies QuoteLine;
+      }
+      if (line.type === 'HOTEL') {
+        const hotelName = line.hotelName;
+        if (!hotelName || hotelName.length < 2) throw new BadRequestException(`${at}: اختر الفندق`);
+        if (!line.roomType) throw new BadRequestException(`${at}: اختر نوع الغرفة`);
+        if (!line.checkIn || !line.checkOut) throw new BadRequestException(`${at}: اختر تاريخي الدخول والخروج`);
+        const nights = nightsBetween(line.checkIn, line.checkOut);
+        if (nights < 1) throw new BadRequestException(`${at}: تاريخ الخروج يجب أن يكون بعد الدخول`);
+        if (nights > 90) throw new BadRequestException(`${at}: الإقامة أطول من 90 ليلة`);
+        const rooms = line.rooms ?? 1;
+        return {
+          type: 'HOTEL',
+          description: line.description || `سكن · ${hotelName} · ${line.roomType}`,
+          detail: line.detail || [line.city, `${shortDay(line.checkIn)} – ${shortDay(line.checkOut)}`, line.early && 'دخول مبكر'].filter(Boolean).join(' · '),
+          quantity: rooms * nights,
+          unitLabel: `${rooms} غرف × ${nights} ليلة`,
+          unitPrice,
+          amount: amount(rooms * nights),
+          hotelId: line.hotelId ?? null,
+          hotelName,
+          city: line.city ?? null,
+          roomType: line.roomType,
+          guests: line.guests ?? 2,
+          rooms,
+          checkIn: line.checkIn,
+          checkOut: line.checkOut,
+          nights,
+          early: !!line.early,
+        } satisfies QuoteLine;
+      }
       if (!line.description || line.description.length < 2) throw new BadRequestException(`${at}: اكتب الخدمة`);
       if (!line.quantity) throw new BadRequestException(`${at}: اكتب الكمية`);
-      const unitPrice = line.unitPrice ?? 0;
-      return { description: line.description, detail: line.detail ?? null, quantity: line.quantity, unitLabel: line.unitLabel ?? null, unitPrice, amount: Math.round(line.quantity * unitPrice * 100) / 100 } satisfies QuoteLine;
+      return { type: 'OTHER', description: line.description, detail: line.detail ?? null, quantity: line.quantity, unitLabel: line.unitLabel ?? null, unitPrice, amount: amount(line.quantity) } satisfies QuoteLine;
     });
   }
 
@@ -344,6 +450,10 @@ export class SupplierRequestsService {
             ? await this.prisma.hotel.count({ where: { id: dto.partyId } })
             : await this.prisma.clientCompany.count({ where: { id: dto.partyId } });
       if (!found) throw new BadRequestException(dto.kind === 'QUOTATION' ? 'الشركة غير موجودة' : dto.kind === 'ROOM_BOOKING' ? 'الفندق غير موجود' : 'مكتب الباصات غير موجود');
+    }
+    if (dto.kind === 'QUOTATION') {
+      const hotelIds = [...new Set((lines as QuoteLine[]).map((line) => line.hotelId).filter((id): id is string => !!id))];
+      if (hotelIds.length && (await this.prisma.hotel.count({ where: { id: { in: hotelIds } } })) !== hotelIds.length) throw new BadRequestException('أحد الفنادق غير موجود');
     }
     let money: Pick<Prisma.SupplierRequestUncheckedCreateInput, 'subtotal' | 'vatRate' | 'vat' | 'total'> = { subtotal: null, vatRate: null, vat: null, total: null };
     if (dto.kind === 'QUOTATION') {
@@ -483,6 +593,109 @@ export class SupplierRequestsService {
       data: { status: current.sentAt ? 'SENT' : 'DRAFT', rejectReason: null, cancelReason: null, closedAt: null, closedByName: null, confirmedAt: null },
     });
     return this.row(updated, riyadhDate(new Date()));
+  }
+
+  /**
+   * An accepted quotation's bus lines become one bus charter request (each day of a line its own row), and its hotel lines
+   * one room booking request per hotel. They are made as drafts, so the clerk checks them before sending; a group that
+   * already has a request standing is left alone, so pressing again only makes what is missing.
+   */
+  async generate(actor: CashActor, id: string, dto: GenerateRequestsDto) {
+    const quote = await this.prisma.supplierRequest.findUnique({ where: { id } });
+    if (!quote) throw new NotFoundException('العرض غير موجود');
+    if (quote.kind !== 'QUOTATION') throw new BadRequestException('تُنشأ الطلبات من عرض السعر فقط');
+    if (quote.status !== 'CONFIRMED') throw new ConflictException('سجّل موافقة العميل على العرض أولًا');
+    const lines = quote.lines as unknown as QuoteLine[];
+    const busLines = lines.filter((line) => line.type === 'BUS');
+    const hotelLines = lines.filter((line) => line.type === 'HOTEL');
+    if (!busLines.length && !hotelLines.length) throw new BadRequestException('لا بنود تأجير باصات أو سكن فنادق في هذا العرض');
+
+    const standing = await this.prisma.supplierRequest.findMany({ where: { sourceId: id, status: { not: 'CANCELLED' } }, select: { kind: true, partyId: true, party: true } });
+    const needBuses = busLines.length > 0 && !standing.some((request) => request.kind === 'BUS_CHARTER');
+    const hotelKey = (hotelId: string | null | undefined, name: string) => hotelId ?? `name:${name}`;
+    const madeHotels = new Set(standing.filter((request) => request.kind === 'ROOM_BOOKING').map((request) => hotelKey(request.partyId, (request.party as Party).name)));
+    const hotelGroups = new Map<string, QuoteLine[]>();
+    for (const line of hotelLines) {
+      const key = hotelKey(line.hotelId, line.hotelName ?? '');
+      if (madeHotels.has(key)) continue;
+      hotelGroups.set(key, [...(hotelGroups.get(key) ?? []), line]);
+    }
+    if (!needBuses && !hotelGroups.size) throw new ConflictException('أُنشئت طلبات هذا العرض مسبقًا؛ ألغِ الطلب لتعيد إنشاءه');
+
+    let busParty: Party | null = null;
+    let busOfficeId: string | null = null;
+    if (needBuses) {
+      if (dto.busOfficeId) {
+        const office = await this.prisma.busOffice.findUnique({ where: { id: dto.busOfficeId }, select: { id: true, name: true, contactName: true, phone: true } });
+        if (!office) throw new BadRequestException('مكتب الباصات غير موجود');
+        busOfficeId = office.id;
+        busParty = { name: office.name, attn: office.contactName, mobile: office.phone, city: null, vatNumber: null };
+      } else if (dto.busOfficeName && dto.busOfficeName.length >= 2) {
+        busParty = { name: dto.busOfficeName, attn: null, mobile: null, city: null, vatNumber: null };
+      } else {
+        throw new BadRequestException('اختر مكتب الباصات الذي يُرسل له طلب الباصات');
+      }
+    }
+    const hotelIds = [...hotelGroups.values()].map((group) => group[0].hotelId).filter((value): value is string => !!value);
+    const hotels = new Map((await this.prisma.hotel.findMany({ where: { id: { in: hotelIds } }, select: { id: true, name: true, city: true, contactName: true, phone: true } })).map((hotel) => [hotel.id, hotel]));
+
+    const today = riyadhDate(new Date());
+    const base = {
+      status: 'DRAFT' as const,
+      date: toDate(today),
+      replyBy: toDate(addDays(today, 1)),
+      branchId: quote.branchId,
+      branchName: quote.branchName,
+      contactName: actor.name ?? quote.contactName,
+      notes: `حسب عرض السعر ${quote.code} للعميل ${(quote.party as Party).name}`,
+      sourceId: quote.id,
+      sourceCode: quote.code,
+      createdById: actor.userId,
+      createdByName: actor.name ?? null,
+    };
+    return this.prisma.$transaction(async (tx) => {
+      const created: { id: string; code: string; kind: SupplierRequestKind; partyName: string }[] = [];
+      if (needBuses && busParty) {
+        const rows: BusLine[] = busLines.flatMap((line) =>
+          Array.from({ length: line.days ?? 1 }, (_, day) => ({
+            date: addDays(line.date!, day),
+            service: line.service ?? 'ذهاب',
+            route: line.route ?? '',
+            tripCode: null,
+            busType: line.busType ?? '',
+            qty: line.busCount ?? 1,
+            reportTime: line.reportTime ?? null,
+          })),
+        );
+        const request = await tx.supplierRequest.create({
+          data: { ...base, code: await nextCode(tx, PREFIX.BUS_CHARTER, today), kind: 'BUS_CHARTER', partyId: busOfficeId, party: busParty as Prisma.InputJsonValue, lines: rows as unknown as Prisma.InputJsonValue, terms: DEFAULT_TERMS.BUS_CHARTER },
+        });
+        created.push({ id: request.id, code: request.code, kind: request.kind, partyName: busParty.name });
+      }
+      for (const group of hotelGroups.values()) {
+        const first = group[0];
+        const hotel = first.hotelId ? hotels.get(first.hotelId) : null;
+        const party: Party = hotel
+          ? { name: hotel.name, attn: hotel.contactName, mobile: hotel.phone, city: hotel.city, vatNumber: null }
+          : { name: first.hotelName ?? '', attn: null, mobile: null, city: first.city ?? null, vatNumber: null };
+        const rows: RoomLine[] = group.map((line) => ({
+          roomType: line.roomType ?? '',
+          detail: null,
+          guests: line.guests ?? 2,
+          rooms: line.rooms ?? 1,
+          checkIn: line.checkIn!,
+          checkOut: line.checkOut!,
+          nights: line.nights ?? nightsBetween(line.checkIn!, line.checkOut!),
+          early: !!line.early,
+          earlyTime: null,
+        }));
+        const request = await tx.supplierRequest.create({
+          data: { ...base, code: await nextCode(tx, PREFIX.ROOM_BOOKING, today), kind: 'ROOM_BOOKING', partyId: hotel?.id ?? null, party: party as Prisma.InputJsonValue, lines: rows as unknown as Prisma.InputJsonValue, terms: DEFAULT_TERMS.ROOM_BOOKING },
+        });
+        created.push({ id: request.id, code: request.code, kind: request.kind, partyName: party.name });
+      }
+      return { created };
+    });
   }
 
   /** An accepted quotation becomes a company invoice (INV-B) with the same lines, once. */
