@@ -182,6 +182,8 @@ export class BookingCancellationService {
     const invoice = await tx.invoice.findUnique({ where: { bookingId: booking.id }, select: { id: true, total: true } });
     if (invoice) {
       const notes = await tx.creditNote.aggregate({ where: { invoiceId: invoice.id }, _sum: { total: true } });
+      // Travellers added after the invoice went on debit notes, so what was invoiced is the invoice plus those.
+      const debits = await tx.debitNote.aggregate({ where: { invoiceId: invoice.id }, _sum: { total: true } });
       const cashRefunded = await tx.cashMovement.aggregate({ where: { bookingId: booking.id, type: 'BOOKING_REFUND' }, _sum: { amount: true } });
       const { held } = netBookingFigures({
         status: 'CANCELLED',
@@ -194,7 +196,7 @@ export class BookingCancellationService {
       const kept = held - halalas(booking.compensation?.amount ?? 0);
       await this.invoices.credit(tx, {
         bookingId: booking.id,
-        amount: halalas(invoice.total) - kept - halalas(notes._sum.total ?? 0),
+        amount: halalas(invoice.total) + halalas(debits._sum.total ?? 0) - kept - halalas(notes._sum.total ?? 0),
         reason: options.note ?? 'إلغاء الحجز',
         actorId: options.reviewedById,
       });

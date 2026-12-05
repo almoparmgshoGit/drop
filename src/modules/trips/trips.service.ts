@@ -62,7 +62,7 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 /** How many later days with trips the "nearest available date" checks against the search before giving up. */
 const MAX_NEXT_AVAILABLE_DAYS = 20;
 /** The append-only financial tables a finished trip's full delete removes rows from (their guard triggers reject deletes). */
-const PURGE_GUARDED_TABLES = ['CashMovement', 'Invoice', 'CreditNote', 'BookingCollection', 'BookingEvent', 'PaymentTransaction'];
+const PURGE_GUARDED_TABLES = ['CashMovement', 'Invoice', 'CreditNote', 'DebitNote', 'BookingCollection', 'BookingEvent', 'PaymentTransaction'];
 
 type Schedule = { scheduleType: TripScheduleType; recurrenceCalendar: TripCalendar | null; repeatWeekdays: number[]; repeatUntil: Date | null };
 
@@ -3423,12 +3423,16 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
     return { success: true };
   }
 
-  /** How many of a trip's invoices or credit notes were signed for ZATCA; any of them keeps the trip. */
+  /** How many of a trip's invoices, credit or debit notes were signed for ZATCA; any of them keeps the trip. */
   async signedZatcaDocuments(tripId: string) {
     const bookingIds = (await this.prisma.booking.findMany({ where: { tripId }, select: { id: true } })).map((booking) => booking.id);
     const invoiceIds = (await this.prisma.invoice.findMany({ where: { OR: [{ tripId }, { bookingId: { in: bookingIds } }] }, select: { id: true } })).map((invoice) => invoice.id);
-    const creditNoteIds = (await this.prisma.creditNote.findMany({ where: { OR: [{ bookingId: { in: bookingIds } }, { invoiceId: { in: invoiceIds } }] }, select: { id: true } })).map((note) => note.id);
-    return this.prisma.zatcaDocument.count({ where: { icv: { not: null }, OR: [{ invoiceId: { in: invoiceIds } }, { creditNoteId: { in: creditNoteIds } }] } });
+    const noteWhere = { OR: [{ bookingId: { in: bookingIds } }, { invoiceId: { in: invoiceIds } }] };
+    const creditNoteIds = (await this.prisma.creditNote.findMany({ where: noteWhere, select: { id: true } })).map((note) => note.id);
+    const debitNoteIds = (await this.prisma.debitNote.findMany({ where: noteWhere, select: { id: true } })).map((note) => note.id);
+    return this.prisma.zatcaDocument.count({
+      where: { icv: { not: null }, OR: [{ invoiceId: { in: invoiceIds } }, { creditNoteId: { in: creditNoteIds } }, { debitNoteId: { in: debitNoteIds } }] },
+    });
   }
 
   /** Tax invoices on the trip that must outlive it: all of them on the live server, none on the trial database. */
@@ -3446,14 +3450,16 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
       const invoiceIds = (await tx.invoice.findMany({ where: { OR: [{ tripId }, { bookingId: { in: bookingIds } }] }, select: { id: true } })).map((invoice) => invoice.id);
       const creditNoteWhere = { OR: [{ bookingId: { in: bookingIds } }, { invoiceId: { in: invoiceIds } }] };
       const creditNoteIds = (await tx.creditNote.findMany({ where: creditNoteWhere, select: { id: true } })).map((note) => note.id);
+      const debitNoteIds = (await tx.debitNote.findMany({ where: creditNoteWhere, select: { id: true } })).map((note) => note.id);
 
       // The guards that keep these financial records append-only reject every delete, so they are off for this transaction
       // only: ALTER TABLE is transactional, they come back on before it commits, and a failure restores them with every row.
       for (const table of PURGE_GUARDED_TABLES) await tx.$executeRawUnsafe(`ALTER TABLE "${table}" DISABLE TRIGGER USER`);
       // A branch expense spent on the trip stays in its branch's accounts and closings; it only stops naming the trip.
       await tx.generalExpense.updateMany({ where: { tripId }, data: { tripId: null } });
-      await tx.zatcaDocument.deleteMany({ where: { OR: [{ invoiceId: { in: invoiceIds } }, { creditNoteId: { in: creditNoteIds } }] } });
+      await tx.zatcaDocument.deleteMany({ where: { OR: [{ invoiceId: { in: invoiceIds } }, { creditNoteId: { in: creditNoteIds } }, { debitNoteId: { in: debitNoteIds } }] } });
       await tx.creditNote.deleteMany({ where: { id: { in: creditNoteIds } } });
+      await tx.debitNote.deleteMany({ where: { id: { in: debitNoteIds } } });
       await tx.invoice.deleteMany({ where: { id: { in: invoiceIds } } });
       await tx.cashMovement.deleteMany({ where: { OR: [{ bookingId: { in: bookingIds } }, { custodyId: { in: custodyIds } }] } });
       await tx.custodyAttachment.deleteMany({ where: { custodyId: { in: custodyIds } } });

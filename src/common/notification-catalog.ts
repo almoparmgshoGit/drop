@@ -166,6 +166,19 @@ export const NOTIFICATION_CATALOG = {
       ur: { title: 'مسافر کی تفصیلات اپ ڈیٹ ہو گئیں', body: 'بکنگ {{bookingReference}} میں مسافر {{passengerName}} کی تفصیلات اپ ڈیٹ کر دی گئی ہیں۔' },
     },
   },
+  PASSENGERS_ADDED: {
+    audience: 'PASSENGER',
+    group: 'الحجوزات',
+    label: 'إضافة مسافرين للحجز',
+    trigger: 'عند إضافة مسافرين إلى حجز من لوحة التحكم',
+    title: 'تمت إضافة مسافرين إلى حجزك',
+    body: 'تمت إضافة {{passengerName}} إلى الحجز {{bookingReference}}. افتح الحجز لرؤية التذاكر.',
+    variables: [...BOOKING, 'passengerName'],
+    translations: {
+      en: { title: 'Travellers added to your booking', body: '{{passengerName}} added to booking {{bookingReference}}. Open the booking to see the tickets.' },
+      ur: { title: 'آپ کی بکنگ میں مسافر شامل کیے گئے', body: 'بکنگ {{bookingReference}} میں {{passengerName}} کو شامل کر دیا گیا ہے۔ ٹکٹ دیکھنے کے لیے بکنگ کھولیں۔' },
+    },
+  },
   SEAT_CHANGED: {
     audience: 'PASSENGER',
     group: 'الحجوزات',

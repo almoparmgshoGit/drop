@@ -5,7 +5,7 @@ import { Prisma } from '@prisma/client';
 import { InvoiceLedgerService } from '../../common/services/invoice-ledger.service';
 import { PrismaService } from '../../common/services/prisma.service';
 import { bookingTypeLabel, serviceHasStay } from '../../common/utils/booking-kinds.util';
-import { amountInWords, creditNoteNumber, invoiceNumber, vatInside, zatcaQr } from '../../common/utils/invoice.util';
+import { amountInWords, creditNoteNumber, debitNoteNumber, invoiceNumber, vatInside, zatcaQr } from '../../common/utils/invoice.util';
 import { halalas, hotelBookingCost, netBookingFigures } from '../../common/utils/payment.util';
 import { riyadhDaysRange, riyadhMonth, riyadhMonthRange } from '../../common/utils/time.util';
 import { CashActor } from '../cash/cash.service';
@@ -34,16 +34,20 @@ const quarterMonths = (quarter: string) => {
   return [0, 1, 2].map((offset) => `${year}-${String((q - 1) * 3 + 1 + offset).padStart(2, '0')}`);
 };
 
-type TaxFigures = { salesCount: number; sales: number; outputVat: number; credits: number; creditsVat: number; inputVat: number };
+type TaxFigures = { salesCount: number; sales: number; outputVat: number; debits: number; debitsVat: number; credits: number; creditsVat: number; inputVat: number };
 
 const toReport = (figures: TaxFigures) => {
-  const netOutputVat = figures.outputVat - figures.creditsVat;
+  // Debit notes are sales added after the invoice, credit notes sales taken back.
+  const netOutputVat = figures.outputVat + figures.debitsVat - figures.creditsVat;
   return {
     salesCount: figures.salesCount,
     sales: sar(figures.sales),
     outputVat: sar(figures.outputVat),
+    debits: sar(figures.debits),
+    debitsVat: sar(figures.debitsVat),
     credits: sar(figures.credits),
     creditsVat: sar(figures.creditsVat),
+    netSales: sar(figures.sales + figures.debits - figures.credits),
     netOutputVat: sar(netOutputVat),
     inputVat: sar(figures.inputVat),
     netDue: sar(netOutputVat - figures.inputVat),
@@ -78,6 +82,7 @@ export class InvoicesService {
         orderBy: { number: 'desc' },
         include: {
           creditNotes: { select: { id: true, number: true, tripCode: true, total: true, taxable: true, vat: true }, orderBy: { number: 'asc' } },
+          debitNotes: { select: { id: true, number: true, tripCode: true, total: true, taxable: true, vat: true }, orderBy: { number: 'asc' } },
           booking: {
             select: {
               id: true,
@@ -98,17 +103,22 @@ export class InvoicesService {
     // Phase 2 only: empty until e-invoicing has signed something, and then the register shows each invoice's reporting state.
     const zatcaStatuses = await this.zatca.statusByInvoice(invoices.map((invoice) => invoice.id));
 
-    const totals = { taxable: 0, vat: 0, total: 0, credits: 0, creditsTaxable: 0, creditsVat: 0, collected: 0, remaining: 0 };
+    const totals = { taxable: 0, vat: 0, total: 0, credits: 0, creditsTaxable: 0, creditsVat: 0, debits: 0, debitsTaxable: 0, debitsVat: 0, collected: 0, remaining: 0 };
     const rows = invoices.map((invoice) => {
       const { held, remaining } = netBookingFigures(invoice.booking);
       const credited = invoice.creditNotes.reduce((sum, note) => sum + halalas(note.total), 0);
       const creditedVat = invoice.creditNotes.reduce((sum, note) => sum + halalas(note.vat), 0);
+      const debited = invoice.debitNotes.reduce((sum, note) => sum + halalas(note.total), 0);
+      const debitedVat = invoice.debitNotes.reduce((sum, note) => sum + halalas(note.vat), 0);
       totals.taxable += halalas(invoice.taxable);
       totals.vat += halalas(invoice.vat);
       totals.total += halalas(invoice.total);
       totals.credits += credited;
       totals.creditsTaxable += invoice.creditNotes.reduce((sum, note) => sum + halalas(note.taxable), 0);
       totals.creditsVat += creditedVat;
+      totals.debits += debited;
+      totals.debitsTaxable += invoice.debitNotes.reduce((sum, note) => sum + halalas(note.taxable), 0);
+      totals.debitsVat += debitedVat;
       totals.collected += held;
       totals.remaining += remaining;
       const isCancelled = invoice.booking.status === 'CANCELLED';
@@ -132,8 +142,12 @@ export class InvoicesService {
         credited: sar(credited),
         creditedVat: sar(creditedVat),
         // The invoice itself never changes; what was reversed shows beside it, with the notes that did it.
-        creditState: credited === 0 ? 'NONE' : isCancelled || credited >= halalas(invoice.total) ? 'FULL' : 'PARTIAL',
+        creditState: credited === 0 ? 'NONE' : isCancelled || credited >= halalas(invoice.total) + debited ? 'FULL' : 'PARTIAL',
         creditNotes: invoice.creditNotes.map((note) => ({ id: note.id, number: creditNoteNumber(note.tripCode, note.number) })),
+        // What was added after issue (travellers joining the booking) goes on debit notes beside it, the same way.
+        debited: sar(debited),
+        debitedVat: sar(debitedVat),
+        debitNotes: invoice.debitNotes.map((note) => ({ id: note.id, number: debitNoteNumber(note.tripCode, note.number) })),
         zatcaStatus: zatcaStatuses.get(invoice.id) ?? null,
       };
     });
@@ -151,9 +165,12 @@ export class InvoicesService {
         // Net of the credit notes against these invoices, so a cancelled booking no longer counts as a sale.
         credits: sar(totals.credits),
         creditsVat: sar(totals.creditsVat),
-        netTaxable: sar(totals.taxable - totals.creditsTaxable),
-        netVat: sar(totals.vat - totals.creditsVat),
-        netTotal: sar(totals.total - totals.credits),
+        // Debit notes add what the bookings grew by after their invoices, so they count as sales.
+        debits: sar(totals.debits),
+        debitsVat: sar(totals.debitsVat),
+        netTaxable: sar(totals.taxable + totals.debitsTaxable - totals.creditsTaxable),
+        netVat: sar(totals.vat + totals.debitsVat - totals.creditsVat),
+        netTotal: sar(totals.total + totals.debits - totals.credits),
         collected: sar(totals.collected),
         remaining: sar(totals.remaining),
         rate: owed > 0 ? Math.round((totals.collected / owed) * 1000) / 10 : null,
@@ -289,11 +306,120 @@ export class InvoicesService {
     };
   }
 
+  /** Debit notes issued in the period, each against its original invoice: what bookings grew by after their invoices were issued. */
+  async debitNotes(actor: CashActor, query: InvoicesQuery) {
+    const month = query.month ?? riyadhMonth(new Date());
+    const scope = await this.collections.branchScope(actor);
+    const days = query.from && query.to ? riyadhDaysRange(query.from, query.to) : null;
+    const where: Prisma.DebitNoteWhereInput = {
+      issuedAt: days ?? riyadhMonthRange(month),
+      booking: scope,
+      ...(query.tripId && { invoice: { tripId: query.tripId } }),
+    };
+    const notes = await this.prisma.debitNote.findMany({
+      where,
+      orderBy: { number: 'desc' },
+      include: {
+        invoice: { select: { tripCode: true, number: true, passengerName: true, issuedAt: true } },
+        booking: { select: { id: true, bookingReference: true, user: { select: { name: true } } } },
+      },
+    });
+    const actorIds = [...new Set(notes.map((note) => note.createdById).filter((id): id is string => !!id))];
+    const [staff, zatcaStatuses] = await Promise.all([
+      this.prisma.user.findMany({ where: { id: { in: actorIds } }, select: { id: true, name: true } }),
+      this.zatca.statusByDebitNote(notes.map((note) => note.id)),
+    ]);
+    const names = new Map(staff.map((user) => [user.id, user.name]));
+
+    const totals = { taxable: 0, vat: 0, total: 0 };
+    const rows = notes.map((note) => {
+      totals.taxable += halalas(note.taxable);
+      totals.vat += halalas(note.vat);
+      totals.total += halalas(note.total);
+      return {
+        id: note.id,
+        number: debitNoteNumber(note.tripCode, note.number),
+        invoiceNumber: invoiceNumber(note.invoice.tripCode, note.invoice.number),
+        bookingId: note.booking.id,
+        reference: note.booking.bookingReference,
+        customer: note.invoice.passengerName ?? note.booking.user.name,
+        taxable: Number(note.taxable),
+        vat: Number(note.vat),
+        total: Number(note.total),
+        issuedAt: note.issuedAt,
+        reason: note.reason,
+        createdByName: note.createdById ? names.get(note.createdById) ?? null : null,
+        zatcaStatus: zatcaStatuses.get(note.id) ?? null,
+      };
+    });
+
+    const page = query.page ?? 1;
+    return {
+      month,
+      summary: { count: rows.length, taxable: sar(totals.taxable), vat: sar(totals.vat), total: sar(totals.total) },
+      items: rows.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE),
+      total: rows.length,
+      page,
+    };
+  }
+
+  /** A debit note on its own, printed like a credit note: seller, VAT number, QR and the invoice it adds to. */
+  async printableDebitNote(actor: CashActor, id: string) {
+    const note = await this.prisma.debitNote.findUnique({
+      where: { id },
+      include: {
+        invoice: true,
+        booking: { select: { bookingReference: true, user: { select: { name: true } } } },
+      },
+    });
+    if (!note) throw new NotFoundException('إشعار المدين غير موجود');
+    await this.collections.assertBookingVisible(actor, note.bookingId);
+
+    const { invoice } = note;
+    const settings = await this.ledger.invoiceSettings(this.prisma);
+    const frozen = (invoice.seller ?? {}) as { name?: string; vatNumber?: string; crNumber?: string; city?: string };
+    const seller = {
+      name: frozen.name || settings.sellerName,
+      tagline: settings.sellerTagline,
+      vatNumber: frozen.vatNumber || settings.vatNumber,
+      crNumber: frozen.crNumber || settings.crNumber,
+      city: frozen.city || settings.sellerCity,
+    };
+    const total = Number(note.total);
+    const vat = Number(note.vat);
+    const createdBy = note.createdById ? await this.prisma.user.findUnique({ where: { id: note.createdById }, select: { name: true } }) : null;
+    const signedQr = await this.zatca.printableDebitNoteQr(note.id);
+
+    return {
+      number: debitNoteNumber(note.tripCode, note.number),
+      issuedAt: note.issuedAt,
+      reason: note.reason,
+      createdByName: createdBy?.name ?? null,
+      invoice: { number: invoiceNumber(invoice.tripCode, invoice.number), issuedAt: invoice.issuedAt, total: Number(invoice.total), vat: Number(invoice.vat) },
+      reference: note.booking.bookingReference,
+      customer: invoice.passengerName ?? note.booking.user.name,
+      nationalId: invoice.nationalId,
+      tripCode: invoice.tripCode,
+      destination: invoice.destination,
+      tripDate: invoice.tripDate,
+      taxable: Number(note.taxable),
+      vat,
+      vatRate: Number(invoice.vatRate),
+      total,
+      amountInWords: amountInWords(total),
+      seller,
+      qr: signedQr ?? (seller.vatNumber ? zatcaQr({ seller: seller.name, vatNumber: seller.vatNumber, issuedAt: note.issuedAt, total, vat }) : null),
+      qrPhase: signedQr ? 2 : 1,
+      contacts: settings.invoiceContacts.split('\n').map((line) => line.trim()).filter(Boolean),
+    };
+  }
+
   private async buildPrintable(bookingId: string) {
     const invoice = await this.prisma.invoice.findUnique({
       where: { bookingId },
       include: {
         creditNotes: { orderBy: { number: 'asc' } },
+        debitNotes: { orderBy: { number: 'asc' } },
         booking: {
           select: {
             bookingReference: true,
@@ -397,6 +523,13 @@ export class InvoicesService {
         vat: Number(note.vat),
         issuedAt: note.issuedAt,
       })),
+      debitNotes: invoice.debitNotes.map((note) => ({
+        id: note.id,
+        number: debitNoteNumber(note.tripCode, note.number),
+        total: Number(note.total),
+        vat: Number(note.vat),
+        issuedAt: note.issuedAt,
+      })),
       seller,
       // Without a VAT number the code would be invalid, so the page asks for the number instead.
       // Once e-invoicing phase 2 has signed this invoice, its QR carries the hash, signature and key (tags 1–9); otherwise phase 1 as before.
@@ -437,11 +570,13 @@ export class InvoicesService {
         salesCount: sum.salesCount + row.salesCount,
         sales: sum.sales + row.sales,
         outputVat: sum.outputVat + row.outputVat,
+        debits: sum.debits + row.debits,
+        debitsVat: sum.debitsVat + row.debitsVat,
         credits: sum.credits + row.credits,
         creditsVat: sum.creditsVat + row.creditsVat,
         inputVat: sum.inputVat + row.inputVat,
       }),
-      { salesCount: 0, sales: 0, outputVat: 0, credits: 0, creditsVat: 0, inputVat: 0 },
+      { salesCount: 0, sales: 0, outputVat: 0, debits: 0, debitsVat: 0, credits: 0, creditsVat: 0, inputVat: 0 },
     );
     return { months: figures.map((row, index) => ({ month: months[index], ...toReport(row) })), totals: toReport(totals) };
   }
@@ -451,8 +586,9 @@ export class InvoicesService {
     const [year, monthNumber] = month.split('-').map(Number);
     const days = { gte: new Date(Date.UTC(year, monthNumber - 1, 1)), lt: new Date(Date.UTC(year, monthNumber, 1)) };
 
-    const [sales, credits, entries, custodyExpenses, trips, rate] = await Promise.all([
+    const [sales, debits, credits, entries, custodyExpenses, trips, rate] = await Promise.all([
       this.prisma.invoice.aggregate({ where: { issuedAt: issued }, _count: true, _sum: { total: true, vat: true } }),
+      this.prisma.debitNote.aggregate({ where: { issuedAt: issued }, _sum: { total: true, vat: true } }),
       this.prisma.creditNote.aggregate({ where: { issuedAt: issued }, _sum: { total: true, vat: true } }),
       this.prisma.tripAccountEntry.aggregate({ where: { hasTaxInvoice: true, voidedAt: null, spentOn: days }, _sum: { vat: true } }),
       // Only once settled: until then the office has not checked the invoice behind it.
@@ -485,6 +621,8 @@ export class InvoicesService {
       salesCount: sales._count,
       sales: halalas(sales._sum.total ?? 0),
       outputVat: halalas(sales._sum.vat ?? 0),
+      debits: halalas(debits._sum.total ?? 0),
+      debitsVat: halalas(debits._sum.vat ?? 0),
       credits: halalas(credits._sum.total ?? 0),
       creditsVat: halalas(credits._sum.vat ?? 0),
       inputVat: halalas(entries._sum.vat ?? 0) + halalas(custodyExpenses._sum.vat ?? 0) + automatic,

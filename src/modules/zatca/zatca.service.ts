@@ -4,7 +4,7 @@ import { Prisma, ZatcaStatus } from '@prisma/client';
 import * as crypto from 'crypto';
 import { InvoiceLedgerService } from '../../common/services/invoice-ledger.service';
 import { PrismaService } from '../../common/services/prisma.service';
-import { creditNoteNumber, invoiceNumber } from '../../common/utils/invoice.util';
+import { creditNoteNumber, debitNoteNumber, invoiceNumber } from '../../common/utils/invoice.util';
 import { halalas } from '../../common/utils/payment.util';
 import { buildCsr, certificateBody, certificateInfo } from './zatca-asn1.util';
 import { ZATCA_ENVIRONMENTS, ZatcaApiClient, ZatcaApiError, ZatcaEnvironment, ZatcaSubmitResult, isZatcaEnvironment } from './zatca-api.client';
@@ -30,6 +30,7 @@ type Stage = 'NONE' | 'COMPLIANCE' | 'CHECKED' | 'PRODUCTION';
 type AddressConfig = { street: string; building: string; additionalNumber: string; district: string; city: string; postalCode: string };
 type CsrConfig = { commonName: string; organizationUnit: string; location: string; industry: string; serial: string };
 type CheckResult = { type: string; status: string; httpStatus: number; warnings: string[]; errors: string[] };
+type Numbered = { tripCode: string; number: number };
 
 const EMPTY_ADDRESS: AddressConfig = { street: '', building: '', additionalNumber: '', district: '', city: '', postalCode: '' };
 
@@ -309,7 +310,7 @@ export class ZatcaService {
           lines: [{ name: 'حجز رحلة', net: 8696, vat: 1304 }],
           vatRate: 15,
           billingReference: sample.kind === 'INVOICE' ? undefined : 'CMP-1',
-          reason: sample.kind === 'INVOICE' ? undefined : 'إلغاء الحجز',
+          reason: sample.kind === 'INVOICE' ? undefined : sample.kind === 'DEBIT_NOTE' ? 'إضافة مسافرين إلى الحجز' : 'إلغاء الحجز',
           paymentMeansCode: '10',
         };
         const signed = signDocument(input, key);
@@ -399,19 +400,21 @@ export class ZatcaService {
 
   // ---------- the chain ----------
 
-  /** Queues every invoice and credit note issued since switch-on that has no document yet. */
+  /** Queues every invoice, credit note and debit note issued since switch-on that has no document yet. */
   async enrol() {
     const stored = await this.readAll();
     if (stored.enabled !== 'true' || !stored.activatedAt) return 0;
     const environment = this.environmentOf(stored);
     const since = new Date(stored.activatedAt);
-    const [invoices, notes] = await Promise.all([
+    const [invoices, notes, debits] = await Promise.all([
       this.prisma.invoice.findMany({ where: { issuedAt: { gte: since }, zatcaDocument: null }, select: { id: true, issuedAt: true }, orderBy: { number: 'asc' }, take: 500 }),
       this.prisma.creditNote.findMany({ where: { issuedAt: { gte: since }, zatcaDocument: null }, select: { id: true, issuedAt: true }, orderBy: { number: 'asc' }, take: 500 }),
+      this.prisma.debitNote.findMany({ where: { issuedAt: { gte: since }, zatcaDocument: null }, select: { id: true, issuedAt: true }, orderBy: { number: 'asc' }, take: 500 }),
     ]);
     const rows = [
       ...invoices.map((row) => ({ kind: 'INVOICE' as const, invoiceId: row.id, issuedAt: row.issuedAt })),
       ...notes.map((row) => ({ kind: 'CREDIT_NOTE' as const, creditNoteId: row.id, issuedAt: row.issuedAt })),
+      ...debits.map((row) => ({ kind: 'DEBIT_NOTE' as const, debitNoteId: row.id, issuedAt: row.issuedAt })),
     ].sort((a, b) => a.issuedAt.getTime() - b.issuedAt.getTime());
     // One by one so createdAt keeps issue order, which is the order they are chained in.
     for (const { issuedAt: _issued, ...row } of rows) {
@@ -449,6 +452,7 @@ export class ZatcaService {
           include: {
             invoice: { include: { booking: { select: { payment: { select: { method: true } } } } } },
             creditNote: { include: { invoice: { select: { tripCode: true, number: true, seller: true, vatRate: true } } } },
+            debitNote: { include: { invoice: { select: { tripCode: true, number: true, seller: true, vatRate: true } } } },
           },
         });
         if (pending.length === 0) return 0;
@@ -486,6 +490,25 @@ export class ZatcaService {
         lines: [{ name: `حجز رحلة ${invoice.tripCode} - ${invoice.destination}`, net: halalas(invoice.taxable), vat: halalas(invoice.vat) }],
         vatRate: Number(invoice.vatRate),
         paymentMeansCode: PAYMENT_MEANS[invoice.booking?.payment?.method ?? ''],
+      };
+    }
+    if (doc.kind === 'DEBIT_NOTE') {
+      // Type 383: adds to the original invoice, which it names in its billing reference like a credit note does.
+      const debit = doc.debitNote;
+      const originalInvoice = invoiceNumber(debit.invoice.tripCode, debit.invoice.number);
+      return {
+        kind: 'DEBIT_NOTE',
+        number: debitNoteNumber(debit.tripCode, debit.number),
+        uuid: doc.uuid,
+        icv,
+        previousHash,
+        issuedAt: debit.issuedAt,
+        seller: this.zatcaSeller(seller, debit.invoice.seller),
+        lines: [{ name: `إضافة إلى الفاتورة ${originalInvoice}`, net: halalas(debit.taxable), vat: halalas(debit.vat) }],
+        vatRate: Number(debit.invoice.vatRate),
+        billingReference: originalInvoice,
+        reason: debit.reason || 'إضافة مسافرين إلى الحجز',
+        paymentMeansCode: '10',
       };
     }
     const note = doc.creditNote;
@@ -541,6 +564,24 @@ export class ZatcaService {
       return (await this.prisma.zatcaDocument.findUnique({ where: { creditNoteId }, select: { qr: true } }))?.qr ?? null;
     } catch (err) {
       this.logger.error(`Could not sign credit note ${creditNoteId} for printing: ${(err as Error).message}`);
+      return null;
+    }
+  }
+
+  /** The same again for a debit note. */
+  async printableDebitNoteQr(debitNoteId: string): Promise<string | null> {
+    try {
+      const existing = await this.prisma.zatcaDocument.findUnique({ where: { debitNoteId }, select: { qr: true } });
+      if (existing?.qr) return existing.qr;
+      const stored = await this.readAll();
+      if (stored.enabled !== 'true' || !stored.activatedAt) return null;
+      const note = await this.prisma.debitNote.findUnique({ where: { id: debitNoteId }, select: { issuedAt: true } });
+      if (!note || note.issuedAt < new Date(stored.activatedAt)) return null;
+      if (!existing) await this.enrol();
+      await this.signPending();
+      return (await this.prisma.zatcaDocument.findUnique({ where: { debitNoteId }, select: { qr: true } }))?.qr ?? null;
+    } catch (err) {
+      this.logger.error(`Could not sign debit note ${debitNoteId} for printing: ${(err as Error).message}`);
       return null;
     }
   }
@@ -640,6 +681,7 @@ export class ZatcaService {
           { invoice: { passengerName: { contains: query.search, mode: 'insensitive' } } },
           { invoice: { tripCode: { contains: query.search, mode: 'insensitive' } } },
           { creditNote: { tripCode: { contains: query.search, mode: 'insensitive' } } },
+          { debitNote: { tripCode: { contains: query.search, mode: 'insensitive' } } },
           { uuid: query.search },
         ],
       }),
@@ -666,6 +708,7 @@ export class ZatcaService {
           nextAttemptAt: true,
           invoice: { select: { bookingId: true, tripCode: true, number: true, passengerName: true, total: true, vat: true, issuedAt: true } },
           creditNote: { select: { bookingId: true, tripCode: true, number: true, total: true, vat: true, issuedAt: true } },
+          debitNote: { select: { bookingId: true, tripCode: true, number: true, total: true, vat: true, issuedAt: true } },
         },
       }),
       this.prisma.zatcaDocument.count({ where }),
@@ -673,12 +716,12 @@ export class ZatcaService {
     const now = Date.now();
     return {
       items: rows.map((row) => {
-        const source = row.invoice ?? row.creditNote;
+        const source = row.invoice ?? row.creditNote ?? row.debitNote;
         return {
           id: row.id,
           kind: row.kind,
           environment: row.environment,
-          number: row.invoice ? invoiceNumber(row.invoice.tripCode, row.invoice.number) : row.creditNote ? creditNoteNumber(row.creditNote.tripCode, row.creditNote.number) : '',
+          number: this.documentNumber(row) ?? '',
           bookingId: source?.bookingId ?? null,
           passengerName: row.invoice?.passengerName ?? null,
           total: Number(source?.total ?? 0),
@@ -717,12 +760,25 @@ export class ZatcaService {
   async xml(id: string) {
     const doc = await this.prisma.zatcaDocument.findUnique({
       where: { id },
-      select: { xml: true, uuid: true, invoice: { select: { tripCode: true, number: true } }, creditNote: { select: { tripCode: true, number: true } } },
+      select: {
+        xml: true,
+        uuid: true,
+        invoice: { select: { tripCode: true, number: true } },
+        creditNote: { select: { tripCode: true, number: true } },
+        debitNote: { select: { tripCode: true, number: true } },
+      },
     });
     if (!doc) throw new NotFoundException('المستند غير موجود');
     if (!doc.xml) throw new BadRequestException('لم يُوقّع هذا المستند بعد');
-    const number = doc.invoice ? invoiceNumber(doc.invoice.tripCode, doc.invoice.number) : doc.creditNote ? creditNoteNumber(doc.creditNote.tripCode, doc.creditNote.number) : doc.uuid;
-    return { fileName: `${number}.xml`, xml: doc.xml };
+    return { fileName: `${this.documentNumber(doc) ?? doc.uuid}.xml`, xml: doc.xml };
+  }
+
+  /** The printed number of whichever document a row belongs to. */
+  private documentNumber(row: { invoice?: Numbered | null; creditNote?: Numbered | null; debitNote?: Numbered | null }) {
+    if (row.invoice) return invoiceNumber(row.invoice.tripCode, row.invoice.number);
+    if (row.creditNote) return creditNoteNumber(row.creditNote.tripCode, row.creditNote.number);
+    if (row.debitNote) return debitNoteNumber(row.debitNote.tripCode, row.debitNote.number);
+    return null;
   }
 
   /** ZATCA state per invoice for the register, or an empty map when phase 2 has never been used. */
@@ -736,5 +792,11 @@ export class ZatcaService {
     if (creditNoteIds.length === 0) return new Map<string, ZatcaStatus>();
     const rows = await this.prisma.zatcaDocument.findMany({ where: { creditNoteId: { in: creditNoteIds } }, select: { creditNoteId: true, status: true } });
     return new Map(rows.map((row) => [row.creditNoteId!, row.status]));
+  }
+
+  async statusByDebitNote(debitNoteIds: string[]) {
+    if (debitNoteIds.length === 0) return new Map<string, ZatcaStatus>();
+    const rows = await this.prisma.zatcaDocument.findMany({ where: { debitNoteId: { in: debitNoteIds } }, select: { debitNoteId: true, status: true } });
+    return new Map(rows.map((row) => [row.debitNoteId!, row.status]));
   }
 }

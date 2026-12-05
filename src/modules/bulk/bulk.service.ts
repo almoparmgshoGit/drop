@@ -234,7 +234,7 @@ export class BulkService {
             payment: { select: { status: true } },
             invoice: { select: { id: true } },
             compensation: { select: { id: true } },
-            _count: { select: { paymentTransactions: true, cashMovements: true, collections: true, creditNotes: true, loyaltyTransactions: true } },
+            _count: { select: { paymentTransactions: true, cashMovements: true, collections: true, creditNotes: true, debitNotes: true, loyaltyTransactions: true } },
           },
         });
         return bookings.map((booking) => {
@@ -245,7 +245,7 @@ export class BulkService {
           if (c.paymentTransactions || c.cashMovements || c.collections || (booking.payment && booking.payment.status !== 'PENDING' && booking.payment.status !== 'FAILED')) {
             blockers.push({ key: 'payments', label: 'عليه مدفوعات أو حركات صندوق', href });
           }
-          if (booking.invoice || c.creditNotes) blockers.push({ key: 'invoice', label: 'صدرت له فاتورة ضريبية', href });
+          if (booking.invoice || c.creditNotes || c.debitNotes) blockers.push({ key: 'invoice', label: 'صدرت له فاتورة ضريبية', href });
           if (c.loyaltyTransactions || booking.compensation) blockers.push({ key: 'loyalty', label: 'عليه نقاط ولاء أو تعويض', href });
           return { id: booking.id, name: `${booking.bookingReference}${booking.user?.name ? ` · ${booking.user.name}` : ''}`, hidden: booking.appHidden, blockers };
         });

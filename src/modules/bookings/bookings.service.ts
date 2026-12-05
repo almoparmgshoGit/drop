@@ -128,7 +128,7 @@ const BOOKING_INCLUDE = {
   },
 } satisfies Prisma.BookingInclude;
 
-const CUSTOMER_UPDATE_ACTIONS = ['SEAT_CHANGED', 'BOARDING_POINT_CHANGED', 'ROOM_ASSIGNED', 'ROOM_UNASSIGNED', 'BOARDED', 'RETURN_BOARDED', 'PASSENGER_UPDATED', 'CANCELLATION_REJECTED', 'CANCELLED', 'CREW_NOTICE', 'COMPENSATED'];
+const CUSTOMER_UPDATE_ACTIONS = ['SEAT_CHANGED', 'BOARDING_POINT_CHANGED', 'ROOM_ASSIGNED', 'ROOM_UNASSIGNED', 'BOARDED', 'RETURN_BOARDED', 'PASSENGER_UPDATED', 'PASSENGERS_ADDED', 'CANCELLATION_REJECTED', 'CANCELLED', 'CREW_NOTICE', 'COMPENSATED'];
 
 /** Wording the customer sees; reasons, staff names and addresses in the event are deliberately left out. */
 function describeForCustomer(action: string, before: any, after: any): string | null {
@@ -149,6 +149,8 @@ function describeForCustomer(action: string, before: any, after: any): string | 
       return `تم تسجيل صعود ${after.passenger} في طريق العودة`;
     case 'PASSENGER_UPDATED':
       return before.fullName !== after.fullName || before.phone !== after.phone ? `تم تحديث بيانات المسافر ${after.fullName}` : null;
+    case 'PASSENGERS_ADDED':
+      return `تمت إضافة ${(after.passengers ?? []).map((p: { name: string }) => p.name).join('، ')} إلى الحجز`;
     case 'CANCELLATION_REJECTED':
       return 'تعذر قبول طلب الإلغاء، وحجزك ما زال مؤكدًا';
     case 'CANCELLED':

@@ -31,6 +31,20 @@ export class InvoicesController {
     return this.invoices.printableCreditNote(req.user, id);
   }
 
+  @Get('debit-notes')
+  @RequirePermission('invoices.view')
+  @ApiOperation({ summary: 'Debit notes issued in a period, each against its original invoice' })
+  debitNotes(@Req() req, @Query() query: InvoicesQuery) {
+    return this.invoices.debitNotes(req.user, query);
+  }
+
+  @Get('debit-notes/:id')
+  @RequirePermission('invoices.view')
+  @ApiOperation({ summary: 'Everything needed to print one debit note' })
+  printableDebitNote(@Req() req, @Param('id') id: string) {
+    return this.invoices.printableDebitNote(req.user, id);
+  }
+
   @Get('tax-report')
   @RequirePermission('tax.view')
   @ApiOperation({ summary: 'VAT return figures for the whole company, by month or quarter' })

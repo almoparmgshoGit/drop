@@ -10,6 +10,6 @@ import { TicketListService } from './ticket-list.service';
   imports: [RoomCardsModule],
   controllers: [BookingsController, BookingsAdminController],
   providers: [BookingsService, BookingsAdminService, TicketListService],
-  exports: [BookingsService],
+  exports: [BookingsService, BookingsAdminService],
 })
 export class BookingsModule {}

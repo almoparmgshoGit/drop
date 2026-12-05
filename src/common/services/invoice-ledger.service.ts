@@ -63,14 +63,19 @@ export class InvoiceLedgerService {
     if (input.amount <= 0) return null;
     const invoice = await tx.invoice.findUnique({ where: { bookingId: input.bookingId } });
     if (!invoice) return null;
-    const notes = await tx.creditNote.findMany({ where: { invoiceId: invoice.id }, select: { total: true, vat: true } });
+    const [notes, debits] = await Promise.all([
+      tx.creditNote.findMany({ where: { invoiceId: invoice.id }, select: { total: true, vat: true } }),
+      tx.debitNote.findMany({ where: { invoiceId: invoice.id }, select: { total: true, vat: true } }),
+    ]);
     const creditedTotal = notes.reduce((sum, note) => sum + halalas(note.total), 0);
     const creditedVat = notes.reduce((sum, note) => sum + halalas(note.vat), 0);
-    const invoiceTotal = halalas(invoice.total);
+    // Debit notes raised what the booking owes since the invoice, so they can be reversed too.
+    const invoiceTotal = halalas(invoice.total) + debits.reduce((sum, note) => sum + halalas(note.total), 0);
+    const invoiceVat = halalas(invoice.vat) + debits.reduce((sum, note) => sum + halalas(note.vat), 0);
     const amount = Math.min(input.amount, invoiceTotal - creditedTotal);
     if (amount <= 0) return null;
 
-    const vat = Math.round((halalas(invoice.vat) * (creditedTotal + amount)) / invoiceTotal) - creditedVat;
+    const vat = Math.round((invoiceVat * (creditedTotal + amount)) / invoiceTotal) - creditedVat;
     return tx.creditNote.create({
       data: {
         invoiceId: invoice.id,
@@ -79,6 +84,29 @@ export class InvoiceLedgerService {
         total: amount / 100,
         taxable: (amount - vat) / 100,
         vat: vat / 100,
+        reason: input.reason ?? null,
+        createdById: input.actorId ?? null,
+      },
+    });
+  }
+
+  /**
+   * Adds to an invoice already issued, for what a booking grew by (travellers added to it): the invoice itself never changes.
+   * `vat` is the VAT inside `amount`, worked out at the rate the booking was priced on. A booking with no invoice yet needs
+   * no note: its invoice, when issued, carries the new total.
+   */
+  async debit(tx: Db, input: { bookingId: string; amount: number; vat: number; reason?: string | null; actorId?: string | null }) {
+    if (input.amount <= 0) return null;
+    const invoice = await tx.invoice.findUnique({ where: { bookingId: input.bookingId } });
+    if (!invoice) return null;
+    return tx.debitNote.create({
+      data: {
+        invoiceId: invoice.id,
+        bookingId: input.bookingId,
+        tripCode: invoice.tripCode,
+        total: input.amount / 100,
+        taxable: (input.amount - input.vat) / 100,
+        vat: input.vat / 100,
         reason: input.reason ?? null,
         createdById: input.actorId ?? null,
       },

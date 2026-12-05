@@ -170,7 +170,7 @@ const GROUP_KEYS = RESET_GROUPS.map((group) => group.key);
 export const CONFIRMATION_WORD = 'تصفير';
 
 /** Issued tax documents (and their signed ZATCA copies), kept forever once the system is live. */
-const TAX_RECORD_TABLES = new Set(['Invoice', 'CreditNote', 'ZatcaDocument']);
+const TAX_RECORD_TABLES = new Set(['Invoice', 'CreditNote', 'DebitNote', 'ZatcaDocument']);
 
 /** Deleting these would break the system itself, so a reset refuses to reach them. User rows go only through a root that filters them. */
 const PROTECTED_TABLES = new Set(['_prisma_migrations', 'Setting', 'User', 'Rank', 'JobType', 'LeaveType', 'AccountCategory', 'NotificationTemplate', 'WhatsAppTemplate', 'StationAlertRule']);
@@ -178,7 +178,7 @@ const PROTECTED_TABLES = new Set(['_prisma_migrations', 'Setting', 'User', 'Rank
 const TABLE_LABELS: Record<string, string> = {
   Booking: 'الحجوزات', BookingPassenger: 'ركاب الحجوزات', Ticket: 'التذاكر', Payment: 'المدفوعات', PaymentTransaction: 'عمليات الدفع',
   BookingEvent: 'سجل الحجوزات', BookingCollection: 'التحصيلات', BookingNumberCounter: 'عداد أرقام الحجوزات', Invoice: 'الفواتير',
-  CreditNote: 'الإشعارات الدائنة', ZatcaDocument: 'مستندات الفوترة الإلكترونية', TicketCompensation: 'التعويضات', TripRating: 'تقييمات الرحلات',
+  CreditNote: 'الإشعارات الدائنة', DebitNote: 'الإشعارات المدينة', ZatcaDocument: 'مستندات الفوترة الإلكترونية', TicketCompensation: 'التعويضات', TripRating: 'تقييمات الرحلات',
   WaitlistEntry: 'قوائم الانتظار', Trip: 'الرحلات', TripImage: 'صور الرحلات', TripService: 'خدمات الرحلات', Seat: 'المقاعد',
   BoardingPoint: 'نقاط الصعود', ItineraryStop: 'محطات المسار', TripDriver: 'سائقو الرحلات', TripSupervisor: 'مشرفو الرحلات',
   TripVisit: 'المزارات', Accommodation: 'السكن', TripBusCost: 'تكاليف الحافلات', TripLocation: 'سجل التتبع', TripStatusUpdate: 'تحديثات الحالة',
@@ -380,13 +380,13 @@ export class SystemResetService {
     };
   }
 
-  /** On the live server, a reset that would reach issued invoices or credit notes is refused: they are never deleted. */
+  /** On the live server, a reset that would reach issued invoices, credit or debit notes is refused: they are never deleted. */
   private async keptTaxRecords(plan: Plan, counted?: { table: string }[]) {
     if (taxRecordsDeletable()) return null;
     const tables = counted ?? (await this.counts(plan));
     const touched = tables.filter((row) => TAX_RECORD_TABLES.has(row.table));
     return touched.length
-      ? `لا يمكن التصفير: سيحذف ${touched.map((row) => TABLE_LABELS[row.table]).join(' و')}، والفواتير الضريبية وإشعارات الدائن لا تُحذف من النظام حفاظًا على الأثر المحاسبي. اختر أقسامًا لا تشملها.`
+      ? `لا يمكن التصفير: سيحذف ${touched.map((row) => TABLE_LABELS[row.table]).join(' و')}، والفواتير الضريبية وإشعارات الدائن والمدين لا تُحذف من النظام حفاظًا على الأثر المحاسبي. اختر أقسامًا لا تشملها.`
       : null;
   }
 

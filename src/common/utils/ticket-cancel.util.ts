@@ -30,6 +30,7 @@ export async function ticketCancelFigures(db: Db, bookingId: string) {
     select: {
       totalPrice: true,
       invoice: { select: { total: true } },
+      debitNotes: { select: { total: true } },
       payment: { select: { amount: true, walletAmount: true, status: true } },
       collections: { select: { amount: true } },
       compensation: { select: { amount: true } },
@@ -44,7 +45,10 @@ export async function ticketCancelFigures(db: Db, bookingId: string) {
   // What was already paid out as compensation is not paid out a second time as a refund.
   const pool = Math.max(0, received + wallet - halalas(booking.compensation?.amount ?? 0) - taken);
   // The invoice keeps the price the booking was sold at; before one exists no ticket was cancelled, so the price is unchanged.
-  const price = Math.round(halalas(booking.invoice?.total ?? booking.totalPrice) / Math.max(1, all));
+  // Travellers added after the invoice were priced on debit notes, so those count towards what the booking was sold at.
+  const debited = booking.debitNotes.reduce((sum, note) => sum + halalas(note.total), 0);
+  const sold = booking.invoice ? halalas(booking.invoice.total) + debited : halalas(booking.totalPrice);
+  const price = Math.round(sold / Math.max(1, all));
   const paidShare = active <= 1 ? pool : Math.min(price, Math.floor(pool / Math.max(1, active)));
   const debtCut = isPaid ? 0 : Math.min(remaining, Math.max(0, price - paidShare));
   return { all, active, price, paidShare, debtCut, received, taken };

@@ -17,6 +17,7 @@ const pad = (value: number) => String(value).padStart(4, '0');
 
 export const invoiceNumber = (tripCode: string, number: number) => `INV-${tripCode}-${pad(number)}`;
 export const creditNoteNumber = (tripCode: string, number: number) => `CN-${tripCode}-${pad(number)}`;
+export const debitNoteNumber = (tripCode: string, number: number) => `DN-${tripCode}-${pad(number)}`;
 
 /** VAT inside a tax-inclusive amount, in halalas. */
 export const vatInside = (grossHalalas: number, rate: number) => Math.round((grossHalalas * rate) / (100 + rate));
