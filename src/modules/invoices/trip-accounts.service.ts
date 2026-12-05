@@ -323,7 +323,7 @@ export class TripAccountsService {
   ) {}
 
   async list(query: TripAccountsQuery) {
-    const view = query.view ?? 'week';
+    const view = query.view ?? 'trip';
     const date = query.date ?? riyadhDate(new Date());
     const range = view === 'trip' ? null : view === 'month' && query.from && query.to ? daysRange(query.from, query.to) : viewRange(view, date);
 

@@ -381,6 +381,12 @@ export class ManifestsService {
       (['cash', 'network', 'transfer', 'wallet', 'total'] as const).forEach((key) => { tally[key] += toHalalas(row[key]); });
       places.set(row.place, tally);
     }
+    const collectors = new Map<string, { name: string; cash: number; network: number; transfer: number; wallet: number; total: number }>();
+    for (const row of inventories.flatMap((inv) => inv.collectors)) {
+      const tally = collectors.get(row.name) ?? { name: row.name, cash: 0, network: 0, transfer: 0, wallet: 0, total: 0 };
+      (['cash', 'network', 'transfer', 'wallet', 'total'] as const).forEach((key) => { tally[key] += toHalalas(row[key]); });
+      collectors.set(row.name, tally);
+    }
     return {
       journeyCode: journeyCodeOf(outbound),
       origin: outbound.origin,
@@ -396,6 +402,7 @@ export class ManifestsService {
         ...inventories[index],
       })),
       places: [...places.values()].map((p) => ({ place: p.place, cash: toSar(p.cash), network: toSar(p.network), transfer: toSar(p.transfer), wallet: toSar(p.wallet), total: toSar(p.total) })),
+      collectors: [...collectors.values()].map((c) => ({ name: c.name, cash: toSar(c.cash), network: toSar(c.network), transfer: toSar(c.transfer), wallet: toSar(c.wallet), total: toSar(c.total) })),
       totals: {
         passengers: inventories.reduce((total, inv) => total + inv.totals.passengers, 0),
         cash: sum((t) => t.cash),
@@ -432,8 +439,9 @@ export class ManifestsService {
             refundAmount: true,
             externalRefunded: true,
             payment: { select: { amount: true, walletAmount: true, status: true, method: true } },
-            collections: { select: { amount: true, method: true } },
+            collections: { select: { amount: true, method: true, createdByName: true } },
             cashMovements: { where: { type: 'BOOKING_REFUND' }, select: { amount: true } },
+            createdByName: true,
             roomChoice: true,
             kind: true,
             packageId: true,
@@ -450,6 +458,14 @@ export class ManifestsService {
 
     const totals = { cash: 0, network: 0, transfer: 0, wallet: 0, retained: 0 };
     const places = new Map<string, { place: string; cash: number; network: number; transfer: number; wallet: number }>();
+    // جرد المحصِّلين: who took each amount from the customer, read from the collection itself, not where the booking was made.
+    const collectors = new Map<string, { name: string; cash: number; network: number; transfer: number; wallet: number }>();
+    const collect = (name: string, channel: PaymentChannel | 'wallet', amount: number) => {
+      if (!amount) return;
+      const tally = collectors.get(name) ?? { name, cash: 0, network: 0, transfer: 0, wallet: 0 };
+      tally[channel] += amount;
+      collectors.set(name, tally);
+    };
     const rows: unknown[] = [];
 
     for (const booking of trip.bookings) {
@@ -477,6 +493,14 @@ export class ManifestsService {
       const walletShares = allocate(wallet, weights);
       const place = booking.branch?.name ?? SOURCE_LABELS[booking.source] ?? 'غير محدد';
       const tally = places.get(place) ?? { place, cash: 0, network: 0, transfer: 0, wallet: 0 };
+      // Staff collections name their collector; an app payment and the wallet go to whoever made the booking, else the app.
+      const booker = booking.createdByName ?? SOURCE_LABELS[booking.source] ?? 'غير محدد';
+      if (booking.collections.length > 0) {
+        booking.collections.forEach((row) => collect(row.createdByName ?? booker, CHANNEL_BY_COLLECTION[row.method], toHalalas(row.amount)));
+      } else {
+        (['cash', 'network', 'transfer'] as const).forEach((channel) => collect(booker, channel, byChannel[channel]));
+      }
+      collect(booker, 'wallet', wallet);
 
       booking.passengers.forEach((passenger, idx) => {
         totals.cash += cashShares[idx];
@@ -520,6 +544,14 @@ export class ManifestsService {
         transfer: toSar(p.transfer),
         wallet: toSar(p.wallet),
         total: toSar(p.cash + p.network + p.transfer + p.wallet),
+      })),
+      collectors: [...collectors.values()].map((c) => ({
+        name: c.name,
+        cash: toSar(c.cash),
+        network: toSar(c.network),
+        transfer: toSar(c.transfer),
+        wallet: toSar(c.wallet),
+        total: toSar(c.cash + c.network + c.transfer + c.wallet),
       })),
       totals: {
         passengers: rows.length,
