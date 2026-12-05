@@ -242,7 +242,9 @@ class TrackingService {
    */
   async live() {
     const now = Date.now();
-    const limits = await this.appSettings.numbers('trackingOpensBeforeHours', 'trackingClosesAfterHours', 'supervisorAppCheckBeforeMinutes', 'gpsDeviceStaleMinutes');
+    const settings = await this.appSettings.numbers('panelTrackingOpensBeforeHours', 'panelTrackingClosesAfterHours', 'supervisorAppCheckBeforeMinutes', 'gpsDeviceStaleMinutes');
+    // The panel's own window: how long before departure a trip joins this map and how long after arrival it stays.
+    const limits = { ...settings, trackingOpensBeforeHours: settings.panelTrackingOpensBeforeHours, trackingClosesAfterHours: settings.panelTrackingClosesAfterHours };
     const today = riyadhDay(now);
     const [trips, waiting, arrived, unsupervised, crewAlerts] = await Promise.all([
       this.liveTrips(now, limits),

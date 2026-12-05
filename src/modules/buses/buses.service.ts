@@ -5,7 +5,8 @@ import { AppSettingsService } from '../../common/services/app-settings.service';
 import { applyBusServices } from '../../common/utils/bus-services.util';
 import { fillContractRent } from '../../common/utils/contract-rent.util';
 import { BUS_SEAT_COUNT, seatLayoutFor, seatLimitsFor } from '../../common/utils/bus-layout.util';
-import { assertSinglesFitRange, assertValidSinglesRange, singlesRangeFor } from '../../common/utils/singles-seats.util';
+import { SinglesRange, assertSinglesFitRange, assertValidSinglesRange } from '../../common/utils/singles-seats.util';
+import { BusSeatsRow, VehicleType, resolveBusSingles } from '../../common/utils/vehicle-types.util';
 import { applySeatLayout } from '../../common/utils/trip-seats.util';
 import { PublicService, SERVICE_SELECT } from '../../common/utils/services.util';
 import { GALLERY_SELECT, galleryRows } from '../../common/utils/gallery.util';
@@ -23,8 +24,11 @@ interface BusInput {
   status?: BusStatus;
   kind?: VehicleKind;
   seatCount?: number;
-  singlesFromSeat?: number;
-  singlesToSeat?: number;
+  /** null unlinks the vehicle from its type. */
+  vehicleTypeId?: string | null;
+  /** Both null leave the range to the vehicle's type, or the settings. */
+  singlesFromSeat?: number | null;
+  singlesToSeat?: number | null;
   soloTravelerPolicy?: SoloTravelerPolicy;
   fixedDriverId?: string | null;
 }
@@ -95,11 +99,42 @@ export const splitOpenTrips = <T extends { tripCode: string; departureTime: Date
   };
 };
 
+/** A vehicle's own singles range: both ends, or neither so it follows its type. */
+function ownRange(from: number | null | undefined, to: number | null | undefined, seatCount: number): SinglesRange | null {
+  if (from == null && to == null) return null;
+  if (from == null || to == null) throw new BadRequestException('أدخل بداية مقاعد الأفراد ونهايتها، أو اتركهما فارغين ليتبعا نوع المركبة');
+  const range = { from, to };
+  assertValidSinglesRange(range, seatCount);
+  return range;
+}
+
 export const openTripsWhere = (now = new Date()): Prisma.TripWhereInput => ({ tripStatus: { in: ['DRAFT', 'PUBLISHED'] }, arrivalTime: { gt: now } });
 
 @Injectable()
 export class BusesService {
   constructor(private prisma: PrismaService, private appSettings: AppSettingsService) {}
+
+  /** The seat rules each vehicle ends up with, and the type it is linked to, for the list and the form. */
+  private async withSeatRules<T extends BusSeatsRow>(buses: T[]) {
+    const [types, settings] = await Promise.all([this.appSettings.vehicleTypes(), this.appSettings.defaultSinglesRange()]);
+    return buses.map((bus) => {
+      const { range, source } = resolveBusSingles(bus, types, settings);
+      const type = bus.vehicleTypeId ? types.find((row) => row.id === bus.vehicleTypeId) : undefined;
+      return {
+        ...bus,
+        singles: range,
+        singlesSource: source,
+        vehicleType: type ? { id: type.id, name: type.name, singlesOverflowPercent: type.singlesOverflowPercent ?? null } : null,
+      };
+    });
+  }
+
+  /** The type a save links to: kind and seats come from it, and a vehicle whose seats differ cannot take it. */
+  private async linkedType(id: string): Promise<VehicleType> {
+    const type = (await this.appSettings.vehicleTypes()).find((row) => row.id === id);
+    if (!type) throw new BadRequestException('نوع المركبة غير موجود في الإعدادات');
+    return type;
+  }
 
   async getAllBuses() {
     const buses = await this.prisma.bus.findMany({
@@ -113,7 +148,7 @@ export class BusesService {
       },
       orderBy: { createdAt: 'desc' },
     });
-    return buses.map(({ trips, _count, ...bus }) => ({ ...withServices(bus), tripCount: _count.trips, ...splitOpenTrips(trips) }));
+    return this.withSeatRules(buses.map(({ trips, _count, ...bus }) => ({ ...withServices(bus), tripCount: _count.trips, ...splitOpenTrips(trips) })));
   }
 
   async getBusById(id: string) {
@@ -128,7 +163,7 @@ export class BusesService {
       },
     });
     if (!bus) throw new NotFoundException('Bus not found');
-    return withServices(bus);
+    return (await this.withSeatRules([withServices(bus)]))[0];
   }
 
   /** The office's name replaces the free-text company, so the two can never disagree. */
@@ -147,11 +182,11 @@ export class BusesService {
       throw new ConflictException(`Bus with plate number ${dto.plateNumber} already exists`);
     }
 
-    const kind = dto.kind ?? 'BUS';
-    const seatCount = vehicleCapacity(kind, dto.seatCount);
-    const defaults = singlesRangeFor(await this.appSettings.singlesRange(null), seatCount);
-    const singles = { from: dto.singlesFromSeat ?? defaults.from, to: dto.singlesToSeat ?? defaults.to };
-    assertValidSinglesRange(singles, seatCount);
+    const type = dto.vehicleTypeId ? await this.linkedType(dto.vehicleTypeId) : null;
+    const kind = type?.kind ?? dto.kind ?? 'BUS';
+    const seatCount = type ? type.seatCount : vehicleCapacity(kind, dto.seatCount);
+    // Left empty, the vehicle follows its type's range, or the settings' drawn to its size.
+    const singles = ownRange(dto.singlesFromSeat, dto.singlesToSeat, seatCount);
     const serviceIds = await this.knownServices(dto.serviceIds);
     const gallery = galleryOf(dto) ?? [];
     const company = dto.officeId ? await this.companyOf(dto.officeId) : dto.company || 'دروب الهجرة للنقل';
@@ -160,8 +195,9 @@ export class BusesService {
         data: {
           kind,
           seatCount,
-          singlesFromSeat: singles.from,
-          singlesToSeat: singles.to,
+          vehicleTypeId: type?.id ?? null,
+          singlesFromSeat: singles?.from ?? null,
+          singlesToSeat: singles?.to ?? null,
           soloTravelerPolicy: dto.soloTravelerPolicy,
           plateNumber: dto.plateNumber,
           model: dto.model,
@@ -195,13 +231,31 @@ export class BusesService {
 
   async updateBus(id: string, dto: BusInput) {
     const bus = await this.getBusById(id);
-    const kind = dto.kind ?? bus.kind;
-    const seatCount = vehicleCapacity(kind, dto.seatCount ?? (kind === bus.kind ? bus.seatCount : undefined));
+    const vehicleTypeId = dto.vehicleTypeId === undefined ? bus.vehicleTypeId : dto.vehicleTypeId || null;
+    const type = vehicleTypeId ? await this.linkedType(vehicleTypeId) : null;
+    let kind = dto.kind ?? bus.kind;
+    let seatCount = vehicleCapacity(kind, dto.seatCount ?? (kind === bus.kind ? bus.seatCount : undefined));
+    if (type) {
+      // Kind and seats follow the type; asking for other seats while keeping it is a mistake, not a choice.
+      if (dto.vehicleTypeId === undefined && (kind !== type.kind || seatCount !== type.seatCount)) {
+        throw new BadRequestException(`المركبة من نوع «${type.name}» (${type.seatCount} مقعدًا): غيّر النوع أو احذفه لتغيير المقاعد`);
+      }
+      kind = type.kind;
+      seatCount = type.seatCount;
+    }
     const capacityChanges = kind !== bus.kind || seatCount !== bus.seatCount;
-    const singles = { from: dto.singlesFromSeat ?? bus.singlesFromSeat, to: dto.singlesToSeat ?? bus.singlesToSeat };
-    assertValidSinglesRange(singles, seatCount);
-    if (singles.from !== bus.singlesFromSeat || singles.to !== bus.singlesToSeat) {
-      await assertSinglesFitRange(this.prisma, { busId: id, ...openTripsWhere() }, singles);
+    const keepsOwn = dto.singlesFromSeat === undefined && dto.singlesToSeat === undefined;
+    const singles = keepsOwn
+      ? bus.singlesFromSeat != null && bus.singlesToSeat != null
+        ? ownRange(bus.singlesFromSeat, bus.singlesToSeat, seatCount)
+        : null
+      : ownRange(dto.singlesFromSeat, dto.singlesToSeat, seatCount);
+    const before = bus.singles;
+    const after = (
+      await this.appSettings.busSingles({ seatCount, vehicleTypeId: type?.id ?? null, singlesFromSeat: singles?.from ?? null, singlesToSeat: singles?.to ?? null })
+    ).range;
+    if (after.from !== before.from || after.to !== before.to) {
+      await assertSinglesFitRange(this.prisma, { busId: id, ...openTripsWhere() }, after);
     }
     const officeId = dto.officeId === undefined ? undefined : dto.officeId || null;
     const officeChanges = officeId !== undefined && officeId !== bus.officeId;
@@ -246,8 +300,9 @@ export class BusesService {
           company,
           officeId,
           status: dto.status,
-          singlesFromSeat: singles.from,
-          singlesToSeat: singles.to,
+          vehicleTypeId: type?.id ?? null,
+          singlesFromSeat: singles?.from ?? null,
+          singlesToSeat: singles?.to ?? null,
           soloTravelerPolicy: dto.soloTravelerPolicy,
         },
         select: { id: true },

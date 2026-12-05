@@ -36,7 +36,7 @@ import { holdLinkedSeats, lockTripsWithLinked, releaseLinkedHolds, returnRideOf,
 import { familyRooms } from '../../common/utils/family-room.util';
 import { boardingOfBookings } from '../../common/utils/ticket-boarding.util';
 import { tripDayWindow } from '../../common/utils/trip-day.util';
-import { PACKAGE_MAX_PERSONS, PACKAGE_PRICE_SELECT, packageGroupTotal, packagePriceTiers, soldAs } from '../../common/utils/package-price.util';
+import { PACKAGE_MAX_PERSONS, PACKAGE_PRICE_SELECT, departuresWith, isOnPackage, packageGroupTotal, packagePriceTiers, soldAs } from '../../common/utils/package-price.util';
 import { BookingLegDto, CreateBookingDto, HoldSeatsDto, QuoteDto, ReviewCancellationDto } from './bookings.dto';
 import { PublicService, SERVICE_SELECT, withHotelServices } from '../../common/utils/services.util';
 import { customPackageStay, isHotelPackageId, loadCustomPackage } from '../../common/utils/custom-package.util';
@@ -255,6 +255,7 @@ export class BookingsService {
       | null
       | undefined,
     boardingPointId?: string,
+    afterDeparture = true,
   ) {
     if (!trip) throw new NotFoundException('الرحلة غير موجودة');
     if (trip.tripStatus !== 'PUBLISHED' || !trip.channelApp) throw new BadRequestException('هذه الرحلة غير متاحة للحجز');
@@ -264,7 +265,7 @@ export class BookingsService {
     if (trip.packageId && trip.package?.status !== 'PUBLISHED') throw new BadRequestException('هذه الرحلة غير متاحة للحجز');
     // Once the bus sets off (by the crew's word or the clock), the app sells only from the points ahead of it; a package not at all.
     if (hasSetOff(trip)) {
-      if (trip.packageId) throw new BadRequestException('انطلقت الرحلة ولم يعد الحجز فيها متاحًا من التطبيق');
+      if (trip.packageId || !afterDeparture) throw new BadRequestException('انطلقت الرحلة ولم يعد الحجز فيها متاحًا من التطبيق');
       const open = appOpenPoints(trip);
       if (open.length === 0) throw new BadRequestException('انطلقت الحافلة ولم تبقَ أمامها نقطة تجمع متاحة للحجز');
       if (boardingPointId && !open.some((point) => point.id === boardingPointId)) {
@@ -279,13 +280,15 @@ export class BookingsService {
    * individuals sit in the singles range, and take family seats only once it is full and the bus is booked to the trip's
    * percent (singlesOverflow). With `genders`, the whole booking is being checked, so a booking with a woman in it must be a
    * family one and one of men only an individuals one; leaving it out checks the seats alone, as when one seat is changed or
-   * held before the passenger details.
+   * held before the passenger details. `staff`: an employee booking or moving seats in the panel may seat individuals in
+   * family seats at any time (client rule); the app keeps the section and its overflow percent.
    */
   async assertSeatRules(
     trip: { id: string; tripCode?: string; totalSeats: number; singlesOverflowPercent?: number | null; maxSeatsPerBooking: number; busId: string | null; packageId?: string | null; package?: unknown },
     seats: string[],
     category: BookingCategory = 'FAMILY',
     genders?: (Gender | null)[],
+    staff = false,
   ) {
     if (genders) assertCategoryMatchesGenders(category, genders);
     if (new Set(seats).size !== seats.length) throw new BadRequestException('يوجد مقعد مكرر في الطلب');
@@ -295,7 +298,7 @@ export class BookingsService {
     if (seats.length > trip.maxSeatsPerBooking) {
       throw new BadRequestException(`الحد الأقصى ${trip.maxSeatsPerBooking} مقاعد في الحجز الواحد`);
     }
-    if (category !== 'SINGLES') return;
+    if (category !== 'SINGLES' || staff) return;
     const range = await this.appSettings.singlesRange(trip.busId);
     const outside = seats.filter((seat) => seat && !isSinglesSeat(seat, range));
     if (outside.length === 0) return;
@@ -319,12 +322,13 @@ export class BookingsService {
     const now = new Date();
     const found = await this.prisma.trip.findFirst({
       where: { id: tripId, tripStatus: 'PUBLISHED', channelApp: true, salesClosedAt: null, liveStatus: { in: ['NOT_STARTED', 'ON_ROAD', 'AT_POINT'] } },
-      include: { seats: true, package: { select: { ...PACKAGE_PRICE_SELECT, status: true } }, ...APP_SALES_INCLUDE },
+      include: { seats: true, ...departuresWith({ ...PACKAGE_PRICE_SELECT, status: true }), ...APP_SALES_INCLUDE },
     });
-    if (found && packageId && (found.packageId !== packageId || found.package?.status !== 'PUBLISHED')) throw new NotFoundException('الرحلة ليست من رحلات هذه الباقة');
+    if (found && packageId && found.packageDepartures.find((row) => row.packageId === packageId)?.package.status !== 'PUBLISHED') throw new NotFoundException('الرحلة ليست من رحلات هذه الباقة');
     const trip = found && soldAs(found, packageId);
     // Under way, the seats show while a point ahead of the bus can still be booked; a package's trips only before it sets off.
-    if (!trip || (trip.liveStatus !== 'NOT_STARTED' && (trip.packageId || !appStillSells(trip)))) throw new NotFoundException('الرحلة غير موجودة');
+    const afterDeparture = await this.appSettings.flag('appBookingAfterDeparture');
+    if (!trip || (trip.liveStatus !== 'NOT_STARTED' && (trip.packageId || !appStillSells(trip, now.getTime(), afterDeparture)))) throw new NotFoundException('الرحلة غير موجودة');
     const { range: singles, soloPolicy } = await this.appSettings.seatRules(trip.busId);
     // Singles take family seats once their section is full and the bus is booked to this percent; the app checks the section.
     const overflow = singlesOverflow(trip.seats, singles, trip.totalSeats, await this.appSettings.singlesOverflowPercent(trip), [], now);
@@ -366,12 +370,13 @@ export class BookingsService {
     const seats = normalizeSeats(dto.seats);
     await this.appSettings.assertBookingsOpen();
     const holdMinutes = await this.appSettings.number('holdMinutes');
+    const afterDeparture = await this.appSettings.flag('appBookingAfterDeparture');
     return this.prisma.$transaction(async (tx) => {
       // Holds touch both directions, so opposite requests would otherwise deadlock on each other's seats.
       await lockTripsWithLinked(tx, [dto.tripId]);
-      const found = await tx.trip.findUnique({ where: { id: dto.tripId }, include: { package: { select: { status: true } }, ...APP_SALES_INCLUDE } });
+      const found = await tx.trip.findUnique({ where: { id: dto.tripId }, include: { ...departuresWith({ status: true }), ...APP_SALES_INCLUDE } });
       const trip = found && soldAs(found, dto.packageId);
-      this.assertBookable(trip);
+      this.assertBookable(trip, undefined, afterDeparture);
       await this.assertSeatRules(trip, seats, dto.category);
 
       const now = new Date();
@@ -427,7 +432,7 @@ export class BookingsService {
     const found = await db.trip.findMany({
       where: { id: { in: tripIds } },
       include: {
-        package: { select: { ...PACKAGE_PRICE_SELECT, status: true } },
+        ...departuresWith({ ...PACKAGE_PRICE_SELECT, status: true }),
         accommodations: { select: { nights: true } },
         ...APP_SALES_INCLUDE,
         // The customer reads about the place and picks a room type; room counts and numbers stay with staff.
@@ -441,7 +446,8 @@ export class BookingsService {
     });
     // A trip on a fixed package is sold as the package only when the booking is for that package (from the packages tab);
     // otherwise it is an ordinary trip, at its own type and price, as if it were on no package.
-    if (dto.packageId && found.find((trip) => trip.id === dto.legs[0].tripId)?.packageId !== dto.packageId) {
+    const outboundFound = found.find((trip) => trip.id === dto.legs[0].tripId);
+    if (dto.packageId && !(outboundFound && isOnPackage(outboundFound, dto.packageId))) {
       throw new BadRequestException('الرحلة ليست من رحلات هذه الباقة');
     }
     const trips = found.map((trip) => soldAs(trip, dto.packageId));
@@ -454,9 +460,10 @@ export class BookingsService {
     if (dto.returnOnly && (dto.legs.length !== 1 || !dto.transportOnly || customPackage)) {
       throw new BadRequestException('العودة فقط تُحجز لرحلة واحدة');
     }
+    const afterDeparture = await this.appSettings.flag('appBookingAfterDeparture');
     const seated = dto.legs.map((leg) => {
       const trip = trips.find((t) => t.id === leg.tripId);
-      this.assertBookable(trip, leg.boardingPointId);
+      this.assertBookable(trip, leg.boardingPointId, afterDeparture);
       return { leg, trip, seats: normalizeSeats(leg.seats) };
     });
     // Leaving out the stay of a package the customer builds leaves its two trips, priced as plain transport like any other.

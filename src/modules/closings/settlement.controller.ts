@@ -4,11 +4,13 @@ import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
 import { RequirePermission } from '../../common/decorators/auth.decorators';
 import { MAX_INVOICE_BYTES, MAX_INVOICES, UploadedInvoice } from '../cash/cash.service';
+import { BranchStatementService } from './branch-statement.service';
 import { FinancialIndicatorsService } from './financial-indicators.service';
 import { FixedExpensesService } from './fixed-expenses.service';
 import { RemittancesService } from './remittances.service';
 import {
   ApproveSettlementDto,
+  BranchStatementQuery,
   ConfirmRemittanceDto,
   CreateRemittanceDto,
   FinancialIndicatorsQuery,
@@ -250,5 +252,28 @@ export class FixedExpensesController {
   @UseInterceptors(FilesInterceptor('contract', MAX_INVOICES, { limits: { fileSize: MAX_INVOICE_BYTES } }))
   attach(@Req() req, @Param('id') id: string, @UploadedFiles() files?: UploadedInvoice[]) {
     return this.fixed.attach(req.user, id, files);
+  }
+}
+
+/** كشف حساب المكاتب: one branch's collections, drawers, remittances, expenses and profit over a period. */
+@ApiTags('Settlement')
+@Controller('branch-statement')
+@ApiBearerAuth()
+export class BranchStatementController {
+  constructor(private statements: BranchStatementService) {}
+
+  @Get('branches')
+  @RequirePermission('closings.view', 'performance.view', 'owner.confirm', 'cash.all_branches')
+  @ApiOperation({ summary: 'The branches the user may open a statement for' })
+  branches(@Req() req) {
+    return this.statements.branches(req.user);
+  }
+
+  @Get()
+  @RequirePermission('closings.view', 'performance.view', 'owner.confirm', 'cash.all_branches')
+  @Throttle({ default: { limit: 30, ttl: 60_000 } })
+  @ApiOperation({ summary: "A branch's account statement for a period: cash in and out, remittances, expenses, trips' profit and net" })
+  statement(@Req() req, @Query() query: BranchStatementQuery) {
+    return this.statements.statement(req.user, query.branchId, query.from, query.to);
   }
 }

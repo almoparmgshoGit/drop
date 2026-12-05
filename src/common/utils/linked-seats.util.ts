@@ -203,17 +203,24 @@ export async function bookedOnTrips(db: Pick<Prisma.TransactionClient, 'booking'
  * How many passengers each trip's manifest lists, counted the manifest's way: its own bookings holding a seat, and on an
  * opened reverse of a round trip also the outbound's passengers riding back on it. totalSeats - availableSeats can be more,
  * because a seat sold on the linked trip is closed here too without anyone of this trip sitting in it.
+ * With them, how many bookings those passengers came on: one booking can carry several passengers.
  */
 export async function manifestSeatsByTrip(
   db: Pick<Prisma.TransactionClient, 'booking'>,
   trips: { id: string; tripStatus: string; reverseOfTripId: string | null; reverseOf?: { direction: string } | null }[],
 ) {
   const seats = new Map<string, number>(trips.map((trip) => [trip.id, 0]));
+  const bookings = new Map<string, number>(trips.map((trip) => [trip.id, 0]));
+  const add = (tripId: string, passengers: number) => {
+    if (passengers === 0) return;
+    seats.set(tripId, (seats.get(tripId) ?? 0) + passengers);
+    bookings.set(tripId, (bookings.get(tripId) ?? 0) + 1);
+  };
   const own = await db.booking.findMany({
     where: { tripId: { in: trips.map((trip) => trip.id) }, status: { in: HOLDS_A_SEAT } },
     select: { tripId: true, _count: { select: { passengers: { where: { cancelled: false } } } } },
   });
-  for (const booking of own) seats.set(booking.tripId, (seats.get(booking.tripId) ?? 0) + booking._count.passengers);
+  for (const booking of own) add(booking.tripId, booking._count.passengers);
 
   // The same rule as returningBookingIds, for every opened reverse in one go.
   const reverseOf = new Map(
@@ -226,12 +233,9 @@ export async function manifestSeatsByTrip(
       where: { tripId: { in: [...reverseOf.keys()] }, status: { in: HOLDS_A_SEAT }, AND: [RIDES_BACK] },
       select: { tripId: true, groupReference: true, _count: { select: { passengers: { where: { cancelled: false } } } } },
     });
-    for (const booking of await withoutOtherLeg(db, outbound)) {
-      const reverseId = reverseOf.get(booking.tripId)!;
-      seats.set(reverseId, (seats.get(reverseId) ?? 0) + booking._count.passengers);
-    }
+    for (const booking of await withoutOtherLeg(db, outbound)) add(reverseOf.get(booking.tripId)!, booking._count.passengers);
   }
-  return seats;
+  return { seats, bookings };
 }
 
 /** What the trip's passenger and booking sheets show about its reverse. Null when the trip has none. */

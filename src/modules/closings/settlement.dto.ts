@@ -26,6 +26,19 @@ export class FinancialIndicatorsQuery {
   to: string;
 }
 
+/** One branch's statement for a period of Riyadh days, both included. */
+export class BranchStatementQuery {
+  @IsString()
+  @Length(1, 64)
+  branchId: string;
+
+  @Matches(DATE, { message: 'التاريخ غير صحيح' })
+  from: string;
+
+  @Matches(DATE, { message: 'التاريخ غير صحيح' })
+  to: string;
+}
+
 export class PerformanceQuery extends MonthQuery {
   @IsOptional()
   @IsIn(['MONTH', 'QUARTER', 'YEAR'])

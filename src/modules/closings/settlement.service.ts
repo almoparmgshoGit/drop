@@ -247,6 +247,26 @@ export class SettlementService {
     return { columns: data.columns.map(({ key, name, kind }) => ({ key, name, kind })), rows };
   }
 
+  /** One branch's profit statement for a period, in riyals: the same rows and figures as the monthly settlement's column. */
+  async branchProfit(branchId: string, from: string, to: string) {
+    const data = await this.figures(from, to);
+    const f = data.figures.get(branchId) ?? zero();
+    const value = (key: keyof Figures | 'net') => (key === 'net' ? netOf(f) : f[key]);
+    return {
+      rows: STATEMENT_ROWS.map((row) => ({ key: row.key, label: row.label, emphasis: !!row.emphasis, amount: sar(row.sign * value(row.key)) })).filter(
+        (row) => ['revenue', 'vat', 'tripCosts', 'rent', 'salaries', 'adminShare', 'net'].includes(row.key) || row.amount !== 0,
+      ),
+      revenue: sar(f.revenue),
+      expenses: sar(expensesOf(f)),
+      net: sar(netOf(f)),
+      bookings: f.bookings,
+      passengers: f.passengers,
+      cancellations: f.cancellations,
+      collected: sar(f.collected),
+      remaining: sar(f.remaining),
+    };
+  }
+
   /** Where the period's money went, branch by branch: cash into drawers, cards straight to the bank, remitted, and still waiting. */
   private async cashFlow(columns: Column[], range: { gte: Date; lt: Date }, withWaiting: boolean) {
     const [collections, online, remitted] = await Promise.all([

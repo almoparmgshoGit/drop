@@ -535,7 +535,7 @@ export class BookingsAdminService {
       const passenger = this.findPassenger(booking, passengerId);
       if (passenger.ticket?.isBoarded) throw new ConflictException('لا يمكن تغيير مقعد مسافر صعد إلى الحافلة');
       if (passenger.seatNumber === seatNumber) throw new BadRequestException('هذا هو مقعد المسافر الحالي');
-      await this.bookings.assertSeatRules(booking.trip, [seatNumber], booking.category);
+      await this.bookings.assertSeatRules(booking.trip, [seatNumber], booking.category, undefined, true);
 
       await lockTripsWithLinked(tx, [booking.tripId]);
       // The conditional update is what prevents selling one seat twice.

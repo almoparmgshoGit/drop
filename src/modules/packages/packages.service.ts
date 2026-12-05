@@ -6,7 +6,7 @@ import { seatPricing } from '../../common/utils/dynamic-pricing.util';
 import { assertTripFitsPackage, packageWindowProblem } from '../../common/utils/package-window.util';
 import { RoomAllocationService } from '../../common/services/room-allocation.service';
 import { normalizeRepeat, repeatHitsDay, type PackageRepeatRule } from '../../common/utils/package-repeat.util';
-import { PACKAGE_MAX_PERSONS, PackagePrices, packagePriceTiers } from '../../common/utils/package-price.util';
+import { PACKAGE_MAX_PERSONS, PackagePrices, packagePriceTiers, soldAs } from '../../common/utils/package-price.util';
 import { appTripWhere, bookingTypeWhere, PUBLIC_TRIP_INCLUDE, toPublicTrip } from '../trips/trips.service';
 import { CreatePackageDto, CustomJourneyQuery, CustomPreviewDto, PackageDepartureDto, PackageSearchQuery, UpdatePackageDto } from './packages.controller';
 import {
@@ -46,8 +46,7 @@ const JOURNEY_TRIP_SELECT = {
   totalSeats: true,
   availableSeats: true,
   maxSeatsPerBooking: true,
-  packageId: true,
-  package: { select: { id: true } },
+  packageDepartures: { select: { packageId: true } },
 } satisfies Prisma.TripSelect;
 
 type JourneyTrip = Prisma.TripGetPayload<{ select: typeof JOURNEY_TRIP_SELECT }>;
@@ -99,27 +98,31 @@ const customData = (kind: string, fields: CustomFields) =>
 
 /** A package reaches customers only through a trip they can book, and only with those trips. */
 const publicPackageArgs = (tripWhere: Prisma.TripWhereInput) => ({
-  where: { status: 'PUBLISHED' as const, trips: { some: tripWhere } },
+  where: { status: 'PUBLISHED' as const, departures: { some: { trip: tripWhere } } },
   include: {
     images: true,
     services: { include: { service: true } },
     // Each outbound with the trip back its package price covers, so the app books the two together.
-    trips: { where: tripWhere, orderBy: { departureTime: 'asc' as const }, include: { ...PUBLIC_TRIP_INCLUDE, packageReturn: { include: PUBLIC_TRIP_INCLUDE } } },
+    departures: {
+      where: { trip: tripWhere },
+      orderBy: { trip: { departureTime: 'asc' as const } },
+      include: { trip: { include: PUBLIC_TRIP_INCLUDE }, returnTrip: { include: PUBLIC_TRIP_INCLUDE } },
+    },
   },
 });
 
-const toPublicPackage = <T extends PackagePrices & { trips: object[] }>(pkg: T) => ({
+type PublicTripRow = Parameters<typeof toPublicTrip>[0] & { packageDepartures: { packageId: string; returnTripId: string | null; package: unknown }[] };
+
+/** The package as the packages tab shows it: its trips as this package sells them, each with the trip back its price covers. */
+const toPublicPackage = <T extends PackagePrices & { id: string; departures: { trip: PublicTripRow; returnTrip: PublicTripRow | null }[] }>({ departures, ...pkg }: T) => ({
   ...pkg,
   maxPersons: PACKAGE_MAX_PERSONS,
   priceTiers: packagePriceTiers(pkg),
-  trips: pkg.trips.map((trip) => {
-    const { packageReturn, ...outbound } = trip as typeof trip & { packageReturn?: Parameters<typeof toPublicTrip>[0] | null };
-    return {
-      ...toPublicTrip({ ...outbound, pricePerSeat: Number(pkg.price), packagePriceTiers: packagePriceTiers(pkg) } as Parameters<typeof toPublicTrip>[0]),
-      // Included in the package price: the app shows it and books its seats with the outbound's.
-      packageReturn: packageReturn ? toPublicTrip(packageReturn) : null,
-    };
-  }),
+  trips: departures.map(({ trip, returnTrip }) => ({
+    ...toPublicTrip({ ...soldAs(trip, pkg.id), pricePerSeat: Number(pkg.price), packagePriceTiers: packagePriceTiers(pkg) }),
+    // Included in the package price: the app shows it and books its seats with the outbound's.
+    packageReturn: returnTrip ? toPublicTrip(soldAs(returnTrip, null)) : null,
+  })),
 });
 
 /** A bigger group paying less in total than a smaller one is almost always a typing slip. */
@@ -338,7 +341,7 @@ export class PackagesService {
         ...where,
         ...(after && after > new Date() && { departureTime: { gt: after } }),
         availableSeats: { gt: 0 },
-        package: { status: 'PUBLISHED' },
+        packageDepartures: { some: { package: { status: 'PUBLISHED' } } },
       },
       orderBy: { departureTime: 'asc' },
       select: { departureTime: true },
@@ -360,20 +363,26 @@ export class PackagesService {
         services: { include: { service: true } },
         // The package page lists them to edit or unlink: nearest departure first, with their route.
         // Each with the trip its customers come back on and the nights of its stay.
-        trips: {
+        departures: {
           select: {
-            ...ADMIN_DEPARTURE_SELECT,
-            availableSeats: true,
-            totalSeats: true,
-            // What decides whether the packages tab shows it, so the page can say why a package is not in the app.
-            channelApp: true,
-            salesClosedAt: true,
-            liveStatus: true,
-            bookingOpensAt: true,
-            packageReturn: { select: ADMIN_DEPARTURE_SELECT },
-            accommodations: { select: { nights: true } },
+            trip: {
+              select: {
+                ...ADMIN_DEPARTURE_SELECT,
+                availableSeats: true,
+                totalSeats: true,
+                // What decides whether the packages tab shows it, so the page can say why a package is not in the app.
+                channelApp: true,
+                salesClosedAt: true,
+                liveStatus: true,
+                bookingOpensAt: true,
+                accommodations: { select: { nights: true } },
+                // The other packages it also leaves on, so the page can say the trip is shared.
+                packageDepartures: { select: { package: { select: { id: true, name: true } } } },
+              },
+            },
+            returnTrip: { select: ADMIN_DEPARTURE_SELECT },
           },
-          orderBy: { departureTime: 'asc' },
+          orderBy: { trip: { departureTime: 'asc' } },
         },
         hotel: { select: { id: true, name: true, city: true } },
         _count: { select: { bookings: true, fixedBookings: true } },
@@ -381,12 +390,21 @@ export class PackagesService {
       orderBy: { createdAt: 'desc' },
     });
     const now = new Date();
-    return packages.map(({ _count, ...pkg }) => ({
-      ...pkg,
-      // Bookings sold as the package: a built package's or a fixed package's.
-      _count: { bookings: _count.bookings + _count.fixedBookings },
-      appProblem: pkg.kind === 'FIXED' ? fixedPackageAppProblem(pkg, now) : null,
-    }));
+    return packages.map(({ _count, departures, ...pkg }) => {
+      // Each departure as the page has always read it: the outbound, with the trip back this package set for it.
+      const trips = departures.map(({ trip: { packageDepartures, ...trip }, returnTrip }) => ({
+        ...trip,
+        packageReturn: returnTrip,
+        otherPackages: packageDepartures.map((row) => row.package).filter((other) => other.id !== pkg.id),
+      }));
+      return {
+        ...pkg,
+        trips,
+        // Bookings sold as the package: a built package's or a fixed package's.
+        _count: { bookings: _count.bookings + _count.fixedBookings },
+        appProblem: pkg.kind === 'FIXED' ? fixedPackageAppProblem({ ...pkg, trips }, now) : null,
+      };
+    });
   }
 
   private assertDateOrder(startDate: Date | null, endDate: Date | null) {
@@ -452,7 +470,7 @@ export class PackagesService {
       if (startDate !== undefined || endDate !== undefined) {
         // Narrowing the dates must not strand a trip that is still to run outside them.
         const trips = await tx.trip.findMany({
-          where: { packageId: id, tripStatus: { notIn: ['CANCELLED', 'COMPLETED'] } },
+          where: { packageDepartures: { some: { packageId: id } }, tripStatus: { notIn: ['CANCELLED', 'COMPLETED'] } },
           select: { tripCode: true, departureTime: true },
         });
         const outside = trips.filter((trip) => packageWindowProblem(window, trip.departureTime));
@@ -502,7 +520,7 @@ export class PackagesService {
   async deletePackage(id: string) {
     const pkg = await this.prisma.package.findUnique({ where: { id } });
     if (!pkg) throw new NotFoundException('Package not found');
-    const linkedTrips = await this.prisma.trip.count({ where: { packageId: id } });
+    const linkedTrips = await this.prisma.packageDeparture.count({ where: { packageId: id } });
     const bookings = await this.prisma.booking.count({ where: { OR: [{ customPackageId: id }, { packageId: id }] } });
     if (bookings > 0) throw new ConflictException('لا يمكن حذف باقة لها حجوزات، يمكنك أرشفتها بدلًا من ذلك');
     if (linkedTrips > 0) {
@@ -514,7 +532,8 @@ export class PackagesService {
 
   /**
    * Puts a trip on a fixed package with the trip its customers come back on, or changes them. The package price covers both
-   * trips and the stay; the nights set the outbound's stay, as the trip form's nights do (its hotel's dates follow).
+   * trips and the stay; the nights set the outbound's stay, as the trip form's nights do (its hotel's dates follow). A trip may
+   * be on several packages, each with its own trip back; they share the trip's stay, so its nights.
    */
   async setDeparture(packageId: string, dto: PackageDepartureDto) {
     return this.prisma.$transaction(async (tx) => {
@@ -522,16 +541,20 @@ export class PackagesService {
         tx.trip.findUnique({
           where: { id: dto.outboundTripId },
           select: {
-            id: true, tripCode: true, origin: true, destination: true, departureTime: true, arrivalTime: true, tripStatus: true, packageId: true, packageReturnTripId: true,
+            id: true, tripCode: true, origin: true, destination: true, departureTime: true, arrivalTime: true, tripStatus: true,
+            packageDepartures: { select: { packageId: true, returnTripId: true } },
             accommodations: { select: { nights: true } },
           },
         }),
-        tx.trip.findUnique({ where: { id: dto.returnTripId }, select: { id: true, tripCode: true, origin: true, destination: true, departureTime: true, tripStatus: true, packageId: true } }),
+        tx.trip.findUnique({
+          where: { id: dto.returnTripId },
+          select: { id: true, tripCode: true, origin: true, destination: true, departureTime: true, tripStatus: true, _count: { select: { packageDepartures: true } } },
+        }),
       ]);
       if (!outbound) throw new NotFoundException('رحلة الذهاب غير موجودة');
       if (!inbound) throw new NotFoundException('رحلة العودة غير موجودة');
-      if (outbound.packageId && outbound.packageId !== packageId) throw new ConflictException(`الرحلة ${outbound.tripCode} مرتبطة بباقة أخرى`);
-      if (inbound.packageId) throw new BadRequestException(`رحلة العودة ${inbound.tripCode} مرتبطة بباقة كرحلة ذهاب، اختر رحلة عودة عادية`);
+      const mine = outbound.packageDepartures.find((row) => row.packageId === packageId);
+      if (inbound._count.packageDepartures > 0) throw new BadRequestException(`رحلة العودة ${inbound.tripCode} مرتبطة بباقة كرحلة ذهاب، اختر رحلة عودة عادية`);
       if ([outbound, inbound].some((trip) => trip.tripStatus === 'CANCELLED')) throw new BadRequestException('لا تُسند رحلة ملغاة للباقة');
       if (!sameCity(inbound.origin, outbound.destination) || !sameCity(inbound.destination, outbound.origin)) {
         throw new BadRequestException(`رحلة العودة يجب أن تكون من ${outbound.destination} إلى ${outbound.origin}`);
@@ -539,12 +562,16 @@ export class PackagesService {
       if (inbound.departureTime <= outbound.arrivalTime) throw new BadRequestException('رحلة العودة يجب أن تنطلق بعد وصول رحلة الذهاب');
       await assertTripFitsPackage(tx, packageId, outbound.departureTime);
       // Who already bought the package rides back on the return they were sold.
-      if (outbound.packageReturnTripId && outbound.packageReturnTripId !== inbound.id) {
-        const sold = await tx.booking.count({ where: { tripId: outbound.id, status: { not: 'CANCELLED' } } });
-        if (sold > 0) throw new ConflictException('لا يمكن تغيير رحلة العودة بعد بيع مقاعد في هذه الرحلة');
+      if (mine?.returnTripId && mine.returnTripId !== inbound.id) {
+        const sold = await tx.booking.count({ where: { tripId: outbound.id, packageId, status: { not: 'CANCELLED' } } });
+        if (sold > 0) throw new ConflictException('لا يمكن تغيير رحلة العودة بعد بيع الباقة في هذه الرحلة');
       }
 
-      await tx.trip.update({ where: { id: outbound.id }, data: { packageId, packageReturnTripId: inbound.id } });
+      await tx.packageDeparture.upsert({
+        where: { packageId_tripId: { packageId, tripId: outbound.id } },
+        create: { packageId, tripId: outbound.id, returnTripId: inbound.id },
+        update: { returnTripId: inbound.id },
+      });
       // Put back by hand, so the repeat may keep it again.
       const skips = await tx.package.findUnique({ where: { id: packageId }, select: { repeatSkipTripIds: true } });
       if (skips?.repeatSkipTripIds.includes(outbound.id)) {
@@ -553,6 +580,10 @@ export class PackagesService {
       // The stay's length, kept with the hotel's dates as the trip form keeps them. A trip without a stay has no nights.
       const nights = dto.nights;
       if (nights !== undefined && outbound.accommodations.length && nights !== outbound.accommodations[0].nights) {
+        // The trip has one stay: packages sharing it share its nights, so one of them cannot change them for the others.
+        if (outbound.packageDepartures.some((row) => row.packageId !== packageId)) {
+          throw new ConflictException(`الرحلة ${outbound.tripCode} مسندة لباقات أخرى بسكن ${outbound.accommodations[0].nights} ليالٍ، فلا تُغيَّر لياليها من باقة واحدة`);
+        }
         await tx.accommodation.update({ where: { tripId: outbound.id }, data: { nights } });
         const stays = await tx.hotelBooking.findMany({ where: { tripId: outbound.id, status: 'CONFIRMED' }, select: { id: true } });
         for (const stay of stays) await tx.hotelBooking.update({ where: { id: stay.id }, data: this.rooms.stayDates(outbound.departureTime, nights) });
@@ -561,13 +592,13 @@ export class PackagesService {
     });
   }
 
-  /** Takes a trip off the package: it stays as it is and sells at its own price again. */
+  /** Takes a trip off the package: it stays as it is, sells at its own price, and stays on any other package it is on. */
   async removeDeparture(packageId: string, tripId: string) {
-    const trip = await this.prisma.trip.findUnique({ where: { id: tripId }, select: { packageId: true } });
-    if (!trip || trip.packageId !== packageId) throw new NotFoundException('الرحلة غير مرتبطة بهذه الباقة');
+    const departure = await this.prisma.packageDeparture.findUnique({ where: { packageId_tripId: { packageId, tripId } }, select: { id: true } });
+    if (!departure) throw new NotFoundException('الرحلة غير مرتبطة بهذه الباقة');
     const pkg = await this.prisma.package.findUnique({ where: { id: packageId }, select: { repeatSkipTripIds: true } });
     await this.prisma.$transaction([
-      this.prisma.trip.update({ where: { id: tripId }, data: { packageId: null, packageReturnTripId: null } }),
+      this.prisma.packageDeparture.delete({ where: { id: departure.id } }),
       // Taken off by hand: the package's repeat never puts it back.
       this.prisma.package.update({ where: { id: packageId }, data: { repeatSkipTripIds: [...new Set([...(pkg?.repeatSkipTripIds ?? []), tripId])] } }),
     ]);
@@ -595,10 +626,9 @@ export class PackagesService {
       select: {
         id: true, kind: true, status: true, startDate: true, endDate: true,
         repeatEvery: true, repeatWeekday: true, repeatWeekOfMonth: true, repeatMonth: true, repeatSkipTripIds: true,
-        trips: {
-          where: { packageReturnTripId: { not: null } },
-          select: { ...REPEAT_TRIP_SELECT, accommodations: { select: { nights: true } }, packageReturn: { select: REPEAT_TRIP_SELECT } },
-          orderBy: { departureTime: 'desc' },
+        departures: {
+          select: { trip: { select: { ...REPEAT_TRIP_SELECT, accommodations: { select: { nights: true } } } }, returnTrip: { select: REPEAT_TRIP_SELECT } },
+          orderBy: { trip: { departureTime: 'desc' } },
         },
       },
     });
@@ -606,21 +636,24 @@ export class PackagesService {
     const result = { assigned: [] as string[], failed: [] as { tripCode: string; reason: string }[], problem: null as string | null };
     const rule: PackageRepeatRule = pkg;
     if (pkg.kind !== 'FIXED' || rule.repeatEvery === 'NONE' || pkg.status === 'ARCHIVED') return result;
-    const template = pkg.trips.find((trip) => trip.packageReturn);
-    if (!template?.packageReturn) {
+    const latest = pkg.departures.find((row) => row.returnTrip);
+    if (!latest?.returnTrip) {
       result.problem = 'أسند للباقة رحلة ذهاب وعودة واحدة على الأقل، فيُكرَّر على مثالها';
       return result;
     }
-    const back = template.packageReturn;
+    const template = latest.trip;
+    const back = latest.returnTrip;
     const gapDays = dayNumber(riyadhDate(back.departureTime)) - dayNumber(riyadhDate(template.departureTime));
     const nights = template.accommodations[0]?.nights;
-    const taken = new Set(pkg.trips.map((trip) => riyadhDate(trip.departureTime)));
+    const taken = new Set(pkg.departures.map((row) => riyadhDate(row.trip.departureTime)));
     const skip = new Set(pkg.repeatSkipTripIds);
-    const open: Prisma.TripWhereInput = { packageId: null, tripStatus: { in: ['DRAFT', 'PUBLISHED'] }, convoyLeadId: null };
+    // A trip already on another package may take this one too; a trip back must not be any package's outbound.
+    const open: Prisma.TripWhereInput = { tripStatus: { in: ['DRAFT', 'PUBLISHED'] }, convoyLeadId: null };
     const [outbounds, returns] = await Promise.all([
       this.prisma.trip.findMany({
         where: {
           ...open,
+          packageDepartures: { none: { packageId } },
           reverseOfTripId: null,
           NOT: { tripCode: { startsWith: 'R' } },
           origin: { equals: template.origin.trim(), mode: 'insensitive' },
@@ -632,7 +665,7 @@ export class PackagesService {
         orderBy: { departureTime: 'asc' },
       }),
       this.prisma.trip.findMany({
-        where: { ...open, departureTime: { gt: now }, origin: { equals: back.origin.trim(), mode: 'insensitive' }, destination: { equals: back.destination.trim(), mode: 'insensitive' } },
+        where: { ...open, packageDepartures: { none: {} }, departureTime: { gt: now }, origin: { equals: back.origin.trim(), mode: 'insensitive' }, destination: { equals: back.destination.trim(), mode: 'insensitive' } },
         select: REPEAT_TRIP_SELECT,
         orderBy: { departureTime: 'asc' },
       }),

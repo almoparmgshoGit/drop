@@ -47,6 +47,14 @@ class ManifestsController {
     return this.manifests.saveHousingSheet(tripId, dto);
   }
 
+  /** Opened from the trip's account: both legs of the journey in one sheet. */
+  @Get(':tripId/journey-inventory')
+  @RequirePermission('manifests.inventory', 'trip_accounts.view')
+  @ApiOperation({ summary: 'Financial inventory of a whole DR journey: the way there and the way back together' })
+  getJourneyInventory(@Param('tripId') tripId: string) {
+    return this.manifests.getJourneyInventory(tripId);
+  }
+
   @Get(':tripId/inventory')
   @RequirePermission('manifests.inventory')
   @ApiOperation({ summary: 'Financial inventory of a trip (Admin only)' })

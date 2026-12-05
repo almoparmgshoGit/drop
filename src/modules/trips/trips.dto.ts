@@ -407,9 +407,17 @@ export class CreateTripDto {
   @IsString()
   busId?: string | null;
 
+  /** Kept for older panels: one package. packageIds wins when both are sent. */
   @IsOptional()
   @IsString()
   packageId?: string | null;
+
+  /** The fixed packages the trip leaves on; a trip may be on several and still sells as an ordinary trip. */
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(20)
+  @IsString({ each: true })
+  packageIds?: string[];
 
   @IsOptional()
   @IsArray()
@@ -678,6 +686,14 @@ export class AdminTripsQuery {
   @IsOptional()
   @IsIn(['active', 'ended'])
   scope?: 'active' | 'ended';
+
+  /**
+   * With from=now, the trips page's «المخفية» view: only the past trips its default view no longer shows, per the
+   * settings tripsHideEndedAfterDays and tripsHideClosedAfterDays, latest first.
+   */
+  @IsOptional()
+  @IsIn(['only'])
+  hidden?: 'only';
 }
 
 export class AdminOccupancyQuery {

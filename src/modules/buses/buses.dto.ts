@@ -70,18 +70,24 @@ export class CreateBusDto {
   @Max(MAX_BUS_SEATS, { message: `عدد المقاعد لا يزيد عن ${MAX_BUS_SEATS}` })
   seatCount?: number;
 
-  /** Where singles sit on this bus. Left out, it starts from the settings. */
+  /** The settings' vehicle type, whose kind, seats and seat rules the vehicle takes; null unlinks it. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(40)
+  vehicleTypeId?: string | null;
+
+  /** This vehicle's own singles range. Both null (or left out on a new vehicle) follow its type, or the settings. */
   @IsOptional()
   @IsInt()
   @Min(1)
   @Max(MAX_BUS_SEATS)
-  singlesFromSeat?: number;
+  singlesFromSeat?: number | null;
 
   @IsOptional()
   @IsInt()
   @Min(1)
   @Max(MAX_BUS_SEATS)
-  singlesToSeat?: number;
+  singlesToSeat?: number | null;
 
   /** Whether a traveller booking alone may sit in the family section: never, or only a woman. */
   @IsOptional()

@@ -274,12 +274,12 @@ export class BulkService {
       inspect: async (ids) => {
         const packages = await prisma.package.findMany({
           where: { id: { in: ids } },
-          select: { id: true, name: true, status: true, _count: { select: { trips: true, bookings: true } } },
+          select: { id: true, name: true, status: true, _count: { select: { departures: true, bookings: true } } },
         });
         return packages.map((pkg) => {
           const blockers: Blocker[] = [];
           if (pkg._count.bookings) blockers.push({ key: 'bookings', label: `عليها ${plural(pkg._count.bookings, 'حجز', 'حجوزات')}`, href: `/packages` });
-          if (pkg._count.trips) blockers.push({ key: 'trips', label: `مرتبطة بـ ${plural(pkg._count.trips, 'رحلة', 'رحلات')}`, unlink: 'trips' });
+          if (pkg._count.departures) blockers.push({ key: 'trips', label: `مرتبطة بـ ${plural(pkg._count.departures, 'رحلة', 'رحلات')}`, unlink: 'trips' });
           return { id: pkg.id, name: pkg.name, hidden: pkg.status !== 'PUBLISHED', blockers };
         });
       },
@@ -298,9 +298,10 @@ export class BulkService {
       },
       unlink: async (id, key) => {
         if (key !== 'trips') return;
-        const booked = await prisma.trip.count({ where: { packageId: id, bookings: { some: {} } } });
-        if (booked) throw new BadRequestException('بعض رحلات الباقة عليها حجوزات، فلا تُفصل عنها');
-        await prisma.trip.updateMany({ where: { packageId: id }, data: { packageId: null } });
+        // Its trips also sell as ordinary trips: only bookings sold as this package keep them on it.
+        const booked = await prisma.booking.count({ where: { packageId: id, trip: { packageDepartures: { some: { packageId: id } } } } });
+        if (booked) throw new BadRequestException('بعض رحلات الباقة عليها حجوزات للباقة، فلا تُفصل عنها');
+        await prisma.packageDeparture.deleteMany({ where: { packageId: id } });
       },
     };
   }

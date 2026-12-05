@@ -41,7 +41,7 @@ import { GALLERY_SELECT } from '../../common/utils/gallery.util';
 import { TAX_RECORDS_KEPT_MESSAGE, taxRecordsDeletable } from '../../common/utils/tax-records.util';
 import { CreateTripDto, OpenReverseTripDto, TripBusAssignmentDto, UpdateTripDto } from './trips.dto';
 import { assertTripFitsPackage } from '../../common/utils/package-window.util';
-import { PACKAGE_PRICE_SELECT, PackagePrices, packagePriceTiers } from '../../common/utils/package-price.util';
+import { PACKAGE_PRICE_SELECT, PackagePrices, departuresWith, packagePriceTiers, soldAs } from '../../common/utils/package-price.util';
 import { cityTripWhere, servedCity } from '../../common/utils/branch-city.util';
 import { PublicService, SERVICE_SELECT, withHotelServices } from '../../common/utils/services.util';
 import { assignTripCode, codePeriodOf, draftPlaceholderCode, lockPeriods, journeyCodeOf, renumberPeriods, reverseCodeOf, syncTripCode } from '../../common/utils/trip-code.util';
@@ -81,13 +81,12 @@ export const PUBLIC_TRIP_INCLUDE = {
   images: true,
   // imageUrl is the gallery's cover, kept for copies of the app from before bus galleries.
   bus: { select: { model: true, color: true, imageUrl: true, images: GALLERY_SELECT, company: true, services: SERVICE_SELECT } },
-  package: {
-    select: {
-      id: true, name: true, description: true, ...PACKAGE_PRICE_SELECT, nights: true, type: true, terms: true,
-      // A package's hotel with its photos, shown on the trip page before booking when the trip has no hotel booking of its own.
-      hotel: { select: { name: true, city: true, address: true, description: true, services: SERVICE_SELECT, images: GALLERY_SELECT } },
-    },
-  },
+  // Every package the trip leaves on; soldAs keeps the one asked for (the packages tab), or none for an ordinary trip.
+  ...departuresWith({
+    id: true, name: true, description: true, ...PACKAGE_PRICE_SELECT, nights: true, type: true, terms: true, status: true,
+    // A package's hotel with its photos, shown on the trip page before booking when the trip has no hotel booking of its own.
+    hotel: { select: { name: true, city: true, address: true, description: true, services: SERVICE_SELECT, images: GALLERY_SELECT } },
+  }),
   services: { include: { service: true } },
   visits: { orderBy: { sortOrder: 'asc' } },
   accommodations: true,
@@ -109,7 +108,8 @@ const ADMIN_TRIP_INCLUDE = {
   itineraryStops: { orderBy: { sortOrder: 'asc' } },
   images: true,
   bus: true,
-  package: true,
+  // The fixed packages the trip leaves on (a trip may be on several), each with its trip back.
+  ...departuresWith({ id: true, name: true, nights: true, status: true }),
   services: { include: { service: true } },
   visits: { orderBy: { sortOrder: 'asc' } },
   accommodations: true,
@@ -221,9 +221,9 @@ export const toPublicTrip = <T extends object>(trip: T) => {
  * The trip as the app books it: only the points a customer can still book from (those ahead of the bus once it has set
  * off), and whether it is already on its way. The crew's reports read for this stay on the server.
  */
-function withAppOpenPoints<T extends AppSalesTrip>(trip: T, now = Date.now()) {
+function withAppOpenPoints<T extends AppSalesTrip>(trip: T, now = Date.now(), afterDeparture = true) {
   const { statusUpdates: _statusUpdates, ...rest } = trip;
-  const open = appOpenPoints(trip, now);
+  const open = appOpenPoints(trip, now, afterDeparture);
   const isEnRoute = hasSetOff(trip, now);
   // Left every point: still shown, marked closed, and booked from the office or a branch only.
   return { ...rest, boardingPoints: open, isEnRoute, isBookingClosed: isEnRoute && open.length === 0 };
@@ -345,13 +345,13 @@ export const bookingTypeWhere = (bookingType: string): Prisma.TripWhereInput =>
       : { bookingType };
 
 /** Sold as a package, a trip goes on sale with it: while the package is a draft or archived, the packages tab leaves it out. */
-const ON_SALE_PACKAGE: Prisma.TripWhereInput = { package: { status: 'PUBLISHED' } };
+const onSalePackage = (packageId: string): Prisma.TripWhereInput => ({ packageDepartures: { some: { packageId, package: { status: 'PUBLISHED' } } } });
 
 /**
  * A trip as the app sells it outside the packages tab: an ordinary trip at its own type and price, even when it is on a
  * fixed package, so the package's price and stay are left out of it.
  */
-const asOrdinaryTrip = <T extends { packageId: string | null; package?: unknown }>(trip: T): T => ({ ...trip, packageId: null, package: null });
+const asOrdinaryTrip = <T extends { packageDepartures: { packageId: string; returnTripId: string | null; package: unknown }[] }>(trip: T) => soldAs(trip, null);
 
 /** The trips a customer can find and book in the app, narrowed to what they searched for. */
 export function appTripWhere(filters: Pick<TripSearchFilters, 'origin' | 'destination' | 'date'>, { enRoute = false, showClosed = false } = {}): Prisma.TripWhereInput {
@@ -514,7 +514,7 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
     // A published way there whose return has no time yet gets the default one (defaultReverseDeparture), and opens below.
     const untimed = await this.prisma.trip.findMany({
       where: { reverseEnabled: true, tripStatus: 'PUBLISHED', reverseOfTripId: null, convoyLeadId: null, departureTime: { gt: now }, reverseDepartureAt: null, OR: [{ reverseTrip: null }, { reverseTrip: { tripStatus: 'DRAFT' } }] },
-      include: { package: { select: { nights: true } }, accommodations: { select: { nights: true } } },
+      include: { ...departuresWith({ nights: true }), accommodations: { select: { nights: true } } },
     });
     for (const trip of untimed) {
       await this.prisma.$transaction(async (tx) => tx.trip.update({ where: { id: trip.id }, data: { reverseDepartureAt: await this.defaultReverseDeparture(tx, trip) } }));
@@ -564,7 +564,7 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
    */
   private async defaultReverseDeparture(
     db: Prisma.TransactionClient,
-    trip: OutboundTimes & { origin: string; destination: string; package: { nights: number } | null; accommodations: { nights: number }[] },
+    trip: OutboundTimes & { origin: string; destination: string; packageDepartures: { package: { nights: number } }[]; accommodations: { nights: number }[] },
   ) {
     const template = await db.trip.findFirst({
       where: { reverseOfTripId: { not: null }, origin: trip.destination, destination: trip.origin, tripStatus: { not: 'CANCELLED' } },
@@ -574,7 +574,8 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
     // A ذهاب وعودة trip's return date and time (arrivalTime) is when it comes back, so its R leaves then.
     if (trip.direction === 'ROUND_TRIP' && trip.arrivalTime > reachesDestinationAt(trip)) return trip.arrivalTime;
     const clock = formatRiyadhTime(template?.departureTime ?? trip.departureTime);
-    const nights = trip.package?.nights ?? trip.accommodations[0]?.nights ?? 0;
+    // The packages on one trip share its stay, so the first one's nights stand for all of them.
+    const nights = trip.packageDepartures[0]?.package.nights ?? trip.accommodations[0]?.nights ?? 0;
     const reaches = reachesDestinationAt(trip);
     const from = nights > 0 ? new Date(trip.departureTime.getTime() + nights * DAY_MS) : reaches;
     let departure = new Date(`${riyadhDate(from)}T${clock}:00+03:00`);
@@ -593,7 +594,7 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
     const trip = await tx.trip.findUnique({
       where: { id },
       include: {
-        package: { select: { nights: true } },
+        ...departuresWith({ nights: true }),
         accommodations: { select: { nights: true } },
         drivers: true,
         supervisors: true,
@@ -988,12 +989,12 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
     const departure = new Date(departureTime);
     if (Number.isNaN(departure.getTime())) throw new BadRequestException('موعد الرحلة غير صالح');
     if (departure <= new Date()) throw new BadRequestException('اختر موعدًا قادمًا للرحلة الجديدة');
-    const source = await this.prisma.trip.findUnique({ where: { id }, select: { reverseOfTripId: true, packageId: true, convoyLeadId: true } });
+    const source = await this.prisma.trip.findUnique({ where: { id }, select: { reverseOfTripId: true, convoyLeadId: true, packageDepartures: { select: { packageId: true } } } });
     if (!source) throw new NotFoundException('Trip not found');
     if (source.reverseOfTripId) throw new BadRequestException('الرحلة العكسية تُفتح من رحلة الذهاب ولا تُنسخ');
     if (source.convoyLeadId) throw new BadRequestException('هذا باص إضافي في رحلة، انسخ الرحلة من باصها الأول فتُنسخ باصاتها معها');
     const draft = await this.prisma.$transaction(async (tx) => {
-      if (source.packageId) await assertTripFitsPackage(tx, source.packageId, departure);
+      for (const row of source.packageDepartures) await assertTripFitsPackage(tx, row.packageId, departure);
       return this.cloneTrip(tx, id, departure, {
         schedule: { scheduleType: 'TEMPORARY', recurrenceCalendar: null, repeatWeekdays: [], repeatUntil: null },
         keepBusAndCrew: true,
@@ -1098,6 +1099,7 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
         services: { where: { fromBus: false } },
         visits: { orderBy: { sortOrder: 'asc' } },
         accommodations: true,
+        packageDepartures: { select: { packageId: true } },
         drivers: true,
         supervisors: true,
         bus: { select: { kind: true, seatCount: true } },
@@ -1152,7 +1154,8 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
         seriesId: options.seriesId ?? null,
         direction: source.direction,
         bookingType: source.bookingType,
-        packageId: source.packageId,
+        // On the same packages; each package's trip back is set again for the copy, from the package.
+        packageDepartures: source.packageDepartures.length ? { create: source.packageDepartures.map((row) => ({ packageId: row.packageId })) } : undefined,
         busId: crew.busId,
         busRentalPrice: crew.busId ? source.busRentalPrice : null,
         housingPrice: source.housingPrice,
@@ -1276,14 +1279,14 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
   }
 
   async searchTrips(filters: TripSearchFilters) {
-    // A package's trips leave the app when the bus sets off; any other trip stays while a point ahead of the bus is open.
-    const where = appTripWhere(filters, { enRoute: !filters.packageId, showClosed: !filters.packageId });
+    // A package's trips leave the app when the bus sets off; any other trip stays while a point ahead of the bus is open,
+    // unless the settings stop the app's sales at departure.
+    const afterDeparture = await this.appSettings.flag('appBookingAfterDeparture');
+    const enRoute = !filters.packageId && afterDeparture;
+    const where = appTripWhere(filters, { enRoute, showClosed: enRoute });
     if (filters.busType) where.busType = filters.busType;
     if (filters.bookingType) (where.AND as Prisma.TripWhereInput[]).push(bookingTypeWhere(filters.bookingType));
-    if (filters.packageId) {
-      where.packageId = filters.packageId;
-      (where.AND as Prisma.TripWhereInput[]).push(ON_SALE_PACKAGE);
-    }
+    if (filters.packageId) (where.AND as Prisma.TripWhereInput[]).push(onSalePackage(filters.packageId));
 
     const now = Date.now();
     const found = await this.prisma.trip.findMany({
@@ -1293,12 +1296,12 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
       include: { ...PUBLIC_TRIP_INCLUDE, statusUpdates: APP_SALES_STATUS_UPDATES },
     });
     // Asked for a package, its trips as the package sells them; otherwise every trip, one on a package too, as an ordinary trip.
-    const trips = filters.packageId ? found.filter((trip) => trip.liveStatus === 'NOT_STARTED') : found.map(asOrdinaryTrip);
+    const trips = filters.packageId ? found.filter((trip) => trip.liveStatus === 'NOT_STARTED').map((trip) => soldAs(trip, filters.packageId)) : found.map(asOrdinaryTrip);
     // With transport + stay, a seat sold alone is priced alone and the customer adds a hotel; a trip including its stay keeps its offer.
     const seatAlone = (trip: { housingPriceMode: string }) =>
       filters.bookingType === 'TRANSPORT_ONLY' || (filters.bookingType === 'WITH_STAY' && trip.housingPriceMode !== 'INCLUDED_IN_BASE');
     const shown = oneBusPerConvoy(trips);
-    if (!filters.pairedReturn) return shown.map((trip) => toPublicTrip(forDepartureArea(withSeatPrice(withAppOpenPoints(trip, now), seatAlone(trip)), filters.origin)));
+    if (!filters.pairedReturn) return shown.map((trip) => toPublicTrip(forDepartureArea(withSeatPrice(withAppOpenPoints(trip, now, afterDeparture), seatAlone(trip)), filters.origin)));
 
     // A round trip on transport comes back on the trip linked to its outbound (D001 → R001), never on a day the customer picks:
     // each outbound carries that trip back, and one without a trip back on sale is left to the one-way search.
@@ -1324,8 +1327,8 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
     return paired
       .filter((row) => row !== null)
       .map(({ trip, back }) => ({
-        ...toPublicTrip(forDepartureArea(withSeatPrice(withAppOpenPoints(trip, now), seatAlone(trip)), filters.origin)),
-        pairedReturn: toPublicTrip(withSeatPrice(withAppOpenPoints(back, now), seatAlone(back))),
+        ...toPublicTrip(forDepartureArea(withSeatPrice(withAppOpenPoints(trip, now, afterDeparture), seatAlone(trip)), filters.origin)),
+        pairedReturn: toPublicTrip(withSeatPrice(withAppOpenPoints(back, now, afterDeparture), seatAlone(back))),
       }));
   }
 
@@ -1336,16 +1339,16 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
    */
   async searchOptions() {
     const now = Date.now();
+    const afterDeparture = await this.appSettings.flag('appBookingAfterDeparture');
     // A trip under way still offers its route while a point ahead of the bus is open; a package's trips only before it sets off.
     const trips = (
       await this.prisma.trip.findMany({
-        where: appTripWhere({}, { enRoute: true }),
+        where: appTripWhere({}, { enRoute: afterDeparture }),
         select: {
           origin: true,
           destination: true,
           bookingType: true,
-          packageId: true,
-          package: { select: { status: true } },
+          packageDepartures: { where: { package: { status: 'PUBLISHED' } }, select: { packageId: true } },
           housingPriceMode: true,
           liveStatus: true,
           arrivalTime: true,
@@ -1362,8 +1365,8 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
     // Every trip sells as an ordinary trip while a point ahead of its bus is open; one on a published package is also on the
     // packages tab, until its bus sets off.
     const listed = [
-      ...trips.filter((trip) => appStillSells(trip, now)).map((trip) => ({ trip, isPackage: false })),
-      ...trips.filter((trip) => trip.packageId && trip.package?.status === 'PUBLISHED' && !hasSetOff(trip, now)).map((trip) => ({ trip, isPackage: true })),
+      ...trips.filter((trip) => appStillSells(trip, now, afterDeparture)).map((trip) => ({ trip, isPackage: false })),
+      ...trips.filter((trip) => trip.packageDepartures.length > 0 && !hasSetOff(trip, now)).map((trip) => ({ trip, isPackage: true })),
     ];
     // A package the customer builds runs on transport trips, so its route is on the packages tab though no trip belongs to it.
     const customPackages = await this.prisma.package.findMany({
@@ -1433,7 +1436,7 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
           appTripWhere({ origin: filters.origin, destination: filters.destination }),
           { departureTime: { gt: after && after > now ? after : now }, availableSeats: { gte: persons } },
           ...(filters.bookingType ? [bookingTypeWhere(filters.bookingType)] : []),
-          ...(filters.packageId ? [{ packageId: filters.packageId }] : []),
+          ...(filters.packageId ? [{ packageDepartures: { some: { packageId: filters.packageId } } }] : []),
         ],
       },
       orderBy: { departureTime: 'asc' },
@@ -1459,24 +1462,29 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
    * and currentMonth at the 1st of this month. Without either, every trip, newest first, as reports and pickers need.
    * Each row carries its expected revenue from the shared metrics, so the table and the cards above it read one figure.
    */
-  async getAllAdminTrips(actor: RentActor, query: { from?: string; to?: string; scope?: 'active' | 'ended' } = {}) {
+  async getAllAdminTrips(actor: RentActor, query: { from?: string; to?: string; scope?: 'active' | 'ended'; hidden?: 'only' } = {}) {
     // An employee of a city's branch works with that city's trips.
     const city = actor.userId ? await servedCity(this.prisma, { userId: actor.userId, permissions: actor.permissions }) : null;
     const departureTime = this.listWindow(query);
     // A trip is over once its arrival has passed: it leaves the pickers and is found in the reports instead.
     const now = new Date();
-    // From now, a trip that has left but not yet arrived stays on the page, so the office can follow it on the road.
+    // From now (the trips page's default), a trip that has left stays on the page until the settings hide it: so many days
+    // after arrival while its account is open, so many days after its account was closed once it is. hidden=only lists
+    // just those, for the page's «المخفية» view.
+    const kept = query.from === 'now' ? await this.keptPastTripWhere(now) : null;
     const window: Prisma.TripWhereInput | null = !departureTime
       ? null
-      : query.from === 'now'
-        ? { OR: [{ departureTime }, { departureTime: { lt: now }, arrivalTime: { gt: now } }] }
-        : { departureTime };
+      : kept && query.hidden === 'only'
+        ? { departureTime: { lt: now }, NOT: kept }
+        : kept
+          ? { OR: [{ departureTime }, { AND: [{ departureTime: { lt: now } }, kept] }] }
+          : { departureTime };
     const where: Prisma.TripWhereInput = {
       AND: [city ? cityTripWhere(city) : {}, window ?? {}],
       ...(query.scope === 'active' && { arrivalTime: { gt: now } }),
       ...(query.scope === 'ended' && { arrivalTime: { lte: now } }),
     };
-    const ascending = query.scope ? query.scope === 'active' : !!departureTime;
+    const ascending = query.scope ? query.scope === 'active' : !!departureTime && !(kept && query.hidden === 'only');
     const [trips, revenue] = await Promise.all([
       this.prisma.trip.findMany({
         where,
@@ -1485,7 +1493,7 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
       }),
       this.metrics.revenueByTrip(where),
     ]);
-    const [ratings, passengers] = await Promise.all([
+    const [ratings, manifest] = await Promise.all([
       tripRatingSummaries(this.prisma, trips.map((trip) => trip.id)),
       manifestSeatsByTrip(this.prisma, trips),
     ]);
@@ -1493,9 +1501,28 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
       ...withoutRentFor(actor, withSeatPrice(trip)),
       expectedRevenue: (revenue.get(trip.id) ?? 0) / 100,
       // The passengers its manifest lists; seats taken (totalSeats - availableSeats) also counts seats closed by the linked trip.
-      passengerSeats: passengers.get(trip.id) ?? 0,
+      passengerSeats: manifest.seats.get(trip.id) ?? 0,
+      // The bookings those passengers came on: one booking can carry several passengers.
+      manifestBookings: manifest.bookings.get(trip.id) ?? 0,
       ratings: ratings.get(trip.id) ?? { count: 0, average: null },
     }));
+  }
+
+  /**
+   * The past trips the trips page still shows: closed accounts until tripsHideClosedAfterDays after closing, open ones
+   * until tripsHideEndedAfterDays after arrival. A way back is closed with its way there, which carries the journey's account.
+   */
+  private async keptPastTripWhere(now: Date): Promise<Prisma.TripWhereInput> {
+    const days = await this.appSettings.numbers('tripsHideEndedAfterDays', 'tripsHideClosedAfterDays');
+    const closedCutoff = new Date(now.getTime() - days.tripsHideClosedAfterDays * 24 * 60 * 60 * 1000);
+    const endedCutoff = new Date(now.getTime() - days.tripsHideEndedAfterDays * 24 * 60 * 60 * 1000);
+    return {
+      OR: [
+        { financeClosedAt: null, OR: [{ reverseOfTripId: null }, { reverseOf: { is: { financeClosedAt: null } } }], arrivalTime: { gt: endedCutoff } },
+        { financeClosedAt: { gt: closedCutoff } },
+        { reverseOf: { is: { financeClosedAt: { gt: closedCutoff } } } },
+      ],
+    };
   }
 
   /** The departure window of the trips list; null for every trip. */
@@ -1566,13 +1593,14 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
   /** A trip's page; with packageId, as that fixed package sells it, otherwise as an ordinary trip even when it is on a package. */
   async getTripById(id: string, from?: string, packageId?: string) {
     const found = await this.prisma.trip.findFirst({
-      where: { id, tripStatus: 'PUBLISHED', channelApp: true, liveStatus: { in: ['NOT_STARTED', 'ON_ROAD', 'AT_POINT', 'STOPPED'] }, ...(packageId && { packageId, ...ON_SALE_PACKAGE }) },
+      where: { id, tripStatus: 'PUBLISHED', channelApp: true, liveStatus: { in: ['NOT_STARTED', 'ON_ROAD', 'AT_POINT', 'STOPPED'] }, ...(packageId && onSalePackage(packageId)) },
       include: { ...PUBLIC_TRIP_INCLUDE, statusUpdates: APP_SALES_STATUS_UPDATES },
     });
     // Under way, the trip is shown with the points ahead of the bus, or marked closed once it has left them all; as a package only before it sets off.
     if (!found || (packageId && found.liveStatus !== 'NOT_STARTED')) throw new NotFoundException('Trip not found');
-    const trip = packageId ? found : asOrdinaryTrip(found);
-    return toPublicTrip(forDepartureArea(withSeatPrice(withAppOpenPoints(trip)), from));
+    const trip = soldAs(found, packageId);
+    const afterDeparture = await this.appSettings.flag('appBookingAfterDeparture');
+    return toPublicTrip(forDepartureArea(withSeatPrice(withAppOpenPoints(trip, Date.now(), afterDeparture)), from));
   }
 
   private async assertAssignableStaff(db: Prisma.TransactionClient, userIds: string[] = []) {
@@ -1776,7 +1804,7 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
       privateRoomPriceBasis: dto.privateRoomPriceBasis ?? 'PER_ROOM',
       housingPricePeriod: dto.housingPricePeriod ?? 'PER_STAY',
     });
-    const windowDefaults = await this.appSettings.numbers('defaultCrewOpensBeforeMinutes', 'defaultBoardingOpensBeforeMinutes', 'defaultBoardingClosesAfterMinutes', 'maxPassengersPerBooking');
+    const windowDefaults = await this.appSettings.numbers('defaultCrewOpensBeforeMinutes', 'defaultBoardingOpensBeforeMinutes', 'defaultBoardingClosesAfterMinutes', 'panelMaxPassengersPerBooking');
     const crewWindowSettings = {
       crewOpensBeforeMinutes: dto.crewOpensBeforeMinutes ?? windowDefaults.defaultCrewOpensBeforeMinutes,
       boardingOpensBeforeMinutes: dto.boardingOpensBeforeMinutes ?? windowDefaults.defaultBoardingOpensBeforeMinutes,
@@ -1801,7 +1829,11 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
       const bus = await this.resolveBus(tx, dto.busId);
       const layout = seatLayoutFor(bus);
       const seatNumbers = seatNumbersOf(layout);
-      const pkg = dto.packageId ? await assertTripFitsPackage(tx, dto.packageId, departure) : null;
+      const packageIds = tripPackageIds(dto) ?? [];
+      const fitted = [];
+      for (const packageId of packageIds) fitted.push(await assertTripFitsPackage(tx, packageId, departure));
+      // The packages on one trip share its stay, so the first one's nights stand for all of them.
+      const pkg = fitted[0] ?? null;
       // A stay with no nights given lasts as long as the package it is sold under.
       const accommodation = dto.accommodation && { ...dto.accommodation, nights: dto.accommodation.nights ?? pkg?.nights ?? undefined };
       await this.assertAssignableStaff(tx, [...(dto.driverIds ?? []), ...(dto.supervisorIds ?? [])]);
@@ -1842,7 +1874,7 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
           totalSeats: seatNumbers.length,
           availableSeats: seatNumbers.length,
           seatLayout: storedSeatLayout(layout),
-          maxSeatsPerBooking: dto.maxSeatsPerBooking ?? windowDefaults.maxPassengersPerBooking,
+          maxSeatsPerBooking: dto.maxSeatsPerBooking ?? windowDefaults.panelMaxPassengersPerBooking,
           ...crewWindowSettings,
           miqat: dto.miqat === undefined ? 'ميقات قرن المنازل' : dto.miqat.trim(),
           tripStatus: dto.tripStatus || 'DRAFT',
@@ -1850,7 +1882,7 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
           direction: dto.direction || 'ONE_WAY',
           bookingType: dto.bookingType || 'TRANSPORT_ONLY',
           busId: dto.busId || null,
-          packageId: dto.packageId || null,
+          packageDepartures: packageIds.length ? { create: packageIds.map((packageId) => ({ packageId })) } : undefined,
           busRentalPrice: dto.busRentalPrice ?? (await this.contractRent(tx, dto.busId, dto.origin, dto.destination)),
           housingPrice: dto.housingPrice ?? null,
           privateRoomPrice: dto.privateRoomPrice ?? null,
@@ -2237,6 +2269,7 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
           drivers: true,
           supervisors: true,
           accommodations: true,
+          packageDepartures: { select: { packageId: true } },
           reverseTrip: { include: { drivers: true, supervisors: true } },
           reverseOf: { select: { direction: true, departureTime: true, arrivalTime: true, estimatedArrivalAt: true } },
           _count: { select: { boardingPoints: true } },
@@ -2330,8 +2363,10 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
         crewWindowSettings.boardingOpensBeforeMinutes !== existing.boardingOpensBeforeMinutes ||
         crewWindowSettings.boardingClosesAfterMinutes !== existing.boardingClosesAfterMinutes;
 
-      const packageId = dto.packageId !== undefined ? dto.packageId || null : existing.packageId;
-      if (packageId && (packageId !== existing.packageId || departureMoved)) await assertTripFitsPackage(tx, packageId, departure);
+      // The packages the trip leaves on: a new one, or all of them when the departure moved, must take its day.
+      const packagesBefore = existing.packageDepartures.map((row) => row.packageId);
+      const packageIds = tripPackageIds(dto) ?? packagesBefore;
+      for (const packageId of packageIds) if (departureMoved || !packagesBefore.includes(packageId)) await assertTripFitsPackage(tx, packageId, departure);
 
       const busId = dto.busId !== undefined ? dto.busId || null : existing.busId;
       const bus = dto.busId !== undefined ? await this.resolveBus(tx, busId) : null;
@@ -2402,9 +2437,13 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
           direction: dto.direction,
           bookingType: dto.bookingType,
           busId: dto.busId !== undefined ? busId : undefined,
-          packageId: dto.packageId !== undefined ? dto.packageId || null : undefined,
-          // Off its package, or onto another, the trip back set with the old package no longer applies.
-          ...(packageId !== existing.packageId && { packageReturnTripId: null }),
+          // Off a package, its departure (and the trip back set for it) goes; onto a new one, it is added without a trip back yet.
+          packageDepartures: tripPackageIds(dto)
+            ? {
+                deleteMany: { packageId: { notIn: packageIds } },
+                create: packageIds.filter((packageId) => !packagesBefore.includes(packageId)).map((packageId) => ({ packageId })),
+              }
+            : undefined,
           busRentalPrice: await this.rentAfterEdit(tx, existing, { busId, origin: dto.origin ?? existing.origin, destination: dto.destination ?? existing.destination }, dto),
           housingPrice: dto.housingPrice,
           privateRoomPrice: dto.privateRoomPrice,
@@ -3398,4 +3437,11 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
     }, TRIP_TX_OPTIONS);
     return { success: true };
   }
+}
+
+/** The packages a trip form sent: packageIds, or the single packageId of an older panel; undefined leaves them as they are. */
+function tripPackageIds(dto: { packageId?: string | null; packageIds?: string[] }) {
+  if (dto.packageIds !== undefined) return [...new Set(dto.packageIds.filter(Boolean))];
+  if (dto.packageId !== undefined) return dto.packageId ? [dto.packageId] : [];
+  return undefined;
 }

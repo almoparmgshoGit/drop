@@ -20,13 +20,32 @@ export function packageGroupTotal(pkg: PackagePrices, persons: number) {
   return halalas([pkg.price, pkg.price2, pkg.price3, pkg.price4][persons - 1]);
 }
 
+/** One of a trip's package departures: the package, and the trip back its price covers. */
+export type TripDeparture<P> = { packageId: string; returnTripId: string | null; package: P };
+
+/** The Prisma include of a trip's package departures, with the package fields asked for. */
+export const departuresWith = <S extends Prisma.PackageSelect>(select: S) =>
+  ({ packageDepartures: { select: { packageId: true, returnTripId: true, package: { select } } } }) as const;
+
+/** The trip as one package sells it, or as an ordinary trip when packageId is empty or not one of its packages. */
+export type SoldTrip<T, P> = Omit<T, 'packageDepartures'> & { packageId: string | null; packageReturnTripId: string | null; package: P | null };
+
+/** Whether the trip is an outbound of that package. */
+export const isOnPackage = (trip: { packageDepartures: { packageId: string }[] }, packageId: string | null | undefined) =>
+  !!packageId && trip.packageDepartures.some((row) => row.packageId === packageId);
+
 /**
- * A trip as a booking buys it. A trip on a fixed package sells as the package only when the booking is for that package
- * (the packages tab, or the counter's fixed packages); otherwise it is an ordinary trip at its own type and price, so its
- * package (price, group size, all-inclusive stay) is left out.
+ * A trip as a booking buys it. A trip may be on several fixed packages; it sells as one of them only when the booking is for
+ * that package (the packages tab, or the counter's fixed packages), with that package's price and trip back. Otherwise it is
+ * an ordinary trip at its own type and price, so no package (price, group size, all-inclusive stay) is on it.
  */
-export function soldAs<T extends { packageId: string | null; package?: unknown }>(trip: T, packageId: string | null | undefined): T {
-  return packageId && trip.packageId === packageId ? trip : { ...trip, packageId: null, package: null };
+export function soldAs<T extends { packageDepartures: TripDeparture<unknown>[] }>(
+  trip: T,
+  packageId: string | null | undefined,
+): SoldTrip<T, T['packageDepartures'][number]['package']> {
+  const { packageDepartures, ...rest } = trip;
+  const row = packageId ? packageDepartures.find((departure) => departure.packageId === packageId) : undefined;
+  return { ...rest, packageId: row?.packageId ?? null, packageReturnTripId: row?.returnTripId ?? null, package: row?.package ?? null };
 }
 
 /** The totals customers choose from, in riyals, one per group size. */

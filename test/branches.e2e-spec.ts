@@ -331,9 +331,8 @@ describe('Branches, their staff and counter bookings', () => {
         expect(map).toMatchObject({ singlesOverflowPercent: 70, singlesOverflowReached: false });
         // A family, which is what a booking is when no category is sent, sits anywhere, the singles section included.
         await book(['48']).expect(201);
-        // Singles may not take a family seat while their section still has room.
-        const singles = await book(['2'], 'SINGLES').expect(400);
-        expect(singles.body.message).toContain('من مقاعد العائلات');
+        // At the branch counter the employee may seat individuals in family seats at any time (the app may not).
+        await book(['2'], 'SINGLES').expect(201);
 
         // Men alone are an individuals booking and a woman makes it a family one, whatever section was picked.
         const men = await book(['3'], 'FAMILY', 'MALE').expect(400);
@@ -347,10 +346,8 @@ describe('Branches, their staff and counter bookings', () => {
         expect(saved.find((row) => row.id === singlesOk.body.legs[0].id)?.category).toBe('SINGLES');
         expect(saved.find((row) => row.id === familyOk.body.legs[0].id)?.category).toBe('FAMILY');
 
-        // With the singles section full, a family seat opens to singles only once the bus is booked to the trip's percent.
+        // The map still reports the app's overflow rule: open once the bus is booked to the trip's percent.
         await book(['45', '47', '49'], 'SINGLES').expect(201);
-        const notYet = await book(['5'], 'SINGLES').expect(400);
-        expect(notYet.body.message).toContain('بعد امتلاء الباص بنسبة 70%');
         await prisma.trip.update({ where: { id: trip.id }, data: { singlesOverflowPercent: 10 } });
         expect(await seatMap()).toMatchObject({ singlesOverflowPercent: 10, singlesOverflowReached: true });
         await book(['5'], 'SINGLES').expect(201);

@@ -656,13 +656,11 @@ model Trip {
   convoyFollowers            Trip[]                @relation("TripConvoy")
   /// 1 for the first bus, 2 for the next, and so on.
   convoyOrder                Int                   @default(1)
-  packageId                  String?
-  package                    Package?              @relation(fields: [packageId], references: [id], onDelete: SetNull)
-  /// On a fixed package's outbound: the trip its customers come back on. The package price covers both trips and the stay,
-  /// so a package booking takes seats on the two together and pays once.
-  packageReturnTripId        String?
-  packageReturn              Trip?                 @relation("PackageReturn", fields: [packageReturnTripId], references: [id], onDelete: SetNull)
-  packageOutbounds           Trip[]                @relation("PackageReturn")
+  /// The fixed packages this trip is an outbound of, each with its own trip back. A trip may be on several packages and
+  /// still sells as an ordinary trip; it is sold as one of them only when the booking names that package.
+  packageDepartures          PackageDeparture[]    @relation("PackageDepartureOutbound")
+  /// Package departures whose customers come back on this trip.
+  packageReturnOf            PackageDeparture[]    @relation("PackageDepartureReturn")
   reverseEnabled             Boolean               @default(false)
   reverseOpenPercent         Int                   @default(0)
   /// How full the whole bus must be (%) before a singles booking, finding the singles section full, may take family seats.
@@ -741,7 +739,6 @@ model Trip {
   @@index([codePeriod, codeNumber])
   @@index([executedAt])
   @@index([convoyLeadId])
-  @@index([packageReturnTripId])
 }
 
 model TripImage {
@@ -912,45 +909,46 @@ model Accommodation {
 }
 
 model Package {
-  id                String           @id @default(uuid())
+  id                String             @id @default(uuid())
   name              String
   description       String?
   /// What one person pays for the whole package. A package is sold to one to four people, each size at its own total.
-  price             Decimal          @db.Decimal(10, 2)
+  price             Decimal            @db.Decimal(10, 2)
   /// The total for two people together, not each.
-  price2            Decimal          @db.Decimal(10, 2)
+  price2            Decimal            @db.Decimal(10, 2)
   /// The total for three people together.
-  price3            Decimal          @db.Decimal(10, 2)
+  price3            Decimal            @db.Decimal(10, 2)
   /// The total for four people together, the most one package booking takes.
-  price4            Decimal          @db.Decimal(10, 2)
-  nights            Int              @default(1)
-  type              String           @default("OMRA")
+  price4            Decimal            @db.Decimal(10, 2)
+  nights            Int                @default(1)
+  type              String             @default("OMRA")
   startDate         DateTime?
   endDate           DateTime?
-  status            PackageStatus    @default(DRAFT)
+  status            PackageStatus      @default(DRAFT)
   terms             String?
-  createdAt         DateTime         @default(now())
-  updatedAt         DateTime         @updatedAt
-  trips             Trip[]
+  createdAt         DateTime           @default(now())
+  updatedAt         DateTime           @updatedAt
+  /// The trips the package leaves on, each with the trip its customers come back on.
+  departures        PackageDeparture[]
   images            PackageImage[]
   services          PackageService[]
-  kind              PackageKind      @default(FIXED)
+  kind              PackageKind        @default(FIXED)
   /// A custom package's route: the outbound runs origin to destination and the return back.
   origin            String?
   destination       String?
   hotelId           String?
-  hotel             Hotel?           @relation(fields: [hotelId], references: [id], onDelete: Restrict)
+  hotel             Hotel?             @relation(fields: [hotelId], references: [id], onDelete: Restrict)
   /// What one bed in a shared room costs a person a night.
-  nightlyBedPrice   Decimal?         @db.Decimal(10, 2)
+  nightlyBedPrice   Decimal?           @db.Decimal(10, 2)
   /// What a private room costs a night, whoever shares it.
-  nightlyRoomPrice  Decimal?         @db.Decimal(10, 2)
+  nightlyRoomPrice  Decimal?           @db.Decimal(10, 2)
   /// The customer picks any outbound leaving at this hour or later, in Riyadh time.
-  minDepartureHour  Int              @default(17)
-  bookings          Booking[]        @relation("CustomPackageBookings")
+  minDepartureHour  Int                @default(17)
+  bookings          Booking[]          @relation("CustomPackageBookings")
   /// Bookings sold as this fixed package (its trips also sell as ordinary trips).
-  fixedBookings     Booking[]        @relation("FixedPackageBookings")
+  fixedBookings     Booking[]          @relation("FixedPackageBookings")
   /// A fixed package's repeat: the trips leaving on its weekday are put on it with their returns, like its first departure.
-  repeatEvery       PackageRepeat    @default(NONE)
+  repeatEvery       PackageRepeat      @default(NONE)
   /// 0 Sunday … 6 Saturday, in Riyadh.
   repeatWeekday     Int?
   /// Monthly and yearly: which of the month's weekdays, 1 to 4, or 5 for the last one.
@@ -958,7 +956,23 @@ model Package {
   /// Yearly: the month, 1 to 12.
   repeatMonth       Int?
   /// Trips the office took off the package by hand, so the repeat never puts them back.
-  repeatSkipTripIds String[]         @default([])
+  repeatSkipTripIds String[]           @default([])
+}
+
+/// A fixed package's departure: the outbound trip, and the trip back its price covers. A trip may carry several packages.
+model PackageDeparture {
+  id           String   @id @default(uuid())
+  packageId    String
+  package      Package  @relation(fields: [packageId], references: [id], onDelete: Cascade)
+  tripId       String
+  trip         Trip     @relation("PackageDepartureOutbound", fields: [tripId], references: [id], onDelete: Cascade)
+  returnTripId String?
+  returnTrip   Trip?    @relation("PackageDepartureReturn", fields: [returnTripId], references: [id], onDelete: SetNull)
+  createdAt    DateTime @default(now())
+
+  @@unique([packageId, tripId])
+  @@index([tripId])
+  @@index([returnTripId])
 }
 
 model PackageImage {
@@ -1063,9 +1077,13 @@ model Bus {
   seatCount          Int                 @default(49)
   officeId           String?
   office             BusOffice?          @relation(fields: [officeId], references: [id], onDelete: Restrict)
-  /// Where singles sit on this bus, from seat to seat; every other seat is the family section.
-  singlesFromSeat    Int                 @default(26)
-  singlesToSeat      Int                 @default(49)
+  /// The settings' vehicle type (id in the vehicleTypes setting), or none. The vehicle has the type's kind and seats, and
+  /// follows its seat rules for whatever it leaves empty.
+  vehicleTypeId      String?
+  /// This vehicle's own singles range, from seat to seat; every other seat is the family section. Both empty follow the
+  /// vehicle type's range, or the settings' drawn to the vehicle's size.
+  singlesFromSeat    Int?
+  singlesToSeat      Int?
   /// Whether a traveller booking alone may sit in the family section: never, or only a woman.
   soloTravelerPolicy SoloTravelerPolicy  @default(SINGLES_ONLY)
   status             BusStatus           @default(ACTIVE)

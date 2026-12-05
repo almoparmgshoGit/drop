@@ -13,6 +13,7 @@ import { passengerWeights } from '../../common/utils/housing-price.util';
 import { tripInCity } from '../../common/utils/branch-city.util';
 import { allocate, toHalalas, toSar } from '../bookings/bookings.service';
 import { compareSeats } from '../../common/utils/seat-label.util';
+import { journeyCodeOf } from '../../common/utils/trip-code.util';
 import { PROFILE_ACCOUNT_SELECT, PROFILE_PASSENGER_SELECT, passengerProfiles } from '../../common/utils/passenger-profile.util';
 
 export type ManifestActor = { userId: string; permissions: string[] };
@@ -352,6 +353,59 @@ export class ManifestsService {
     const data = { columns: [...new Set(dto.columns)], note: dto.note?.trim() || null, passengerNotes };
     await this.prisma.tripHousingSheet.upsert({ where: { tripId }, create: { tripId, ...data }, update: data });
     return { success: true };
+  }
+
+  /**
+   * The whole DR journey's inventory in one sheet: the way there and the way back, each with its passengers,
+   * and their sums together. Either leg opens it; a way back cancelled with nothing sold on it is left out.
+   */
+  async getJourneyInventory(tripId: string) {
+    const LEG = { id: true, tripCode: true, origin: true, destination: true, departureTime: true, tripStatus: true, codeNumber: true, codePeriod: true, _count: { select: { bookings: true } } } as const;
+    const trip = await this.prisma.trip.findUnique({
+      where: { id: tripId },
+      select: { ...LEG, reverseTrip: { select: LEG }, reverseOf: { select: { ...LEG, reverseTrip: { select: LEG } } } },
+    });
+    if (!trip) throw new NotFoundException('الرحلة غير موجودة');
+    const outbound = trip.reverseOf ?? trip;
+    const back = trip.reverseOf ? trip : trip.reverseTrip;
+    const legs = back && (back.tripStatus !== 'CANCELLED' || back._count.bookings > 0) ? [outbound, back] : [outbound];
+    const inventories = await Promise.all(legs.map((leg) => this.getInventory(leg.id)));
+
+    const sum = (pick: (totals: (typeof inventories)[number]['totals']) => number) => toSar(inventories.reduce((total, inv) => total + toHalalas(pick(inv.totals)), 0));
+    const places = new Map<string, { place: string; cash: number; network: number; transfer: number; wallet: number; total: number }>();
+    for (const row of inventories.flatMap((inv) => inv.places)) {
+      const tally = places.get(row.place) ?? { place: row.place, cash: 0, network: 0, transfer: 0, wallet: 0, total: 0 };
+      (['cash', 'network', 'transfer', 'wallet', 'total'] as const).forEach((key) => { tally[key] += toHalalas(row[key]); });
+      places.set(row.place, tally);
+    }
+    return {
+      journeyCode: journeyCodeOf(outbound),
+      origin: outbound.origin,
+      destination: outbound.destination,
+      legs: legs.map((leg, index) => ({
+        id: leg.id,
+        tripCode: leg.tripCode,
+        role: index === 0 ? 'OUTBOUND' : 'RETURN',
+        origin: leg.origin,
+        destination: leg.destination,
+        departureTime: leg.departureTime,
+        tripStatus: leg.tripStatus,
+        ...inventories[index],
+      })),
+      places: [...places.values()].map((p) => ({ place: p.place, cash: toSar(p.cash), network: toSar(p.network), transfer: toSar(p.transfer), wallet: toSar(p.wallet), total: toSar(p.total) })),
+      totals: {
+        passengers: inventories.reduce((total, inv) => total + inv.totals.passengers, 0),
+        cash: sum((t) => t.cash),
+        network: sum((t) => t.network),
+        transfer: sum((t) => t.transfer),
+        wallet: sum((t) => t.wallet),
+        retained: sum((t) => t.retained),
+        income: sum((t) => t.income),
+        busRental: sum((t) => t.busRental),
+        hotelCost: sum((t) => t.hotelCost),
+        net: sum((t) => t.net),
+      },
+    };
   }
 
   async getInventory(tripId: string) {

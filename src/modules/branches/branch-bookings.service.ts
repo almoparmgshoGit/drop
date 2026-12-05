@@ -24,7 +24,7 @@ import { CollectionsService } from '../cash/collections.service';
 import { CreateJourneyDto, CustomerDto, JourneyQuoteDto, TripSearchQuery } from './branches.dto';
 import { identityData, idTypeOfNumber } from '../../common/utils/identity.util';
 import { cityTripWhere, servedCity } from '../../common/utils/branch-city.util';
-import { PACKAGE_MAX_PERSONS, PACKAGE_PRICE_SELECT, packageGroupTotal, packagePriceTiers, soldAs } from '../../common/utils/package-price.util';
+import { PACKAGE_MAX_PERSONS, PACKAGE_PRICE_SELECT, SoldTrip, departuresWith, isOnPackage, packageGroupTotal, packagePriceTiers, soldAs } from '../../common/utils/package-price.util';
 import { seatPricing } from '../../common/utils/dynamic-pricing.util';
 import { assertBookingOpened, bookingOpenedWhere } from '../../common/utils/booking-opens.util';
 import { compareSeats, seatLabel } from '../../common/utils/seat-label.util';
@@ -70,14 +70,15 @@ const JOURNEY_TRIP = {
   housingPriceMode: true,
   privateRoomPriceBasis: true,
   housingPricePeriod: true,
-  packageId: true,
-  packageReturnTripId: true,
-  package: { select: { ...PACKAGE_PRICE_SELECT, status: true } },
+  // Every package the trip leaves on; soldAs keeps the one the counter sells it as, or none.
+  ...departuresWith({ ...PACKAGE_PRICE_SELECT, status: true }),
   hotelBookings: { where: { status: 'CONFIRMED' as const }, select: { hotelId: true } },
   convoyLeadId: true,
 } satisfies Prisma.TripSelect;
 
-type JourneyTrip = Prisma.TripGetPayload<{ select: typeof JOURNEY_TRIP }>;
+type FoundTrip = Prisma.TripGetPayload<{ select: typeof JOURNEY_TRIP }>;
+/** A trip as this booking sells it: with the package it is sold as, or none. */
+type JourneyTrip = SoldTrip<FoundTrip, FoundTrip['packageDepartures'][number]['package']>;
 
 /** Staff-facing words for the last thing that happened to a booking. */
 function describeLastChange(action: string, before: any, after: any): string {
@@ -164,10 +165,10 @@ export class BranchBookingsService {
   }
 
   /**
-   * Trips as the counter lists them: one bus per convoy, the linked trip the other way, the hotel and the price. Priced as
-   * their package only for the fixed packages list; anywhere else a trip on a package is an ordinary trip.
+   * Trips as the counter lists them: one bus per convoy, the linked trip the other way, the hotel and the price. A trip on a
+   * package is an ordinary trip here; the fixed packages list prices its departures as their package.
    */
-  private async counterTrips(where: Prisma.TripWhereInput, take = 100, asPackage = false) {
+  private async counterTrips(where: Prisma.TripWhereInput, take = 100) {
     const items = await this.prisma.trip.findMany({
         where,
         orderBy: { departureTime: 'asc' },
@@ -184,7 +185,6 @@ export class BranchBookingsService {
           price: true,
           pricingRules: true,
           bookingType: true,
-          package: { select: PACKAGE_PRICE_SELECT },
           boardingPoints: { select: { id: true, name: true, time: true } },
           hotelBookings: { where: { status: 'CONFIRMED' }, select: { hotelId: true } },
           reverseOfTripId: true,
@@ -192,13 +192,10 @@ export class BranchBookingsService {
           reverseTrip: { select: { id: true, convoyLeadId: true } },
           convoyLeadId: true,
           convoyOrder: true,
-          packageId: true,
-          packageReturnTripId: true,
         },
       });
     // A trip on several buses sells its buses in order, at the counter as in the app.
-    return oneBusPerConvoy(items).map(({ package: packaged, price, pricingRules, hotelBookings, reverseOfTripId, reverseOf, reverseTrip, ...trip }) => {
-      const pack = asPackage ? packaged : null;
+    return oneBusPerConvoy(items).map(({ price, pricingRules, hotelBookings, reverseOfTripId, reverseOf, reverseTrip, ...trip }) => {
       return {
         ...trip,
         // The trip it is linked to in the other direction, either way round, so a round trip books the pair together.
@@ -209,9 +206,9 @@ export class BranchBookingsService {
         isReturn: !!reverseOfTripId,
         // The counter starts the stay at the trip's own hotel, whose price the trip already set.
         hotelIds: [...new Set(hotelBookings.map((row) => row.hotelId))],
-        price: pack ? Number(pack.price) : seatPricing({ price, pricingRules, ...trip }).price / 100,
-        basePrice: Number(pack?.price ?? price),
-        packagePriceTiers: pack ? packagePriceTiers(pack) : null,
+        price: seatPricing({ price, pricingRules, ...trip }).price / 100,
+        basePrice: Number(price),
+        packagePriceTiers: null as ReturnType<typeof packagePriceTiers> | null,
       };
     });
   }
@@ -243,26 +240,45 @@ export class BranchBookingsService {
   async fixedPackages(actor?: { userId: string; permissions: string[] }) {
     const now = new Date();
     const open = await this.openTripsWhere(now, actor);
-    const packaged: Prisma.TripWhereInput = { ...open, package: { kind: 'FIXED', status: 'PUBLISHED' } };
-    const outbound = await this.counterTrips({ ...packaged, reverseOfTripId: null }, 300, true);
-    const ids = [...new Set(outbound.map((trip) => trip.packageId).filter((id): id is string => !!id))];
+    // A trip may be on several packages: each package lists it with the trip back it set for it.
+    const rows = await this.prisma.packageDeparture.findMany({
+      where: { package: { kind: 'FIXED', status: 'PUBLISHED' }, trip: { ...open, reverseOfTripId: null } },
+      select: { packageId: true, tripId: true, returnTripId: true },
+      take: 2000,
+    });
+    const ids = [...new Set(rows.map((row) => row.packageId))];
     if (ids.length === 0) return [];
-    // A package's trip back is the one set on its outbound; it carries no package of its own.
-    const backIds = [...new Set(outbound.map((trip) => trip.packageReturnTripId).filter((id): id is string => !!id))];
-    const back = backIds.length ? await this.counterTrips({ ...open, id: { in: backIds } }, 300) : [];
+    // A package's trip back is the one set on its departure; it carries no package of its own.
+    const backIds = [...new Set(rows.map((row) => row.returnTripId).filter((id): id is string => !!id))];
+    const [outbound, back] = await Promise.all([
+      this.counterTrips({ ...open, reverseOfTripId: null, packageDepartures: { some: { packageId: { in: ids } } } }, 300),
+      backIds.length ? this.counterTrips({ ...open, id: { in: backIds } }, 300) : [],
+    ]);
     const packages = await this.prisma.package.findMany({
       where: { id: { in: ids } },
       orderBy: { name: 'asc' },
       select: { id: true, name: true, description: true, nights: true, startDate: true, endDate: true, ...PACKAGE_PRICE_SELECT, services: { select: { service: { select: { name: true } } } } },
     });
-    return packages.map(({ services, price, price2, price3, price4, ...pkg }) => ({
-      ...pkg,
-      services: services.map((row) => row.service.name),
-      priceTiers: packagePriceTiers({ price, price2, price3, price4 }),
-      maxPersons: PACKAGE_MAX_PERSONS,
-      departures: outbound.filter((trip) => trip.packageId === pkg.id),
-      returns: back.filter((trip) => outbound.some((row) => row.packageId === pkg.id && row.packageReturnTripId === trip.id)),
-    }));
+    return packages.map(({ services, price, price2, price3, price4, ...pkg }) => {
+      const priceTiers = packagePriceTiers({ price, price2, price3, price4 });
+      const mine = rows.filter((row) => row.packageId === pkg.id);
+      // The bus the counter lists may be another bus of the departure's trip; the trip back is the one set on the trip itself.
+      const departureOf = (trip: { id: string; convoyLeadId: string | null }) =>
+        mine.find((row) => row.tripId === trip.id && row.returnTripId) ?? mine.find((row) => row.tripId === trip.convoyLeadId) ?? mine.find((row) => row.tripId === trip.id);
+      const departures = outbound.flatMap((trip) => {
+        const row = departureOf(trip);
+        // Priced as this package: its total for the group's size.
+        return row ? [{ ...trip, packageId: pkg.id, packageReturnTripId: row.returnTripId, price: Number(price), basePrice: Number(price), packagePriceTiers: priceTiers }] : [];
+      });
+      return {
+        ...pkg,
+        services: services.map((row) => row.service.name),
+        priceTiers,
+        maxPersons: PACKAGE_MAX_PERSONS,
+        departures,
+        returns: back.filter((trip) => departures.some((row) => row.packageReturnTripId === trip.id)),
+      };
+    });
   }
 
   async seatMap(tripId: string) {
@@ -529,7 +545,8 @@ export class BranchBookingsService {
 
     const found = await db.trip.findMany({ where: { id: { in: dto.legs.map((leg) => leg.tripId) } }, select: JOURNEY_TRIP });
     // Sold as the fixed package only from the counter's fixed packages; otherwise each trip is an ordinary trip, the same rule as the app.
-    if (dto.packageId && found.find((trip) => trip.id === outbound?.tripId)?.packageId !== dto.packageId) {
+    const outboundFound = found.find((trip) => trip.id === outbound?.tripId);
+    if (dto.packageId && !(outboundFound && isOnPackage(outboundFound, dto.packageId))) {
       throw new BadRequestException('رحلة الذهاب ليست من رحلات هذه الباقة');
     }
     const trips = found.map((trip) => soldAs(trip, dto.packageId));
@@ -735,7 +752,7 @@ export class BranchBookingsService {
           const seats: (string | null)[] = leg.seats.map((seat) => seat || null);
           const picked = seats.filter((seat): seat is string => !!seat);
           if (passengers.length > leg.trip.maxSeatsPerBooking) throw new BadRequestException(`الحد الأقصى ${leg.trip.maxSeatsPerBooking} مقاعد في الحجز الواحد`);
-          await this.bookings.assertSeatRules(leg.trip, picked, category, passengers.map((passenger) => passenger.gender ?? null));
+          await this.bookings.assertSeatRules(leg.trip, picked, category, passengers.map((passenger) => passenger.gender ?? null), true);
           if (picked.length > 0) {
             const claimed = await tx.seat.updateMany({
               where: { tripId: leg.trip.id, seatNumber: { in: picked }, ...available },

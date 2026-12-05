@@ -1,6 +1,7 @@
 import { Injectable, ServiceUnavailableException } from '@nestjs/common';
 import { PrismaService } from './prisma.service';
 import { SinglesRange } from '../utils/singles-seats.util';
+import { BusSeatsRow, SinglesSource, VEHICLE_TYPES_KEY, VehicleType, parseVehicleTypes, resolveBusSingles, typeOfBus } from '../utils/vehicle-types.util';
 import { SoloTravelerPolicy } from '@prisma/client';
 
 /** Numbers the code used to hard-code; the panel can now change them, and these remain the values until it does. */
@@ -71,7 +72,41 @@ export const NUMBER_SETTINGS = {
   scheduleOpenDaysBefore: 7,
   /** How long seats offered to the next customer on a full trip's waiting list stay held for them. */
   waitlistOfferMinutes: 15,
+  // The panel's own copies of settings the app also has. Unsaved, each follows the app's value (PANEL_FALLBACKS).
+  /** The travellers limit a new trip's form suggests; the app's maxPassengersPerBooking is its search screen's. */
+  panelMaxPassengersPerBooking: 5,
+  /** How long before departure a trip joins the panel's live map, and how long after arrival it stays there. */
+  panelTrackingOpensBeforeHours: 2,
+  panelTrackingClosesAfterHours: 2,
+  /** Days after arrival that a trip whose account is still open leaves the trips page's default view. */
+  tripsHideEndedAfterDays: 30,
+  /** Days after its account was closed that a trip leaves the trips page's default view; 0 hides it at once. */
+  tripsHideClosedAfterDays: 3,
 } as const;
+
+/**
+ * A panel copy left unsaved reads the app setting it was split from, so splitting the section changed no running value:
+ * before the split both channels used the one key.
+ */
+export const PANEL_FALLBACKS: Partial<Record<keyof typeof NUMBER_SETTINGS, keyof typeof NUMBER_SETTINGS>> = {
+  panelMaxPassengersPerBooking: 'maxPassengersPerBooking',
+  panelTrackingOpensBeforeHours: 'trackingOpensBeforeHours',
+  panelTrackingClosesAfterHours: 'trackingClosesAfterHours',
+};
+
+/** Every number setting with its saved value, a panel copy falling back to its app setting, else the default. */
+export function resolveNumberSettings(saved: Map<string, number>): Record<keyof typeof NUMBER_SETTINGS, number> {
+  const valid = (key: string) => {
+    const value = saved.get(key);
+    return value !== undefined && Number.isFinite(value) ? value : undefined;
+  };
+  return Object.fromEntries(
+    (Object.keys(NUMBER_SETTINGS) as (keyof typeof NUMBER_SETTINGS)[]).map((key) => {
+      const fallback = PANEL_FALLBACKS[key];
+      return [key, valid(key) ?? (fallback ? (valid(fallback) ?? NUMBER_SETTINGS[fallback]) : NUMBER_SETTINGS[key])];
+    }),
+  ) as Record<keyof typeof NUMBER_SETTINGS, number>;
+}
 
 /** When booking opens on a weekly trip's monthly draft: once published, on the 1st of its month, or some days before that. */
 export const BOOKING_OPENS_MODES = ['ON_PUBLISH', 'MONTH_START', 'DAYS_BEFORE'] as const;
@@ -86,6 +121,8 @@ export const FLAG_SETTINGS = {
   ticketCompensationAutomatic: false,
   /** Customers may join the waiting list of a full trip from the app. */
   waitlistEnabled: true,
+  /** Once the bus sets off, the app keeps selling from the boarding points ahead of it. Off: the app stops at departure. */
+  appBookingAfterDeparture: true,
 } as const;
 
 export type NumberSetting = keyof typeof NUMBER_SETTINGS;
@@ -107,30 +144,54 @@ export class AppSettingsService {
   constructor(private prisma: PrismaService) {}
 
   async numbers<K extends NumberSetting>(...keys: K[]): Promise<Record<K, number>> {
-    const rows = await this.prisma.setting.findMany({ where: { key: { in: keys } } });
-    const saved = new Map(rows.map((row) => [row.key, Number(row.value)]));
-    return Object.fromEntries(
-      keys.map((key) => {
-        const value = saved.get(key);
-        return [key, value !== undefined && Number.isFinite(value) ? value : NUMBER_SETTINGS[key]];
-      }),
-    ) as Record<K, number>;
+    const wanted = [...keys, ...keys.flatMap((key) => PANEL_FALLBACKS[key] ?? [])];
+    const rows = await this.prisma.setting.findMany({ where: { key: { in: wanted } } });
+    const all = resolveNumberSettings(new Map(rows.map((row) => [row.key, Number(row.value)])));
+    return Object.fromEntries(keys.map((key) => [key, all[key]])) as Record<K, number>;
   }
 
   async number(key: NumberSetting) {
     return (await this.numbers(key))[key];
   }
 
-  /** A bus's own range, or the settings' while the trip has no bus yet. A bus can be assigned after the trip went on sale. */
   /** The singles range and who may book alone in the family section; a trip without a bus follows the settings and keeps solos with the singles. */
   async seatRules(busId: string | null | undefined): Promise<{ range: SinglesRange; soloPolicy: SoloTravelerPolicy }> {
     const bus = busId ? await this.prisma.bus.findUnique({ where: { id: busId }, select: { soloTravelerPolicy: true } }) : null;
     return { range: await this.singlesRange(busId), soloPolicy: bus?.soloTravelerPolicy ?? 'SINGLES_ONLY' };
   }
 
-  /** How full the bus must be before singles, their section full, may take family seats: the trip's own percent, or the settings'. */
-  async singlesOverflowPercent(trip: { singlesOverflowPercent?: number | null }) {
-    return trip.singlesOverflowPercent ?? (await this.number('singlesOverflowPercent'));
+  /**
+   * How full the bus must be before singles, their section full, may take family seats: the trip's own percent, else its
+   * vehicle type's, else the settings'.
+   */
+  async singlesOverflowPercent(trip: { singlesOverflowPercent?: number | null; busId: string | null }) {
+    if (trip.singlesOverflowPercent != null) return trip.singlesOverflowPercent;
+    return (await this.typeOverflowPercent(trip.busId)) ?? (await this.number('singlesOverflowPercent'));
+  }
+
+  /** The percent the bus's vehicle type sets, or null when it has no type or the type leaves it to the settings. */
+  async typeOverflowPercent(busId: string | null | undefined): Promise<number | null> {
+    if (!busId) return null;
+    const bus = await this.prisma.bus.findUnique({ where: { id: busId }, select: { seatCount: true, vehicleTypeId: true } });
+    if (!bus?.vehicleTypeId) return null;
+    return typeOfBus(bus, await this.vehicleTypes())?.singlesOverflowPercent ?? null;
+  }
+
+  async vehicleTypes(): Promise<VehicleType[]> {
+    const row = await this.prisma.setting.findUnique({ where: { key: VEHICLE_TYPES_KEY } });
+    return parseVehicleTypes(row?.value);
+  }
+
+  /** The settings' own range, for a trip with no bus and as the base every vehicle without a range of its own is drawn from. */
+  async defaultSinglesRange(): Promise<SinglesRange> {
+    const defaults = await this.numbers('defaultSinglesFromSeat', 'defaultSinglesToSeat');
+    return { from: defaults.defaultSinglesFromSeat, to: defaults.defaultSinglesToSeat };
+  }
+
+  /** Where singles sit on a vehicle row and where that came from: the vehicle itself, its type, or the settings. */
+  async busSingles(bus: BusSeatsRow): Promise<{ range: SinglesRange; source: SinglesSource }> {
+    const [types, settings] = await Promise.all([this.vehicleTypes(), this.defaultSinglesRange()]);
+    return resolveBusSingles(bus, types, settings);
   }
 
   /** How long freed seats stay held for the next in the waiting list: the trip's own minutes, or the settings'. */
@@ -138,11 +199,13 @@ export class AppSettingsService {
     return trip.waitlistOfferMinutes ?? (await this.number('waitlistOfferMinutes'));
   }
 
+  /** The bus's range (its own, its type's or the settings' for its size), or the settings' while the trip has no bus yet. */
   async singlesRange(busId: string | null | undefined): Promise<SinglesRange> {
-    const bus = busId ? await this.prisma.bus.findUnique({ where: { id: busId }, select: { singlesFromSeat: true, singlesToSeat: true } }) : null;
-    if (bus) return { from: bus.singlesFromSeat, to: bus.singlesToSeat };
-    const defaults = await this.numbers('defaultSinglesFromSeat', 'defaultSinglesToSeat');
-    return { from: defaults.defaultSinglesFromSeat, to: defaults.defaultSinglesToSeat };
+    const bus = busId
+      ? await this.prisma.bus.findUnique({ where: { id: busId }, select: { seatCount: true, vehicleTypeId: true, singlesFromSeat: true, singlesToSeat: true } })
+      : null;
+    if (bus) return (await this.busSingles(bus)).range;
+    return this.defaultSinglesRange();
   }
 
   /** How the fixed weekly trips are drafted month by month, and when booking on them opens. */

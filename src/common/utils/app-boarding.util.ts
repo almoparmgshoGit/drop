@@ -52,9 +52,11 @@ export const hasSetOff = (trip: { liveStatus: string; departureTime: Date }, now
  * The boarding points a customer can still book from in the app. Before the bus sets off, every point. Once it has, only
  * the points ahead of it: the point it stands at and every point it left are closed, and with no word from the crew a
  * point whose time has passed is closed too. Nothing once the trip's boarding window has closed, as its tickets stop then.
+ * With `afterDeparture` off (the settings' appBookingAfterDeparture), nothing at all once the bus has set off.
  */
-export function appOpenPoints<T extends Point>(trip: AppSalesTrip & { boardingPoints: T[] }, now = Date.now()): T[] {
+export function appOpenPoints<T extends Point>(trip: AppSalesTrip & { boardingPoints: T[] }, now = Date.now(), afterDeparture = true): T[] {
   if (!hasSetOff(trip, now)) return trip.boardingPoints;
+  if (!afterDeparture) return [];
   if (!['NOT_STARTED', 'ON_ROAD', 'AT_POINT'].includes(trip.liveStatus)) return [];
   if (now >= trip.arrivalTime.getTime() || now > crewWindow(trip, now).boardingClosesAt.getTime()) return [];
   const ordered = inTravelOrder(trip.boardingPoints);
@@ -79,4 +81,5 @@ export function appOpenPoints<T extends Point>(trip: AppSalesTrip & { boardingPo
 }
 
 /** Whether the app still sells the trip from at least one point. */
-export const appStillSells = (trip: AppSalesTrip, now = Date.now()) => !hasSetOff(trip, now) || appOpenPoints(trip, now).length > 0;
+export const appStillSells = (trip: AppSalesTrip, now = Date.now(), afterDeparture = true) =>
+  !hasSetOff(trip, now) || appOpenPoints(trip, now, afterDeparture).length > 0;

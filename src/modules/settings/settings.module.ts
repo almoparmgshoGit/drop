@@ -1,13 +1,14 @@
-import { BadRequestException, Body, Controller, ForbiddenException, Get, HttpCode, Injectable, Module, Post, Put, Req } from '@nestjs/common';
+import { BadRequestException, Body, ConflictException, Controller, ForbiddenException, Get, HttpCode, Injectable, Module, Post, Put, Req } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { randomUUID } from 'crypto';
 import { VehicleKind } from '@prisma/client';
 import { Transform, Type } from 'class-transformer';
 import { ArrayMaxSize, IsArray, IsBoolean, IsEnum, IsIn, IsInt, IsNumber, IsObject, IsOptional, IsString, Length, Matches, Max, MaxLength, Min, ValidateNested } from 'class-validator';
 import { PrismaService } from '../../common/services/prisma.service';
-import { AppSettingsService, BOOKING_OPENS_MODES, FLAG_SETTINGS, NUMBER_SETTINGS, SCHEDULE_TEXT_DEFAULTS } from '../../common/services/app-settings.service';
+import { AppSettingsService, BOOKING_OPENS_MODES, FLAG_SETTINGS, NUMBER_SETTINGS, SCHEDULE_TEXT_DEFAULTS, resolveNumberSettings } from '../../common/services/app-settings.service';
 import { BUS_SEAT_COUNT, MAX_BUS_SEATS, MIN_SMALL_VEHICLE_SEATS, seatLimitsFor } from '../../common/utils/bus-layout.util';
-import { assertSinglesFitRange, assertValidSinglesRange } from '../../common/utils/singles-seats.util';
+import { SinglesRange, assertSinglesFitRange, assertValidSinglesRange } from '../../common/utils/singles-seats.util';
+import { BusSeatsRow, VEHICLE_TYPES_KEY, VehicleType, resolveBusSingles, typeSinglesRange } from '../../common/utils/vehicle-types.util';
 import { openTripsWhere } from '../buses/buses.service';
 import { IntegrationsService } from '../../common/services/integrations.service';
 import { RoutingService } from '../../common/services/routing.service';
@@ -307,6 +308,42 @@ class UpdateSettingsDto {
   waitlistEnabled?: boolean;
 
   @IsOptional()
+  @IsBoolean()
+  appBookingAfterDeparture?: boolean;
+
+  /** The panel's copies, with the same limits as the app's. */
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(20)
+  panelMaxPassengersPerBooking?: number;
+
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(48)
+  panelTrackingOpensBeforeHours?: number;
+
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(48)
+  panelTrackingClosesAfterHours?: number;
+
+  /** When the trips page stops showing an ended trip, by whether its account is closed. */
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(365)
+  tripsHideEndedAfterDays?: number;
+
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(365)
+  tripsHideClosedAfterDays?: number;
+
+  @IsOptional()
   @IsInt()
   @Min(1)
   @Max(168)
@@ -506,25 +543,11 @@ class UpdateSettingsDto {
 }
 
 /**
- * The vehicle types the fleet is made of, e.g. "حافلة 49 راكب" or "فان 13 راكب". Choosing one on the vehicle form fills
- * its kind and seat count, which stay editable: the type is only a starting point, and a vehicle keeps its own count, so
- * editing or removing a type here changes no vehicle and no trip. Kept as one JSON setting, read whole and saved whole.
+ * The vehicle types the fleet is made of (see vehicle-types.util), each with the seat rules its vehicles follow by default:
+ * where singles sit, every other seat being the families', and how full the bus must be before singles may take family
+ * seats. Kept as one JSON setting, read whole and saved whole.
  */
-const VEHICLE_TYPES_KEY = 'vehicleTypes';
 const MAX_VEHICLE_TYPES = 30;
-
-type VehicleType = { id: string; name: string; kind: VehicleKind; seatCount: number };
-
-/** What the client listed, until the settings page saves its own list. */
-const DEFAULT_VEHICLE_TYPES: VehicleType[] = [
-  { id: 'bus-49', name: 'حافلة 49 راكب', kind: 'BUS', seatCount: 49 },
-  { id: 'bus-50', name: 'حافلة 50 راكب', kind: 'BUS', seatCount: 50 },
-  { id: 'coaster-28', name: 'كوستر 28 راكب', kind: 'MINIBUS', seatCount: 28 },
-  { id: 'van-13', name: 'فان 13 راكب', kind: 'VAN', seatCount: 13 },
-];
-
-const isVehicleType = (row: any): row is VehicleType =>
-  !!row && typeof row.id === 'string' && typeof row.name === 'string' && Object.values(VehicleKind).includes(row.kind) && Number.isInteger(row.seatCount);
 
 class VehicleTypeDto {
   /** Left out for a new type; kept for an existing one so the forms can tell which type a choice was. */
@@ -544,6 +567,24 @@ class VehicleTypeDto {
   @Min(MIN_SMALL_VEHICLE_SEATS)
   @Max(MAX_BUS_SEATS)
   seatCount: number;
+
+  /** Where singles sit on this type's vehicles; every other seat is the families'. Checked against seatCount on save. */
+  @IsInt({ message: 'بداية مقاعد الأفراد رقم صحيح' })
+  @Min(1)
+  @Max(MAX_BUS_SEATS)
+  singlesFromSeat: number;
+
+  @IsInt({ message: 'نهاية مقاعد الأفراد رقم صحيح' })
+  @Min(1)
+  @Max(MAX_BUS_SEATS)
+  singlesToSeat: number;
+
+  /** Empty follows the general settings' percent. */
+  @IsOptional()
+  @IsInt({ message: 'نسبة الفتح رقم صحيح' })
+  @Min(1, { message: 'نسبة الفتح من 1 إلى 100' })
+  @Max(100, { message: 'نسبة الفتح من 1 إلى 100' })
+  singlesOverflowPercent?: number | null;
 }
 
 class UpdateVehicleTypesDto {
@@ -593,7 +634,7 @@ class SettingsService {
 
   private async numberValues() {
     const rows = await this.prisma.setting.findMany({ where: { key: { in: Object.keys(NUMBER_SETTINGS) } } });
-    return { ...NUMBER_SETTINGS, ...Object.fromEntries(rows.map((row) => [row.key, Number(row.value)])) };
+    return resolveNumberSettings(new Map(rows.map((row) => [row.key, Number(row.value)])));
   }
 
   private async flagValues() {
@@ -687,7 +728,7 @@ class SettingsService {
         crewOpensBeforeMinutes: numbers.defaultCrewOpensBeforeMinutes,
         boardingOpensBeforeMinutes: numbers.defaultBoardingOpensBeforeMinutes,
         boardingClosesAfterMinutes: numbers.defaultBoardingClosesAfterMinutes,
-        maxSeatsPerBooking: numbers.maxPassengersPerBooking,
+        maxSeatsPerBooking: numbers.panelMaxPassengersPerBooking,
         // A new trip's form shows it as the value an empty field follows.
         singlesOverflowPercent: numbers.singlesOverflowPercent,
         waitlistOfferMinutes: numbers.waitlistOfferMinutes,
@@ -713,10 +754,13 @@ class SettingsService {
       throw new BadRequestException('يوجد أكثر من بند لنفس عدد الأيام في سياسة إلغاء السكن');
     }
     if (dto.defaultSinglesFromSeat !== undefined || dto.defaultSinglesToSeat !== undefined) {
-      const current = await this.appSettings.singlesRange(null);
+      const current = await this.appSettings.defaultSinglesRange();
       const range = { from: dto.defaultSinglesFromSeat ?? current.from, to: dto.defaultSinglesToSeat ?? current.to };
       assertValidSinglesRange(range);
       await assertSinglesFitRange(this.prisma, { busId: null, ...openTripsWhere() }, range);
+      // Vehicles with no range of their own and no type that sets one are drawn from these settings too.
+      const types = await this.appSettings.vehicleTypes();
+      await this.assertFollowersFit((bus) => resolveBusSingles(bus, types, range).range, (bus) => resolveBusSingles(bus, types, current).range);
     }
     await this.prisma.$transaction(
       Object.entries(dto)
@@ -732,41 +776,90 @@ class SettingsService {
     return this.getAdmin();
   }
 
-  /** The saved list, or the defaults until one is saved. A row damaged by hand is skipped rather than breaking the forms. */
-  private async storedVehicleTypes(): Promise<VehicleType[]> {
-    const row = await this.prisma.setting.findUnique({ where: { key: VEHICLE_TYPES_KEY } });
-    if (!row) return DEFAULT_VEHICLE_TYPES;
-    try {
-      const parsed = JSON.parse(row.value);
-      return Array.isArray(parsed) ? parsed.filter(isVehicleType) : DEFAULT_VEHICLE_TYPES;
-    } catch {
-      return DEFAULT_VEHICLE_TYPES;
+  /**
+   * Refuses a change of seat rules that would leave a single already seated, on a trip still to run, outside the singles
+   * section of a vehicle that follows the rules being changed: the vehicles with no range of their own.
+   */
+  private async assertFollowersFit(nextRange: (bus: BusSeatsRow) => SinglesRange, currentRange: (bus: BusSeatsRow) => SinglesRange) {
+    const buses = await this.prisma.bus.findMany({
+      where: { singlesFromSeat: null, trips: { some: openTripsWhere() } },
+      select: { id: true, plateNumber: true, seatCount: true, vehicleTypeId: true, singlesFromSeat: true, singlesToSeat: true },
+    });
+    for (const bus of buses) {
+      const next = nextRange(bus);
+      const current = currentRange(bus);
+      if (next.from === current.from && next.to === current.to) continue;
+      await assertSinglesFitRange(this.prisma, { busId: bus.id, ...openTripsWhere() }, next);
     }
   }
 
-  /** The types, plus what the vehicle form needs to fill a new vehicle from one: the limits per kind and the singles settings. */
+  /**
+   * The types, each with its seat rules filled in (a type saved before it had any shows the settings' for its size) and how
+   * many vehicles are linked to it, plus what the vehicle form needs: the limits per kind and the general seat settings.
+   */
   async getVehicleTypes() {
-    const [types, singles] = await Promise.all([this.storedVehicleTypes(), this.appSettings.singlesRange(null)]);
+    const [types, singles, overflowPercent, linked] = await Promise.all([
+      this.appSettings.vehicleTypes(),
+      this.appSettings.defaultSinglesRange(),
+      this.appSettings.number('singlesOverflowPercent'),
+      this.prisma.bus.groupBy({ by: ['vehicleTypeId'], where: { vehicleTypeId: { not: null } }, _count: { _all: true } }),
+    ]);
+    const counts = new Map(linked.map((row) => [row.vehicleTypeId, row._count._all]));
     return {
-      types,
+      types: types.map((type) => {
+        const range = typeSinglesRange(type, singles);
+        return { ...type, singlesFromSeat: range.from, singlesToSeat: range.to, singlesOverflowPercent: type.singlesOverflowPercent ?? null, vehicleCount: counts.get(type.id) ?? 0 };
+      }),
       limits: Object.fromEntries(Object.values(VehicleKind).map((kind) => [kind, seatLimitsFor(kind)])),
       singlesDefaults: singles,
+      singlesOverflowPercent: overflowPercent,
     };
   }
 
   async updateVehicleTypes(dto: UpdateVehicleTypesDto) {
     const seen = new Set<string>();
-    const types = dto.types.map((type) => {
+    const types: VehicleType[] = dto.types.map((type) => {
       const limits = seatLimitsFor(type.kind);
       if (type.seatCount < limits.min || type.seatCount > limits.max) {
         throw new BadRequestException(`«${type.name}»: المقاعد من ${limits.min} إلى ${limits.max} لهذه الفئة`);
       }
-      const key = type.name.replace(/s+/g, ' ').toLowerCase();
+      const range = { from: type.singlesFromSeat, to: type.singlesToSeat };
+      if (range.from < 1 || range.to > type.seatCount || range.from > range.to) {
+        throw new BadRequestException(`«${type.name}»: مقاعد الأفراد بين 1 و${type.seatCount}، وبدايتها لا تتجاوز نهايتها`);
+      }
+      if (range.from === 1 && range.to === type.seatCount) throw new BadRequestException(`«${type.name}»: اترك مقاعد للعائلات`);
+      const key = type.name.replace(/\s+/g, ' ').toLowerCase();
       if (seen.has(key)) throw new BadRequestException(`نوع المركبة «${type.name}» مكرر`);
       seen.add(key);
-      return { id: type.id || randomUUID().slice(0, 8), name: type.name, kind: type.kind, seatCount: type.seatCount };
+      return {
+        id: type.id || randomUUID().slice(0, 8),
+        name: type.name,
+        kind: type.kind,
+        seatCount: type.seatCount,
+        singlesFromSeat: range.from,
+        singlesToSeat: range.to,
+        singlesOverflowPercent: type.singlesOverflowPercent ?? null,
+      };
     });
     if (new Set(types.map((type) => type.id)).size !== types.length) throw new BadRequestException('يوجد نوعان بنفس المعرّف');
+
+    // A linked vehicle has its type's seats, so a type in use keeps its seats and cannot go while vehicles are linked to it.
+    const [current, settings, linked] = await Promise.all([
+      this.appSettings.vehicleTypes(),
+      this.appSettings.defaultSinglesRange(),
+      this.prisma.bus.findMany({ where: { vehicleTypeId: { not: null } }, select: { plateNumber: true, kind: true, seatCount: true, vehicleTypeId: true } }),
+    ]);
+    for (const bus of linked) {
+      const was = current.find((type) => type.id === bus.vehicleTypeId);
+      if (!was) continue;
+      const next = types.find((type) => type.id === was.id);
+      if (!next) throw new ConflictException(`النوع «${was.name}» مرتبطة به مركبات منها ${bus.plateNumber}: غيّر نوعها أولًا`);
+      if (next.kind !== bus.kind || next.seatCount !== bus.seatCount) {
+        throw new ConflictException(`النوع «${was.name}» مرتبطة به مركبات منها ${bus.plateNumber} بـ ${bus.seatCount} مقعدًا، فلا تتغير فئته ولا عدد مقاعده`);
+      }
+    }
+    await this.assertFollowersFit((bus) => resolveBusSingles(bus, types, settings).range, (bus) => resolveBusSingles(bus, current, settings).range);
+
     const value = JSON.stringify(types);
     await this.prisma.setting.upsert({ where: { key: VEHICLE_TYPES_KEY }, create: { key: VEHICLE_TYPES_KEY, value }, update: { value } });
     return this.getVehicleTypes();

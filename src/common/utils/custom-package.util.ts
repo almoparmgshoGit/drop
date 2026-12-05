@@ -139,7 +139,8 @@ export async function loadCustomPackage(db: Prisma.TransactionClient, id: string
   return pkg;
 }
 
-type JourneyTrip = { origin: string; destination: string; departureTime: Date; package: unknown; tripCode: string };
+/** A trip as the booking sells it: `package` is set only when it is sold as a fixed package (soldAs). */
+type JourneyTrip = { origin: string; destination: string; departureTime: Date; package?: unknown; tripCode: string };
 
 /**
  * Checks the customer's own journey against the package: an outbound on its route leaving at its hour or later, a return
