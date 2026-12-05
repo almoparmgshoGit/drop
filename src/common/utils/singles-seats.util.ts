@@ -71,11 +71,13 @@ export function singlesRangeFor(settings: SinglesRange, seatCount: number): Sing
 /**
  * A bus can reach a trip after it went on sale, and a range can change while bookings exist. Nobody already seated is
  * moved silently: the change is refused and names the single who would end up outside the section, so staff can move that
- * passenger first. Families sit anywhere, so a family inside the new section is no obstacle.
+ * passenger first. Families sit anywhere, so a family inside the new section is no obstacle. A trip that already left is
+ * history: nobody books or moves on it any more, so its seating never stops a bus being assigned to it (e.g. back-filling
+ * past trips) or a range being changed.
  */
-export async function assertSinglesFitRange(db: Pick<Prisma.TransactionClient, 'bookingPassenger'>, trips: Prisma.TripWhereInput, range: SinglesRange) {
+export async function assertSinglesFitRange(db: Pick<Prisma.TransactionClient, 'bookingPassenger'>, trips: Prisma.TripWhereInput, range: SinglesRange, now = new Date()) {
   const passengers = await db.bookingPassenger.findMany({
-    where: { seatNumber: { not: null }, booking: { category: 'SINGLES', status: { not: 'CANCELLED' }, trip: trips } },
+    where: { seatNumber: { not: null }, booking: { category: 'SINGLES', status: { not: 'CANCELLED' }, trip: { AND: [trips, { departureTime: { gt: now } }] } } },
     select: { seatNumber: true, booking: { select: { trip: { select: { tripCode: true } } } } },
   });
   const outside = passengers.find((passenger) => !isSinglesSeat(passenger.seatNumber!, range));
