@@ -26,7 +26,7 @@ const MOVEMENTS: Partial<Record<CashMovementType, { label: string; sign: 1 | -1;
   EXPENSE_REVERSAL: { label: 'إلغاء سداد مصروف', sign: 1, group: 'expenses' },
   REMITTANCE_OUT: { label: 'توريد للمالك أو البنك', sign: -1, group: 'remitted' },
   REMITTANCE_RETURN: { label: 'إرجاع توريد ملغى', sign: 1, group: 'remitted' },
-  // CASHIER_FLOAT and CASHIER_HANDOVER move cash between the branch's own boxes, so the statement leaves them out.
+  // CASHIER_FLOAT, CASHIER_HANDOVER and CASHIER_HANDOVER_OUT move cash between the branch's own boxes, so the statement leaves them out.
 };
 const COLLECTION_LABELS: Record<string, string> = { NETWORK: 'تحصيل حجز شبكة / مدى', TRANSFER: 'تحصيل حجز تحويل بنكي' };
 const REMITTANCE_STATUS: Record<string, string> = { PENDING: 'بانتظار التأكيد', RECEIVED: 'مستلَم', MATCHED: 'مطابق', DIFFERENCE: 'فيه فرق', REJECTED: 'مرفوض' };
@@ -96,7 +96,7 @@ export class BranchStatementService {
     const [movements, collections, remittances, generals, fixedPayments, postings, waiting, profit, bookings, drawer] = await Promise.all([
       sessions.length
         ? this.prisma.cashMovement.findMany({
-            where: { sessionId: { in: [...sessionOf.keys()] }, type: { notIn: ['CASHIER_FLOAT', 'CASHIER_HANDOVER'] } },
+            where: { sessionId: { in: [...sessionOf.keys()] }, type: { notIn: ['CASHIER_FLOAT', 'CASHIER_HANDOVER', 'CASHIER_HANDOVER_OUT'] } },
             orderBy: { createdAt: 'asc' },
             select: {
               id: true,

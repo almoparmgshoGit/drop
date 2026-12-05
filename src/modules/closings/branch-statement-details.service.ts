@@ -34,7 +34,8 @@ export const MOVEMENT_LABELS: Record<CashMovementType, string> = {
   REMITTANCE_OUT: 'توريد للمالك أو البنك',
   REMITTANCE_RETURN: 'إرجاع توريد ملغى',
   CASHIER_FLOAT: 'عهدة افتتاح لصندوق كاشير',
-  CASHIER_HANDOVER: 'تسليم صندوق كاشير',
+  CASHIER_HANDOVER: 'مستلم من صندوق كاشير',
+  CASHIER_HANDOVER_OUT: 'تسليم للصندوق الأساسي',
 };
 /** Which way a movement moves its drawer. */
 export const MOVEMENT_SIGN: Record<CashMovementType, 1 | -1> = {
@@ -51,6 +52,7 @@ export const MOVEMENT_SIGN: Record<CashMovementType, 1 | -1> = {
   REMITTANCE_RETURN: 1,
   CASHIER_FLOAT: -1,
   CASHIER_HANDOVER: 1,
+  CASHIER_HANDOVER_OUT: -1,
 };
 const BOOKING_STATUS: Record<string, [string, Variant]> = {
   PENDING: ['بانتظار الدفع', 'warning'],
@@ -574,6 +576,7 @@ export class BranchStatementDetailsService {
       { key: 'remitted', label: 'مورَّد', amount: -sar(b.remitted) },
       { key: 'floats', label: 'عهد افتتاح للكاشير', amount: -sar(b.cashierFloats) },
       { key: 'handovers', label: 'مستلم من الكاشير', amount: sar(b.cashierHandovers) },
+      { key: 'handedOver', label: 'مسلَّم للصندوق الأساسي', amount: -sar(b.handedOver) },
     ].filter((line) => line.key === 'opening' || line.amount !== 0);
     return {
       id: session.id,

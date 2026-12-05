@@ -790,14 +790,15 @@ export class BookingsService {
   }
 
   /**
-   * A hotel the customer added to a transport booking: on a round trip it runs from the outbound's day to the linked
-   * return's, the nights not the customer's to choose; one way, the nights chosen from the outbound's day; on return only,
-   * the nights chosen before the trip back, checking out on its day.
+   * A hotel the customer added to a transport booking. The nights are never the customer's to choose (only packages are):
+   * on a round trip they are the days between the outbound and the linked return, neither travel day counted (out on the
+   * 1st, back on the 5th: in on the 2nd, out on the 5th, 3 nights); one way, the trip's own nights from the day after it
+   * leaves; on return only, the trip's own nights before the trip back, checking out on its day.
    */
   private async priceChosenStay(
     db: Prisma.TransactionClient,
     chosen: { hotelId: string; roomType: RoomType; nights?: number; privateRooms?: number },
-    seated: { trip: HousingTerms & { package: unknown; departureTime: Date; hotelBookings: { hotelId: string }[] }; seats: string[] }[],
+    seated: { trip: HousingTerms & { package: unknown; departureTime: Date; hotelBookings: { hotelId: string }[]; accommodations: { nights: number | null }[] }; seats: string[] }[],
     { returnOnly = false, family = false } = {},
   ) {
     if (seated.some((row) => row.trip.package)) throw new BadRequestException('الباقة تشمل سكنها، فلا يُضاف لها فندق آخر');
@@ -805,23 +806,25 @@ export class BookingsService {
     if (seated.length > 1 && seated[1].trip.departureTime < seated[0].trip.departureTime) throw new BadRequestException('أرسل رحلة الذهاب أولًا ثم رحلة العودة');
     const persons = seated[0].seats.length;
     const tripDay = new Date(`${riyadhDate(seated[0].trip.departureTime)}T00:00:00Z`);
+    const DAY = 24 * 3_600_000;
+    // Whatever nights an older app still sends are ignored.
+    const picked = { hotelId: chosen.hotelId, roomType: chosen.roomType, privateRooms: chosen.privateRooms };
     let stay: { hotelId: string; roomType: RoomType; nights: number; privateRooms?: number };
+    let checkIn: Date;
     if (seated[1] && !returnOnly) {
       const returnDay = new Date(`${riyadhDate(seated[1].trip.departureTime)}T00:00:00Z`);
-      const nights = Math.round((returnDay.getTime() - tripDay.getTime()) / (24 * 3_600_000));
-      if (nights < 1) throw new BadRequestException('رحلة العودة في نفس يوم الذهاب، فلا ليالي للسكن');
-      stay = { ...chosen, nights };
+      const nights = Math.round((returnDay.getTime() - tripDay.getTime()) / DAY) - 1;
+      if (nights < 1) throw new BadRequestException('لا توجد ليالٍ للسكن بين يوم الذهاب ويوم العودة');
+      stay = { ...picked, nights };
+      checkIn = new Date(tripDay.getTime() + DAY);
     } else {
-      if (!chosen.nights) throw new BadRequestException('اختر عدد ليالي السكن');
-      stay = { ...chosen, nights: chosen.nights };
+      const nights = Math.max(1, seated[0].trip.accommodations[0]?.nights ?? 1);
+      stay = { ...picked, nights };
+      checkIn = returnOnly ? new Date(tripDay.getTime() - nights * DAY) : new Date(tripDay.getTime() + DAY);
     }
-    const checkIn = returnOnly ? new Date(tripDay.getTime() - stay.nights * 24 * 3_600_000) : tripDay;
     const checkInDay = checkIn.toISOString().slice(0, 10);
-    const checkOut = returnOnly ? tripDay : new Date(checkIn.getTime() + stay.nights * 24 * 3_600_000);
-    if (returnOnly && checkInDay < riyadhDate(new Date())) throw new BadRequestException('ليالي السكن تبدأ قبل اليوم، قلّل عدد الليالي');
-    if (seated[1] && checkOut.toISOString().slice(0, 10) > riyadhDate(seated[1].trip.departureTime)) {
-      throw new BadRequestException('ليالي السكن تتجاوز موعد رحلة العودة، قلّل عدد الليالي');
-    }
+    const checkOut = returnOnly ? tripDay : new Date(checkIn.getTime() + stay.nights * DAY);
+    if (returnOnly && checkInDay < riyadhDate(new Date())) throw new BadRequestException('ليالي سكن هذه الرحلة تبدأ قبل اليوم، فلا يُضاف لها سكن');
     const hotel = await db.hotel.findUnique({ where: { id: stay.hotelId }, select: { ...CHOSEN_STAY_HOTEL_SELECT, isActive: true } });
     if (!hotel?.isActive) throw new BadRequestException('الفندق غير موجود أو موقوف');
     const terms = this.stayTerms(hotel, seated.map((row) => row.trip));

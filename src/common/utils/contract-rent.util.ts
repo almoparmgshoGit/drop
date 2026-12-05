@@ -18,10 +18,35 @@ const rateFor = <T extends RateRow>(rates: T[], origin: string, destination: str
 /** The bus's own price table first, then its office's (which has one-way prices only). */
 const quoteFrom = (busRates: RateRow[], officeRates: RateRow[], origin: string, destination: string): RentQuote => {
   const own = rateFor(busRates, origin, destination);
-  if (own && (own.price !== null || own.roundTripPrice)) return { oneWay: own.price, roundTrip: own.roundTripPrice ?? null, source: 'BUS' };
   const office = rateFor(officeRates, origin, destination);
-  return office ? { oneWay: office.price, roundTrip: null, source: 'OFFICE' } : NO_QUOTE;
+  // A price the bus leaves empty falls back to its office's, so a bus with only a round-trip price keeps the office's one-way.
+  const oneWay = own?.price ?? office?.price ?? null;
+  const roundTrip = own?.roundTripPrice ?? null;
+  if (oneWay === null && roundTrip === null) return NO_QUOTE;
+  return { oneWay, roundTrip, source: own && (own.price !== null || roundTrip !== null) ? 'BUS' : 'OFFICE' };
 };
+
+/**
+ * A rent typed on a trip whose bus has no price for the route yet becomes the bus's price for that route (one way, or
+ * round trip), since there was nothing there to override. A route that already has the price is left alone: a typed
+ * figure is then the trip's own. Returns whether the bus's settings took it.
+ */
+export async function rememberBusRate(
+  db: Prisma.TransactionClient,
+  busId: string,
+  origin: string,
+  destination: string,
+  field: 'price' | 'roundTripPrice',
+  value: Prisma.Decimal,
+) {
+  const quote = await rentQuote(db, busId, origin, destination);
+  if ((field === 'price' ? quote.oneWay : quote.roundTrip) !== null) return false;
+  const rates = await db.busRate.findMany({ where: { busId } });
+  const row = rateFor(rates, origin, destination);
+  if (row) await db.busRate.update({ where: { id: row.id }, data: { [field]: value } });
+  else await db.busRate.create({ data: { busId, origin: origin.trim(), destination: destination.trim(), [field]: value } });
+  return true;
+}
 
 /** The rent the trip form shows for a bus on a route, before anyone types one in. */
 export async function rentQuote(db: Prisma.TransactionClient, busId: string | null | undefined, origin: string, destination: string): Promise<RentQuote> {

@@ -3,7 +3,7 @@ import { FilesInterceptor } from '@nestjs/platform-express';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
 import { RequirePermission } from '../../common/decorators/auth.decorators';
-import { CloseSessionDto, IssueCustodyDto, OpenCashierBoxDto, OpenSessionDto, PageQuery, SaveBranchDto, SettleCustodyDto, UpdateBranchDto, VoidCustodyExpenseDto } from './cash.dto';
+import { CloseSessionDto, HandOverDto, IssueCustodyDto, OpenCashierBoxDto, OpenSessionDto, PageQuery, SaveBranchDto, SettleCustodyDto, UpdateBranchDto, VoidCustodyExpenseDto } from './cash.dto';
 import { CustodyExpensesService } from './custody-expenses.service';
 import { CashService, MAX_INVOICE_BYTES, MAX_INVOICES, UploadedInvoice } from './cash.service';
 
@@ -80,10 +80,18 @@ export class CashController {
   }
 
   @Post('sessions/:id/close')
-  @RequirePermission('cash.operate')
-  @ApiOperation({ summary: 'Close a drawer against the counted cash' })
+  // A cashier closes their own box; the service decides who may close which box.
+  @RequirePermission('cash.operate', 'bookings.create')
+  @ApiOperation({ summary: 'Close a drawer against the counted cash; a cashier box hands its counted cash to the main box' })
   closeSession(@Req() req, @Param('id') id: string, @Body() dto: CloseSessionDto) {
     return this.cash.closeSession(req.user, id, dto);
+  }
+
+  @Post('sessions/:id/handover')
+  @RequirePermission('cash.operate', 'bookings.create')
+  @ApiOperation({ summary: "A cashier hands part of their own box's cash to the main box; the box stays open" })
+  handOver(@Req() req, @Param('id') id: string, @Body() dto: HandOverDto) {
+    return this.cash.handOver(req.user, id, dto);
   }
 
   @Get('custody-options')

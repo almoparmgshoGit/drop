@@ -96,6 +96,7 @@ export const AUDIT_EVENTS: Record<string, Event> = {
   'PATCH /cash/branches/:id': on('cash', 'تعديل فرع'),
   'POST /cash/branches/:branchId/sessions': on('cash', 'فتح الصندوق اليومي'),
   'POST /cash/sessions/:id/close': on('cash', 'إقفال الصندوق اليومي'),
+  'POST /cash/sessions/:id/handover': on('cash', 'تسليم نقد الكاشير للصندوق الأساسي'),
   'POST /cash/branches/:branchId/custodies': on('cash', 'صرف عهدة'),
   'POST /cash/custodies/:id/settle': on('cash', 'تسوية عهدة'),
   'POST /cash/custody-expenses/:id/void': on('cash', 'رفض مصروف عهدة'),

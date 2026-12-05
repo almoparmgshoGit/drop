@@ -31,7 +31,7 @@ import { tripRatingSummaries } from '../../common/utils/trip-ratings.util';
 import { RIYADH_OFFSET_MS, addDays, formatRiyadhDate, formatRiyadhTime, riyadhDate, riyadhDayRange, riyadhMonth, riyadhMonthRange, startOfRiyadhMonth, toHijriLabel } from '../../common/utils/time.util';
 import { bookingOpenedWhere, bookingOpensAtFor, startOfNextRiyadhMonth } from '../../common/utils/booking-opens.util';
 import { applyBusServices, busServiceRows } from '../../common/utils/bus-services.util';
-import { fillContractRent, outboundShare, rentQuote, syncTripRent } from '../../common/utils/contract-rent.util';
+import { fillContractRent, outboundShare, rememberBusRate, rentQuote, syncTripRent } from '../../common/utils/contract-rent.util';
 import { WEEKLY_HORIZON_DAYS, nextWeeklyDate, nextYearlyDate, riyadhWeekday } from '../../common/utils/recurrence.util';
 import { AppSettingsService } from '../../common/services/app-settings.service';
 
@@ -1697,9 +1697,38 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
       const fields = this.rentFields({ busRentManual: dto.returnBusRentManual, busRentalPrice: dto.returnBusRentalPrice }, back);
       await tx.trip.update({ where: { id: back.id }, data: { ...fields, busRentRoundTotal: null } });
     }
-    await syncTripRent(tx, { id: { in: [trip.id, ...(back ? [back.id] : [])] } });
+    await this.settleTripRent(tx, [trip.id, ...(back ? [back.id] : [])]);
     const after = await this.rentSnapshot(tx, trip.id);
     if (before !== after) await assertTripAccountOpen(tx, trip.id, 'تغيير إيجار الباص');
+  }
+
+  /**
+   * Prices the trips from their bus's settings after a save. A rent typed where the bus had no price for the route is first
+   * saved to the bus's settings, and the trip then follows them like any other; one typed over an existing price stays the
+   * trip's own. A trip whose settings price would come out other than what was typed keeps it as its own.
+   */
+  private async settleTripRent(tx: Prisma.TransactionClient, ids: string[]) {
+    const remembered: { id: string; busRentalPrice: Prisma.Decimal | null; busRentRoundTotal: Prisma.Decimal | null }[] = [];
+    for (const id of ids) {
+      const trip = await tx.trip.findUnique({
+        where: { id },
+        select: { id: true, busId: true, origin: true, destination: true, busRentManual: true, busRentalPrice: true, busRentRoundTotal: true },
+      });
+      if (!trip?.busId || !trip.busRentManual) continue;
+      const split = trip.busRentRoundTotal;
+      const value = split ?? trip.busRentalPrice;
+      if (value === null) continue;
+      if (!(await rememberBusRate(tx, trip.busId, trip.origin, trip.destination, split ? 'roundTripPrice' : 'price', value))) continue;
+      remembered.push(trip);
+      await tx.trip.update({ where: { id }, data: { busRentManual: false } });
+    }
+    await syncTripRent(tx, { id: { in: ids } });
+    for (const typed of remembered) {
+      const now = await tx.trip.findUniqueOrThrow({ where: { id: typed.id }, select: { busRentalPrice: true } });
+      if (typed.busRentalPrice && now.busRentalPrice?.equals(typed.busRentalPrice)) continue;
+      await tx.trip.update({ where: { id: typed.id }, data: { busRentManual: true, busRentalPrice: typed.busRentalPrice, busRentRoundTotal: typed.busRentRoundTotal } });
+      await syncTripRent(tx, { id: { in: ids } });
+    }
   }
 
   /** The rents of a trip and its way back, as one string to compare before and after a save. */
@@ -1978,7 +2007,7 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
       // Crew only see published trips, so a draft is announced when it is published.
       if (trip.tripStatus === 'PUBLISHED') await this.notifications.toTripCrew(tx, 'CREW_TRIP_ASSIGNED', trip.id);
       // Left to the settings, the rent is priced from the bus's table now, so the form and the accounts show it at once.
-      await syncTripRent(tx, { id: trip.id });
+      await this.settleTripRent(tx, [trip.id]);
       for (const [idx, entry] of (dto.extraBuses ?? []).entries()) await this.addConvoyBus(tx, trip, entry, idx + 2, actor);
       await this.syncDraftReverse(tx, trip.id);
       // The month's numbers follow the departure dates, so a trip made later for an earlier day takes the earlier number.

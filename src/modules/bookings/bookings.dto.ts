@@ -91,7 +91,7 @@ export class CustomerStayDto {
   @IsEnum(RoomType)
   roomType: RoomType;
 
-  /** Chosen one way and return only; on a round trip the stay runs from the outbound's day to the return's, whatever is sent. */
+  /** Ignored: the server sets the nights (round trip: the days between the two trips; otherwise the trip's own nights). Kept for older apps. */
   @IsOptional()
   @IsInt()
   @Min(1)

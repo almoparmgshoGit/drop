@@ -402,6 +402,22 @@ describe('Buses, drivers and office statements (e2e)', () => {
       expect(Number(await rentOf(typed.id))).toBe(2200);
     });
 
+    it("saves a rent typed for a route the bus has no price for into the bus's settings; a later edit is the trip's own", async () => {
+      const bus = await createBus(null);
+      const first = await createTrip(bus, { busRentManual: true, busRentalPrice: 1700 });
+      expect(Number(first.busRentalPrice)).toBe(1700);
+      const rate = await prisma.busRate.findFirstOrThrow({ where: { busId: bus.id } });
+      expect(Number(rate.price)).toBe(1700);
+      expect((await prisma.trip.findUniqueOrThrow({ where: { id: first.id } })).busRentManual).toBe(false);
+
+      const second = await createTrip(bus);
+      expect(Number(second.busRentalPrice)).toBe(1700);
+      await request(http()).put(`${API}/trips/${second.id}`).set(admin.auth).send({ busRentManual: true, busRentalPrice: 1600 }).expect(200);
+      expect(Number(await rentOf(second.id))).toBe(1600);
+      expect(Number((await prisma.busRate.findFirstOrThrow({ where: { busId: bus.id } })).price)).toBe(1700);
+      expect(Number(await rentOf(first.id))).toBe(1700);
+    });
+
     it('puts half of a round-trip rent typed on the outbound on its way back', async () => {
       const bus = await createBus(null, { rates: [route()] });
       const outbound = await createTrip(bus, withBack());

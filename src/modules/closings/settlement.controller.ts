@@ -3,7 +3,7 @@ import { FilesInterceptor } from '@nestjs/platform-express';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
 import { RequirePermission } from '../../common/decorators/auth.decorators';
-import { MAX_INVOICE_BYTES, MAX_INVOICES, UploadedInvoice } from '../cash/cash.service';
+import { CashService, MAX_INVOICE_BYTES, MAX_INVOICES, UploadedInvoice } from '../cash/cash.service';
 import { BranchStatementDetailsService } from './branch-statement-details.service';
 import { BranchStatementService } from './branch-statement.service';
 import { FinancialIndicatorsService } from './financial-indicators.service';
@@ -295,5 +295,24 @@ export class BranchStatementController {
   @ApiOperation({ summary: "A branch's account statement for a period: cash in and out, remittances, expenses, trips' profit and net" })
   statement(@Req() req, @Query() query: BranchStatementQuery) {
     return this.statements.statement(req.user, query.branchId, query.from, query.to);
+  }
+}
+
+/** سجل الصندوق on the cash page: one box's movements with the running balance, for its cashier or the branch's manager. */
+@ApiTags('Cash')
+@Controller('cash')
+@ApiBearerAuth()
+export class CashBoxLogController {
+  constructor(
+    private cash: CashService,
+    private details: BranchStatementDetailsService,
+  ) {}
+
+  @Get('sessions/:id/movements')
+  @RequirePermission('cash.view')
+  @ApiOperation({ summary: "One box's movements, oldest first, each with the running balance" })
+  async movements(@Req() req, @Param('id') id: string) {
+    await this.cash.assertMayReadBox(req.user, id);
+    return this.details.box(id);
   }
 }

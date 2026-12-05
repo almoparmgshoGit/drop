@@ -305,8 +305,10 @@ enum CashMovementType {
   REMITTANCE_RETURN
   /// Out of the main box: the float a cashier's box opened with.
   CASHIER_FLOAT
-  /// Into the main box: what a closing cashier's box counted.
+  /// Into the main box: cash a cashier handed over, during the day or counted at closing.
   CASHIER_HANDOVER
+  /// Out of a cashier's box: what the cashier handed to the main box during the day.
+  CASHIER_HANDOVER_OUT
 }
 
 enum CustodyStatus {

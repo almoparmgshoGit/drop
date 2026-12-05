@@ -100,6 +100,13 @@ export class OpenCashierBoxDto {
   openingBalance: number;
 }
 
+export class HandOverDto {
+  @IsNumber({ maxDecimalPlaces: 2 }, { message: 'مبلغ التسليم غير صحيح' })
+  @Min(0.01, { message: 'أدخل مبلغ التسليم' })
+  @Max(MAX_AMOUNT)
+  amount: number;
+}
+
 export class CloseSessionDto {
   @IsNumber({ maxDecimalPlaces: 2 }, { message: 'النقد الفعلي غير صحيح' })
   @Min(0, { message: 'النقد الفعلي لا يكون سالبًا' })
