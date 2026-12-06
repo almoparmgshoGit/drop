@@ -18,7 +18,7 @@ import { lockTripsWithLinked, ridesBack, takeLinkedPlaces, takeLinkedSeats, take
 import { halalas, netBookingFigures, paymentFigures } from '../../common/utils/payment.util';
 import { normalizeSaudiPhone } from '../../common/utils/phone.util';
 import { signTicketToken } from '../../common/utils/ticket-token.util';
-import { allocate, BookingsService, holdAvailableTo, randomCode, toSar } from '../bookings/bookings.service';
+import { allocate, BookingsService, randomCode, toSar } from '../bookings/bookings.service';
 import { CashActor, CashService } from '../cash/cash.service';
 import { CollectionsService } from '../cash/collections.service';
 import { CreateJourneyDto, CustomerDto, JourneyQuoteDto, RebookDto, TripSearchQuery } from './branches.dto';
@@ -34,6 +34,7 @@ import { assertBookingOpened, bookingOpenedWhere } from '../../common/utils/book
 import { compareSeats, seatLabel } from '../../common/utils/seat-label.util';
 import { oneBusPerConvoy } from '../../common/utils/convoy.util';
 import { assertIdsFreeOnTrips } from '../../common/utils/passenger-ids.util';
+import { marketerForBooking, recordMarketerBooking, seatsAvailableWithHold } from '../marketers/marketer-booking.util';
 
 type Db = Prisma.TransactionClient;
 
@@ -964,6 +965,8 @@ export class BranchBookingsService {
         // Branch first, the same order as every other drawer write, so these cannot deadlock.
         if (takesCash) await this.cash.openDrawer(tx, branchId, actor);
         await lockTripsWithLinked(tx, dto.legs.map((leg) => leg.tripId));
+        // The marketer who brought the customer, checked here so a suspended code never reaches a saved booking.
+        const credit = await marketerForBooking(tx, { code: dto.marketerCode, holdId: dto.marketerHoldId, editedBookingId: edit?.bookingIds[0] });
 
         const quote = await this.computeQuote(tx, dto);
         // An edit gives back the old booking first, so its seats, places and travellers' IDs are free for the new one,
@@ -991,7 +994,8 @@ export class BranchBookingsService {
         const journeySeats = new Map<string, string[]>();
 
         for (const [index, leg] of quote.legs.entries()) {
-          const available = holdAvailableTo(actor.userId, now);
+          // Seats a marketer's approved request holds are this counter's to complete.
+          const available = seatsAvailableWithHold(actor.userId, now, leg.trip.id, credit.hold);
           // Only the seats typed by staff are taken: a passenger left without one is saved without a seat, and the office
           // gives them one later from the booking's page. The system never picks a seat on its own.
           const seats: (string | null)[] = leg.seats.map((seat) => seat || null);
@@ -1038,6 +1042,7 @@ export class BranchBookingsService {
               leg: leg.leg.leg,
               createdById: edit?.createdById ?? actor.userId,
               createdByName: edit ? edit.createdByName : actor.name ?? null,
+              ...(credit.marketer && { marketerId: credit.marketer.id, marketerCode: credit.marketer.code }),
               ...(hasStay && {
                 stayHotelId: hasStay.hotelId,
                 stayCheckIn: hasStay.checkIn,
@@ -1110,6 +1115,7 @@ export class BranchBookingsService {
           created.push({ id: booking.id, total: leg.total - walletShares[index] });
         }
 
+        if (created[0]) await recordMarketerBooking(tx, { ...credit, customerId: customer.id, bookingId: created[0].id });
         if (edit) await this.carryOver(tx, actor, edit, created.map((row) => row.id), carried, walletShares, quote.legs.map((leg) => leg.total - leg.housing));
         await this.takePayments(tx, actor, branchId, created, payments);
         await this.notifications.toBookingOwners(tx, 'BOOKING_CONFIRMED', created.map((booking) => booking.id));

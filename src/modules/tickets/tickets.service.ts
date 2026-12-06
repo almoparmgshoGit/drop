@@ -158,7 +158,7 @@ const isExpectedBack = (ticket: { returnBoardedAt: Date | null; booking: { compe
 const RETURN_TICKET_INCLUDE = {
   passenger: true,
   // Their stretch of a multi-city route is read from the outbound booking they ride back on.
-  booking: { select: { bookingReference: true, boardingCity: true, dropOffCity: true, boardingPointName: true, ...RIDE_STATE_SELECT } },
+  booking: { select: { bookingReference: true, boardingCity: true, dropOffCity: true, boardingPointName: true, category: true, ...RIDE_STATE_SELECT } },
 } satisfies Prisma.TicketInclude;
 
 /** What the crew's phone keeps of each ticket for boarding without internet. */
@@ -330,7 +330,7 @@ export class TicketsService {
         stopNote: true,
         currentBoardingPointId: true,
         // The crew's map shows the last position any of them sent, even from another member's phone.
-        location: { select: { lat: true, lng: true, recordedAt: true } },
+        location: { select: { lat: true, lng: true, recordedAt: true, speed: true, source: true } },
         drivers: crewMember,
         supervisors: crewMember,
         manifestSentAt: true,
@@ -673,6 +673,7 @@ export class TicketsService {
             boardingCity: true,
             dropOffCity: true,
             kind: true,
+            category: true,
             roomChoice: true,
             stayHotelId: true,
             user: { select: PROFILE_ACCOUNT_SELECT },
@@ -694,6 +695,8 @@ export class TicketsService {
         nationality: profileOf(ticket).nationality,
         ticketNumber: ticket.ticketNumber,
         bookingReference: ticket.booking.bookingReference,
+        /** عائلات or أفراد, shown beside the name on the crew's list. */
+        category: ticket.booking.category as string,
         fullName: ticket.passenger.fullName,
         seatNumber: ticket.passenger.seatNumber,
         boardingPointName: ticket.booking.boardingPointName,
@@ -720,6 +723,7 @@ export class TicketsService {
           nationality: ticket.passenger.nationality ?? null,
           ticketNumber: ticket.ticketNumber,
           bookingReference: ticket.booking.bookingReference,
+          category: ticket.booking.category as string,
           fullName: ticket.passenger.fullName,
           seatNumber: ticket.passenger.seatNumber,
           boardingPointName: null,

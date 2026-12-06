@@ -1147,6 +1147,19 @@ export const NOTIFICATION_CATALOG = {
       ur: { title: '{{channelName}} کی دعوت', body: '{{senderName}} نے آپ کو وائرلیس چینل «{{channelName}}» میں شامل ہونے کی دعوت دی۔ قبول کرنے کے لیے ٹیم ایپ میں وائرلیس کھولیں۔' },
     },
   },
+  STAFF_RADIO_EMERGENCY: {
+    audience: 'STAFF',
+    group: 'اللاسلكي',
+    label: 'رسالة على قناة الطوارئ',
+    trigger: 'عند تحدث أحد على قناة الطوارئ في اللاسلكي (لكل من يستخدم اللاسلكي، فيصل حتى لمن أغلق التطبيق)',
+    title: 'طوارئ: {{senderName}} على اللاسلكي',
+    body: 'تحدث {{senderName}} على قناة الطوارئ. افتح اللاسلكي في تطبيق الفريق لسماع الرسالة.',
+    variables: ['senderName'],
+    translations: {
+      en: { title: 'Emergency: {{senderName}} on the radio', body: '{{senderName}} spoke on the emergency channel. Open the radio in the team app to hear it.' },
+      ur: { title: 'ایمرجنسی: {{senderName}} وائرلیس پر', body: '{{senderName}} نے ایمرجنسی چینل پر بات کی۔ سننے کے لیے ٹیم ایپ میں وائرلیس کھولیں۔' },
+    },
+  },
   STAFF_RADIO_ADDED: {
     audience: 'STAFF',
     group: 'اللاسلكي',

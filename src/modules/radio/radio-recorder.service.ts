@@ -1,5 +1,6 @@
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { AccessToken } from 'livekit-server-sdk';
+import { NotificationsService } from '../../common/services/notifications.service';
 import { PrismaService } from '../../common/services/prisma.service';
 import { parseRoom, radioConfig, RECORDER_IDENTITY } from './radio.config';
 
@@ -65,7 +66,13 @@ export class RadioRecorderService implements OnModuleInit, OnModuleDestroy {
   private joining = new Map<string, Promise<void>>();
   private timers: ReturnType<typeof setInterval>[] = [];
 
-  constructor(private prisma: PrismaService) {}
+  constructor(
+    private prisma: PrismaService,
+    private notifications: NotificationsService,
+  ) {}
+
+  /** One alert a minute per channel is enough: a conversation on the emergency channel must not ring a hundred times. */
+  private lastEmergencyAlert = 0;
 
   onModuleInit() {
     if (process.env.NODE_ENV === 'test') return;
@@ -212,6 +219,18 @@ export class RadioRecorderService implements OnModuleInit, OnModuleDestroy {
           : {}),
       },
     });
+    await this.alertEmergency(parsed && 'channelId' in parsed ? parsed.channelId : null, speakerId, talk.name).catch((err) =>
+      this.logger.warn(`emergency alert failed: ${err?.message ?? err}`),
+    );
+  }
+
+  /** A transmission on the emergency channel reaches everyone on the radio as a notification, even with the app closed. */
+  private async alertEmergency(channelId: string | null, speakerId: string, speakerName: string) {
+    if (!channelId || Date.now() - this.lastEmergencyAlert < 60_000) return;
+    const channel = await this.prisma.radioChannel.findUnique({ where: { id: channelId }, select: { kind: true } });
+    if (channel?.kind !== 'EMERGENCY') return;
+    this.lastEmergencyAlert = Date.now();
+    await this.notifications.toStaff(this.prisma, 'STAFF_RADIO_EMERGENCY', ['radio.use', 'radio.manage'], { senderName: speakerName }, { exceptUserId: speakerId });
   }
 
   /** Deletes transmissions older than the retention period. */

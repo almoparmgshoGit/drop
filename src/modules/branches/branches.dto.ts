@@ -379,6 +379,18 @@ export class CreateJourneyDto extends JourneyQuoteDto {
   @IsString()
   @MaxLength(80)
   idempotencyKey?: string;
+
+  /** The code of the marketer who brought the customer (e.g. DRB-NAS); checked against the active marketers. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(30)
+  marketerCode?: string;
+
+  /** A marketer's seat hold being completed: its held seats become bookable by this counter. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(60)
+  marketerHoldId?: string;
 }
 
 /** An existing booking replaced by its edited version: the whole counter form again, with why and where any extra money goes. */

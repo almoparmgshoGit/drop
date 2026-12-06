@@ -119,6 +119,7 @@ export class ManifestsService {
 
   async getManifest(actor: ManifestActor, tripId: string) {
     const visible = await this.visibleBranch(actor);
+    const seesPayments = actor.permissions.includes('collections.view') || actor.permissions.includes('bookings.view');
     const trip = await this.prisma.trip.findUnique({
       where: { id: tripId },
       include: {
@@ -181,8 +182,13 @@ export class ManifestsService {
         // The owner's account stands in for what their own row lacks, the same as the rooming screen.
         const profiles = passengerProfiles(booking.passengers, booking.user);
         const route = isReturning && outbound ? returnRideRoute(trip, outbound, booking) : bookingRoute(trip, booking);
+        // The booking's balance, the same figures as قيد الدفع; a round trip's way back reads its outbound booking.
+        const figures = seesPayments ? paymentFigures(booking.payment, booking.collections) : null;
+        const payment = figures ? { isPaid: figures.isPaid || figures.remaining === 0, received: toSar(figures.received), remaining: toSar(figures.remaining) } : null;
         return booking.passengers.map((p, idx) => ({
           isReturning,
+          /** Per booking, not per passenger; null for staff without collections.view or bookings.view. */
+          payment,
           /** مدينة الصعود / مدينة النزول: on a multi-city route each passenger rides their own stretch of it. */
           boardingCity: route.boardingCity,
           dropOffCity: route.dropOffCity,
@@ -677,11 +683,28 @@ export class ManifestsService {
         },
       },
     });
+    // What the crew took on the bus (operations room collections): by method, and the cash they already handed to a cashier.
+    const crew = await this.prisma.crewCollection.findMany({
+      where: { tripId: { in: trips.map((trip) => trip.id) } },
+      select: { tripId: true, method: true, amount: true, handedAt: true },
+    });
+    const boardingOf = (tripId: string) => {
+      const rows = crew.filter((row) => row.tripId === tripId);
+      const sum = (list: typeof rows) => toSar(list.reduce((total, row) => total + toHalalas(row.amount), 0));
+      const cash = rows.filter((row) => row.method === 'CASH');
+      return {
+        cash: sum(cash),
+        network: sum(rows.filter((row) => row.method === 'NETWORK')),
+        transfer: sum(rows.filter((row) => row.method === 'TRANSFER')),
+        cashHanded: sum(cash.filter((row) => row.handedAt)),
+      };
+    };
     return trips.map(({ reverseOf, custodies, financeClosedAt, ...trip }) => ({
       ...trip,
       closedAt: reverseOf ? reverseOf.financeClosedAt : financeClosedAt,
       /** The journey's account is kept, and closed, on its way there. */
       accountTripId: reverseOf?.id ?? trip.id,
+      boarding: boardingOf(trip.id),
       custodies: custodies.map((row) => ({
         number: row.number,
         recipientName: row.recipientName,

@@ -47,6 +47,7 @@ import { PaymentsModule } from './modules/payments/payments.module';
 import { TripReportsModule } from './modules/trip-reports/trip-reports.module';
 import { CrewReadinessModule } from './modules/crew-readiness/crew-readiness.module';
 import { RadioModule } from './modules/radio/radio.module';
+import { MarketersModule } from './modules/marketers/marketers.module';
 import { ReportsModule } from './modules/reports/reports.module';
 import { MessagingModule } from './modules/messaging/messaging.module';
 import { ChatModule } from './modules/chat/chat.module';
@@ -114,6 +115,7 @@ import { StaysModule } from './modules/stays/stays.module';
     TripReportsModule,
     CrewReadinessModule,
     RadioModule,
+    MarketersModule,
     ReportsModule,
     MessagingModule,
     ChatModule,

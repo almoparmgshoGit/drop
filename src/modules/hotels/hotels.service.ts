@@ -18,6 +18,7 @@ import { NATIONALITIES } from '../../common/profile-options';
 import { riyadhDaysRange } from '../../common/utils/time.util';
 import { PROFILE_ACCOUNT_SELECT, PROFILE_PASSENGER_SELECT, passengerProfiles } from '../../common/utils/passenger-profile.util';
 import { compareSeats } from '../../common/utils/seat-label.util';
+import { cityTripWhere } from '../../common/utils/branch-city.util';
 import {
   AssignBookingRoomDto,
   AssignRoomDto,
@@ -1658,9 +1659,18 @@ export class HotelsService {
    * Customer bookings that bought a stay (نقل + سكن) on a trip still open, with travellers not yet in a room: the cashier's
    * «تنتظر غرفة» list, across trips. Each is housed with assignBookingRoom.
    */
-  async waitingRooms() {
+  async waitingRooms(actor: { userId: string; permissions: string[] }) {
+    // As in the bookings list: without bookings.all_branches an employee sees their branch's bookings (and their branch city's trips).
+    let scope: Prisma.BookingWhereInput = {};
+    if (!actor.permissions.includes('bookings.all_branches')) {
+      const me = await this.prisma.user.findUnique({ where: { id: actor.userId }, select: { branchId: true, branch: { select: { city: true } } } });
+      if (!me?.branchId) return [];
+      const city = me.branch?.city?.trim();
+      scope = city ? { AND: [{ OR: [{ branchId: me.branchId }, { trip: cityTripWhere(city) }] }] } : { branchId: me.branchId };
+    }
     const rows = await this.prisma.booking.findMany({
       where: {
+        ...scope,
         status: { in: HOUSED_STATUSES },
         OR: [{ stayHotelId: { not: null } }, { serviceType: { in: ['WITH_HOTEL', 'WITH_HOTEL_VISITS'] } }],
         trip: { tripStatus: { notIn: ['COMPLETED', 'CANCELLED'] }, departureTime: { gte: new Date(Date.now() - 14 * DAY_MS) } },

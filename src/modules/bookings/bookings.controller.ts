@@ -1,6 +1,7 @@
 import { Controller, Post, Get, Delete, Param, Body, Req, Headers, Query } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
 import { BookingsService } from './bookings.service';
+import { BookingsAdminService } from './bookings-admin.service';
 import { RequirePermission } from '../../common/decorators/auth.decorators';
 import {
   AdminCancelDto,
@@ -16,7 +17,10 @@ import {
 @Controller('bookings')
 @ApiBearerAuth()
 export class BookingsController {
-  constructor(private bookingsService: BookingsService) {}
+  constructor(
+    private bookingsService: BookingsService,
+    private admin: BookingsAdminService,
+  ) {}
 
   @Post('quote')
   @ApiOperation({ summary: 'Server-side price calculation for a booking' })
@@ -91,13 +95,16 @@ export class BookingsController {
   @RequirePermission('bookings.cancel')
   @ApiOperation({ summary: 'Cancel a booking directly from the admin panel' })
   async adminCancel(@Req() req, @Param('id') id: string, @Body() dto: AdminCancelDto) {
+    // Staff without bookings.all_branches act on their own branch's bookings only, as everywhere else on bookings.
+    await this.admin.assertVisible(req.user, id);
     return this.bookingsService.adminCancel(req.user, id, dto, req.ip);
   }
 
   @Get(':id/passengers/:passengerId/cancel-estimate')
   @RequirePermission('bookings.cancel')
   @ApiOperation({ summary: "What cancelling one passenger's ticket would move, and what the cancellation policy suggests refunding" })
-  async ticketCancelEstimate(@Param('id') id: string, @Param('passengerId') passengerId: string) {
+  async ticketCancelEstimate(@Req() req, @Param('id') id: string, @Param('passengerId') passengerId: string) {
+    await this.admin.assertVisible(req.user, id);
     return this.bookingsService.ticketCancelEstimate(id, passengerId);
   }
 
@@ -105,6 +112,7 @@ export class BookingsController {
   @RequirePermission('bookings.cancel')
   @ApiOperation({ summary: "Cancel one passenger's ticket; the rest of the booking keeps travelling" })
   async cancelTicket(@Req() req, @Param('id') id: string, @Param('passengerId') passengerId: string, @Body() dto: AdminCancelDto) {
+    await this.admin.assertVisible(req.user, id);
     return this.bookingsService.adminCancelTicket(req.user, id, passengerId, dto, req.ip);
   }
 }
