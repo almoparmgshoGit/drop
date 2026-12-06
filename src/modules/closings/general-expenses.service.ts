@@ -183,9 +183,11 @@ export class GeneralExpensesService {
   }
 
   async void(actor: CashActor, id: string, reason: string) {
-    const expense = await this.prisma.generalExpense.findUnique({ where: { id }, select: { spentOn: true, voidedAt: true, amount: true } });
+    const expense = await this.prisma.generalExpense.findUnique({ where: { id }, select: { spentOn: true, voidedAt: true, amount: true, marketerPayout: { select: { number: true } } } });
     if (!expense) throw new NotFoundException('هذا المصروف غير موجود');
     if (expense.voidedAt) throw new ConflictException('هذا المصروف ملغى مسبقًا');
+    // A marketer payout's commissions must be owed again with it, so it is cancelled from the marketer's statement.
+    if (expense.marketerPayout) throw new ConflictException(`هذا المصروف صرف عمولة مسوّق (رقم ${expense.marketerPayout.number})، ألغِه من كشف حساب المسوّق`);
     await this.assertPeriodOpen(expense.spentOn.toISOString().slice(0, 10));
     return this.prisma.$transaction(async (tx) => {
       const voided = await tx.generalExpense.updateMany({

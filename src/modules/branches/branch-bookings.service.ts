@@ -966,7 +966,7 @@ export class BranchBookingsService {
         if (takesCash) await this.cash.openDrawer(tx, branchId, actor);
         await lockTripsWithLinked(tx, dto.legs.map((leg) => leg.tripId));
         // The marketer who brought the customer, checked here so a suspended code never reaches a saved booking.
-        const credit = await marketerForBooking(tx, { code: dto.marketerCode, holdId: dto.marketerHoldId, editedBookingId: edit?.bookingIds[0] });
+        const credit = await marketerForBooking(tx, { code: dto.marketerCode, employeeId: dto.marketerEmployeeId, holdId: dto.marketerHoldId, editedBookingId: edit?.bookingIds[0] });
 
         const quote = await this.computeQuote(tx, dto);
         // An edit gives back the old booking first, so its seats, places and travellers' IDs are free for the new one,
@@ -1042,7 +1042,7 @@ export class BranchBookingsService {
               leg: leg.leg.leg,
               createdById: edit?.createdById ?? actor.userId,
               createdByName: edit ? edit.createdByName : actor.name ?? null,
-              ...(credit.marketer && { marketerId: credit.marketer.id, marketerCode: credit.marketer.code }),
+              ...(credit.marketer && { marketerId: credit.marketer.id, marketerCode: credit.marketer.code, marketerEmployeeId: credit.marketer.employeeId }),
               ...(hasStay && {
                 stayHotelId: hasStay.hotelId,
                 stayCheckIn: hasStay.checkIn,

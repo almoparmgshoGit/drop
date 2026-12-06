@@ -5,7 +5,7 @@ import { Transform, Type } from 'class-transformer';
 import { ArrayMaxSize, ArrayNotEmpty, IsArray, IsBoolean, IsDateString, IsIn, IsInt, IsObject, IsOptional, IsString, Length, Matches, Max, MaxLength, Min, ValidateIf } from 'class-validator';
 import { ConfigService } from '@nestjs/config';
 import { RequirePermission, SkipAudit } from '../../common/decorators/auth.decorators';
-import { customerValues, customerWording, describeEntry, describeVariables, findMissingRequired, findTemplateProblem, isNotificationEvent, MESSAGE_LANGUAGES, MessageLanguage, NOTIFICATION_CATALOG, NotificationEvent, NotificationValues, renderTemplate, toWhatsAppParam } from '../../common/notification-catalog';
+import { customerValues, customerWording, describeEntry, describeVariables, findMissingRequired, findTemplateProblem, isNotificationEvent, MESSAGE_LANGUAGES, MessageLanguage, NOTIFICATION_CATALOG, NotificationEvent, NotificationValues, renderTemplate, TEAM_APP_EVENTS, toWhatsAppParam } from '../../common/notification-catalog';
 import { Prisma } from '@prisma/client';
 import { isEveryLanguage, LANGUAGE_NAMES, LanguageWordings, normalizeLanguages, readWordings, typedWordings, Wording } from '../../common/message-languages';
 import { NOTIFICATION_SECTIONS, permissionsOf } from '../../common/permissions';
@@ -18,6 +18,7 @@ import { normalizeSaudiPhone } from '../../common/utils/phone.util';
 import { randomUUID } from 'crypto';
 
 const DEFAULT_PAGE_SIZE = 30;
+const appFilter = (app?: string): Prisma.NotificationWhereInput => (app === 'team' ? { event: { in: TEAM_APP_EVENTS } } : {});
 const STAFF_MESSAGE_EVENT = 'STAFF_MESSAGE';
 /** Its own event, so a test never counts as, or opens the screen of, the action it imitates. */
 const TEMPLATE_TEST_EVENT = 'TEMPLATE_TEST';
@@ -36,7 +37,12 @@ const trimmed = () => Transform(({ value }) => (typeof value === 'string' ? valu
 
 const NOTIFICATION_SELECT = { id: true, event: true, title: true, body: true, bookingId: true, tripId: true, reportId: true, readAt: true, createdAt: true } as const;
 
-class ListNotificationsQuery {
+/** Which app asks: the team app sees only its own events (isTeamAppEvent); anything else sees them all, as before. */
+class NotificationAppQuery {
+  @IsOptional() @IsIn(['team', 'customer', 'panel']) app?: string;
+}
+
+class ListNotificationsQuery extends NotificationAppQuery {
   @IsOptional() @Type(() => Number) @IsInt() @Min(1) @Max(50) limit?: number;
   /** The createdAt of the last item already shown; new arrivals cannot shift this the way page numbers would. */
   @IsOptional() @IsDateString() before?: string;
@@ -81,6 +87,8 @@ class PushTokenDto {
 
 class RegisterPushTokenDto extends PushTokenDto {
   @IsIn(['android', 'ios']) platform: string;
+  /** The team app registers as 'team' and is pushed only its own events; left out it is the customer app. */
+  @IsOptional() @IsIn(['customer', 'team']) app?: string;
 }
 
 interface Sender {
@@ -105,43 +113,44 @@ class NotificationsCenterService {
     return this.config.get<string>('CLIENT_TRIAL_MODE') === 'true';
   }
 
-  private unreadCount(userId: string) {
-    return this.prisma.notification.count({ where: { userId, readAt: null } });
+  private unreadCount(userId: string, app?: string) {
+    return this.prisma.notification.count({ where: { userId, readAt: null, ...appFilter(app) } });
   }
 
   async list(userId: string, query: ListNotificationsQuery) {
     const limit = query.limit ?? DEFAULT_PAGE_SIZE;
     const [rows, unreadCount] = await Promise.all([
       this.prisma.notification.findMany({
-        where: { userId, ...(query.before && { createdAt: { lt: new Date(query.before) } }) },
+        where: { userId, ...appFilter(query.app), ...(query.before && { createdAt: { lt: new Date(query.before) } }) },
         orderBy: { createdAt: 'desc' },
         take: limit + 1,
         select: NOTIFICATION_SELECT,
       }),
-      this.unreadCount(userId),
+      this.unreadCount(userId, query.app),
     ]);
     return { items: rows.slice(0, limit), hasMore: rows.length > limit, unreadCount };
   }
 
   /** What the clients poll: small enough to ask for every few seconds. */
-  async summary(userId: string) {
+  async summary(userId: string, app?: string) {
     const [unreadCount, latestUnread] = await Promise.all([
-      this.unreadCount(userId),
-      this.prisma.notification.findFirst({ where: { userId, readAt: null }, orderBy: { createdAt: 'desc' }, select: NOTIFICATION_SELECT }),
+      this.unreadCount(userId, app),
+      this.prisma.notification.findFirst({ where: { userId, readAt: null, ...appFilter(app) }, orderBy: { createdAt: 'desc' }, select: NOTIFICATION_SELECT }),
     ]);
     return { unreadCount, latestUnread };
   }
 
-  async markRead(userId: string, id: string) {
+  async markRead(userId: string, id: string, app?: string) {
     // Scoped to the owner, so another user's id simply does not exist.
     const exists = await this.prisma.notification.count({ where: { id, userId } });
     if (exists === 0) throw new NotFoundException('الإشعار غير موجود');
     await this.prisma.notification.updateMany({ where: { id, userId, readAt: null }, data: { readAt: new Date() } });
-    return { unreadCount: await this.unreadCount(userId) };
+    return { unreadCount: await this.unreadCount(userId, app) };
   }
 
-  async markAllRead(userId: string) {
-    await this.prisma.notification.updateMany({ where: { userId, readAt: null }, data: { readAt: new Date() } });
+  /** From the team app only its own are marked: the office's notifications stay unread in the panel. */
+  async markAllRead(userId: string, app?: string) {
+    await this.prisma.notification.updateMany({ where: { userId, readAt: null, ...appFilter(app) }, data: { readAt: new Date() } });
     return { unreadCount: 0 };
   }
 
@@ -370,7 +379,7 @@ class NotificationsController {
   @SkipAudit()
   @ApiOperation({ summary: "Receive this account's notifications on this phone while the app is closed" })
   async registerPushToken(@Req() req, @Body() dto: RegisterPushTokenDto) {
-    await this.push.register(req.user.userId, dto.token, dto.platform);
+    await this.push.register(req.user.userId, dto.token, dto.platform, dto.app === 'team' ? 'team' : 'customer');
     return { ok: true };
   }
 
@@ -390,22 +399,22 @@ class NotificationsController {
 
   @Get('mine/summary')
   @ApiOperation({ summary: 'Unread count and the newest unread notification' })
-  summary(@Req() req) {
-    return this.center.summary(req.user.userId);
+  summary(@Req() req, @Query() query: NotificationAppQuery) {
+    return this.center.summary(req.user.userId, query.app);
   }
 
   @Post('mine/read-all')
   @SkipAudit()
   @ApiOperation({ summary: 'Mark all of the current user notifications as read' })
-  markAllRead(@Req() req) {
-    return this.center.markAllRead(req.user.userId);
+  markAllRead(@Req() req, @Query() query: NotificationAppQuery) {
+    return this.center.markAllRead(req.user.userId, query.app);
   }
 
   @Post('mine/:id/read')
   @SkipAudit()
   @ApiOperation({ summary: 'Mark one notification as read' })
-  markRead(@Req() req, @Param('id') id: string) {
-    return this.center.markRead(req.user.userId, id);
+  markRead(@Req() req, @Param('id') id: string, @Query() query: NotificationAppQuery) {
+    return this.center.markRead(req.user.userId, id, query.app);
   }
 
   @Get('staff-sections')

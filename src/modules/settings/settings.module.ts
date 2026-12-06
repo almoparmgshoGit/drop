@@ -1,4 +1,4 @@
-import { BadRequestException, Body, ConflictException, Controller, ForbiddenException, Get, HttpCode, Injectable, Module, Post, Put, Req } from '@nestjs/common';
+import { BadRequestException, Body, ConflictException, Controller, ForbiddenException, Get, HttpCode, Injectable, Module, Post, Put, Query, Req } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { randomUUID } from 'crypto';
 import { VehicleKind } from '@prisma/client';
@@ -45,6 +45,14 @@ const APP_TEXT_DEFAULTS: Record<string, string> = {
   iosStoreUrl: '',
   announcementTitle: '',
   announcementBody: '',
+};
+
+/** The team app's own required version and download links per platform; served only to the team app (app-config?app=team). */
+const TEAM_APP_DEFAULTS: Record<string, string> = {
+  teamMinAndroidVersion: '',
+  teamMinIosVersion: '',
+  teamAndroidUrl: '',
+  teamIosUrl: '',
 };
 
 /**
@@ -243,6 +251,24 @@ class UpdateSettingsDto {
   @Matches(STORE_URL, { message: STORE_URL_MESSAGE })
   @MaxLength(500)
   iosStoreUrl?: string;
+
+  @IsOptional()
+  @Matches(/^(\d+\.\d+\.\d+)?$/, { message: 'الإصدار بالشكل 1.0.0' })
+  teamMinAndroidVersion?: string;
+
+  @IsOptional()
+  @Matches(/^(\d+\.\d+\.\d+)?$/, { message: 'الإصدار بالشكل 1.0.0' })
+  teamMinIosVersion?: string;
+
+  @IsOptional()
+  @Matches(STORE_URL, { message: STORE_URL_MESSAGE })
+  @MaxLength(500)
+  teamAndroidUrl?: string;
+
+  @IsOptional()
+  @Matches(STORE_URL, { message: STORE_URL_MESSAGE })
+  @MaxLength(500)
+  teamIosUrl?: string;
 
   @IsOptional()
   @IsString()
@@ -694,7 +720,7 @@ class SettingsService {
 
   /** Everything the settings page edits, except integration keys, which have their own permission. */
   async getAdmin() {
-    const [general, invoice, appText, google, panel, numbers, flags, schedule] = await Promise.all([
+    const [general, invoice, appText, google, panel, numbers, flags, schedule, teamApp] = await Promise.all([
       this.getAll(),
       this.textValues(INVOICE_SETTING_DEFAULTS),
       this.textValues(APP_TEXT_DEFAULTS),
@@ -703,13 +729,17 @@ class SettingsService {
       this.numberValues(),
       this.flagValues(),
       this.textValues(SCHEDULE_TEXT_DEFAULTS),
+      this.textValues(TEAM_APP_DEFAULTS),
     ]);
-    return { ...general, ...invoice, ...appText, ...google, ...panel, ...numbers, ...flags, ...schedule };
+    return { ...general, ...invoice, ...appText, ...google, ...panel, ...numbers, ...flags, ...schedule, ...teamApp };
   }
 
-  /** What each copy of the app asks for on opening, before anyone signs in. */
-  async getAppConfig() {
-    const [appText, contact, google, flags, map, logos, numbers] = await Promise.all([
+  /**
+   * What each copy of the app asks for on opening, before anyone signs in. The team app asks with app=team and also gets
+   * its own required version and download links; the customer app's answer stays as it was.
+   */
+  async getAppConfig(app?: string) {
+    const [appText, contact, google, flags, map, logos, numbers, teamApp] = await Promise.all([
       this.textValues(APP_TEXT_DEFAULTS),
       this.textValues({ supportPhone: '', supportWhatsapp: '' }),
       this.textValues(GOOGLE_SIGN_IN_DEFAULTS),
@@ -717,6 +747,7 @@ class SettingsService {
       this.integrations.mapConfig(),
       this.logoValues(),
       this.numberValues(),
+      app === 'team' ? this.textValues(TEAM_APP_DEFAULTS) : null,
     ]);
     for (const key of INTERNAL_FLAGS) delete (flags as Partial<typeof flags>)[key];
     return {
@@ -732,6 +763,7 @@ class SettingsService {
       appLogoSize: logos.appLogoSize,
       // The customer's invoice screen and its PDF draw the same logo as the panel's invoice.
       invoiceLogoUrl: logos.invoiceLogoUrl,
+      ...(teamApp ?? {}),
     };
   }
 
@@ -921,8 +953,8 @@ class SettingsController {
   @Public()
   @Get('app-config')
   @ApiOperation({ summary: 'Maintenance state, required version, announcement and contact details for the mobile app' })
-  getAppConfig() {
-    return this.settings.getAppConfig();
+  getAppConfig(@Query('app') app?: string) {
+    return this.settings.getAppConfig(app);
   }
 
   @Get('panel')

@@ -7,6 +7,7 @@ import { halalas, hotelBookingCost, hotelCostByType, netBookingFigures } from '.
 import { riyadhDate, riyadhDayRange, riyadhDaysRange, riyadhMonthRange } from '../../common/utils/time.util';
 import { journeyCodeOf } from '../../common/utils/trip-code.util';
 import { readInvoiceFiles, UploadedInvoice } from '../cash/cash.service';
+import { incomeView } from '../cash/crew-money.service';
 import { EXPENSE_CATEGORY_LABELS } from '../closings/general-expenses.service';
 import { AccountView, CreateCategoryDto, CreateEntryDto, TripAccountsQuery, UpdateCategoryDto, UpdateTaxFlagsDto } from './trip-accounts.dto';
 
@@ -73,6 +74,8 @@ const ACCOUNT_SELECT = {
       expenses: { where: { voidedAt: null }, select: { amount: true, category: { select: { group: true } } } },
     },
   },
+  /** Income the crew recorded on the bus (extra luggage and the like): revenue from the moment it is recorded, cash or card. */
+  incomes: { where: { voidedAt: null }, select: { amount: true } },
 } satisfies Prisma.TripSelect;
 
 type AccountTrip = Prisma.TripGetPayload<{ select: typeof ACCOUNT_SELECT }>;
@@ -239,7 +242,7 @@ function accountFigures(trip: AccountTrip) {
   const driver = entered('DRIVER') + fromCustody.DRIVER;
   const admin = entered('ADMIN') + fromCustody.ADMIN;
   const other = entered('OTHER') + fromCustody.OTHER;
-  const otherIncome = entered('INCOME');
+  const otherIncome = entered('INCOME') + trip.incomes.reduce((sum, row) => sum + halalas(row.amount), 0);
   const expenses = hotels + bus + driver + admin + other;
   return { tickets, otherIncome, revenue: tickets + otherIncome, hotels, bus, driver, admin, other, expenses, net: tickets + otherIncome - expenses, collected, remaining, passengers };
 }
@@ -273,7 +276,7 @@ function journeyFigures(legs: AccountTrip[]): Figures {
 /** A way back counts once it ran or sold; one cancelled with nothing on it is left out of the journey. */
 function legsOf(trip: AccountTrip & { reverseTrip: AccountTrip | null }) {
   const back = trip.reverseTrip;
-  const counts = back && (back.tripStatus !== 'CANCELLED' || back.bookings.length > 0 || back.accountEntries.length > 0 || back.custodies.length > 0);
+  const counts = back && (back.tripStatus !== 'CANCELLED' || back.bookings.length > 0 || back.accountEntries.length > 0 || back.custodies.length > 0 || back.incomes.length > 0);
   return counts ? [trip, back] : [trip];
 }
 
@@ -532,7 +535,7 @@ export class TripAccountsService {
     const outbound = trip.reverseOf ?? { ...trip, reverseTrip: trip.reverseTrip };
     const journeyLegs = legsOf(outbound);
 
-    const [pendingCustody, entries, vatRate, branchExpenses] = await Promise.all([
+    const [pendingCustody, entries, vatRate, branchExpenses, crewIncomes] = await Promise.all([
       this.prisma.custodyExpense.aggregate({ where: { voidedAt: null, custody: { tripId: id, status: 'OPEN' } }, _sum: { amount: true } }),
       this.prisma.tripAccountEntry.findMany({
         where: { tripId: id },
@@ -547,6 +550,8 @@ export class TripAccountsService {
         orderBy: [{ spentOn: 'desc' }, { number: 'desc' }],
         select: { id: true, number: true, category: true, description: true, supplierName: true, amount: true, spentOn: true, branch: { select: { name: true } } },
       }),
+      // Recorded by the crew from the team app; voided ones stay listed, struck through.
+      this.prisma.tripIncome.findMany({ where: { tripId: id }, orderBy: { createdAt: 'desc' } }),
     ]);
     const figures = accountFigures(trip);
     const live = trip.tripStatus !== 'CANCELLED';
@@ -609,6 +614,7 @@ export class TripAccountsService {
         spentOn: row.spentOn.toISOString().slice(0, 10),
       })),
       custodies: trip.custodies.map((row) => ({ number: row.number, purpose: row.purpose, recipientName: row.recipientName, settledAt: row.settledAt, spent: Number(row.spentAmount ?? 0) })),
+      crewIncomes: crewIncomes.map(incomeView),
       entries: entries.map((entry) => ({
         id: entry.id,
         categoryName: entry.category.name,

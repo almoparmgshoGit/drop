@@ -313,6 +313,8 @@ enum CashMovementType {
   VOUCHER_IN
   /// Out of the main box: a cash payment voucher (سند صرف), or a voided receipt voucher's cash given back.
   VOUCHER_OUT
+  /// Into the drawer at a custody's settlement: cash trip income (extra luggage and the like) the holder took on the bus.
+  TRIP_INCOME
 }
 
 enum CustodyStatus {
@@ -413,7 +415,9 @@ model User {
   /// The marketer this sign-in belongs to, for a marketer's own account in the cashier program.
   marketerProfile        Marketer?             @relation("MarketerAccount")
   marketerHoldRequests   MarketerHoldRequest[] @relation("MarketerHoldRequester")
-  managedBranches        Branch[]              @relation("BranchManager")
+  /// The marketing company employee this sign-in belongs to.
+  marketerEmployeeProfile MarketerEmployee?    @relation("MarketerEmployeeAccount")
+  managedBranches       Branch[]              @relation("BranchManager")
   /// Permissions this employee holds beyond their rank.
   extraPermissions       String[]              @default([])
   /// Permissions of their rank that this employee does not get.
@@ -495,6 +499,8 @@ model User {
   finalSettlements       FinalSettlement[]
   documents              EmployeeDocument[]
   crewAssignments        CrewAssignmentLog[]
+  shiftAssignments       ShiftAssignment[]
+  attendanceRecords      AttendanceRecord[]
   /// When the customer's photo last changed; null while they have none. The bytes live in UserPhoto.
   photoUpdatedAt         DateTime?
   /// The customer's own reminders before the miqat and their gathering point. Null minutes follow the trip's.
@@ -721,6 +727,8 @@ model Trip {
   housingSheet               TripHousingSheet?
   hotelBookings              HotelBooking[]
   custodies                  Custody[]
+  /// Other income the crew recorded on the bus (extra luggage and the like), besides the tickets.
+  incomes                    TripIncome[]
   invoices                   Invoice[]
   accountEntries             TripAccountEntry[]
   generalExpenses            GeneralExpense[]
@@ -729,6 +737,9 @@ model Trip {
   /// Alerts the crew watchdog raised for this trip, one per kind.
   crewAlerts                 TripCrewAlert[]
   reports                    TripReport[]
+  /// The driver's road log (odometer, fuel left, actual times) and the rest and fuel stops on the way.
+  roadLog                    TripRoadLog?
+  roadStops                  TripRoadStop[]
   loyaltyRules               LoyaltyRule[]
   stationRules               TripStationRule[]
   stationAlerts              StationAlert[]
@@ -1041,12 +1052,12 @@ model TripDriver {
 }
 
 model TripSupervisor {
-  id        String  @id @default(uuid())
-  tripId    String
-  trip      Trip    @relation(fields: [tripId], references: [id], onDelete: Cascade)
-  userId    String
-  user      User    @relation(fields: [userId], references: [id], onDelete: Cascade)
-  isPrimary Boolean @default(false)
+  id                 String    @id @default(uuid())
+  tripId             String
+  trip               Trip      @relation(fields: [tripId], references: [id], onDelete: Cascade)
+  userId             String
+  user               User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  isPrimary          Boolean   @default(false)
   /// Crew readiness, from the team app: the supervisor confirms receiving the manifest and the trip's custody, then tells the office the crew is ready. Informs only; it never holds the trip back.
   manifestReceivedAt DateTime?
   custodyReceivedAt  DateTime?
@@ -1074,13 +1085,13 @@ model BoardingPoint {
 /// Another city the same bus leaves from on its way to the trip's destination, set up like the trip's own departure:
 /// its own day, time and station. Its gathering points are the trip's boarding points whose area is this city.
 model TripDepartureArea {
-  id            String   @id @default(uuid())
-  tripId        String
-  trip          Trip     @relation(fields: [tripId], references: [id], onDelete: Cascade)
-  city          String
-  station       String?
-  departureTime DateTime
-  sortOrder     Int      @default(0)
+  id              String   @id @default(uuid())
+  tripId          String
+  trip            Trip     @relation(fields: [tripId], references: [id], onDelete: Cascade)
+  city            String
+  station         String?
+  departureTime   DateTime
+  sortOrder       Int      @default(0)
   /// Minutes the bus waits at this city's gathering point.
   waitMinutes     Int?
   /// Selling from this city stops this many minutes before the bus leaves it. Null follows the trip's own rules.
@@ -1346,6 +1357,11 @@ model Booking {
   marketerId            String?
   marketer              Marketer?            @relation(fields: [marketerId], references: [id], onDelete: SetNull)
   marketerCode          String?
+  /// The marketing company's employee who brought the customer.
+  marketerEmployeeId    String?
+  marketerEmployee      MarketerEmployee?    @relation(fields: [marketerEmployeeId], references: [id], onDelete: SetNull)
+  /// The marketer's commission on this booking, once its trip left or a passenger boarded.
+  marketerCommission    MarketerCommission?
   subtotal              Decimal              @default(0) @db.Decimal(10, 2)
   discountAmount        Decimal              @default(0) @db.Decimal(10, 2)
   walletAmount          Decimal              @default(0) @db.Decimal(10, 2)
@@ -1759,6 +1775,66 @@ model TripReportAttachment {
   createdAt    DateTime   @default(now())
 
   @@index([reportId])
+}
+
+/// How much fuel the driver says is left in the tank on arrival.
+enum TripFuelLevel {
+  QUARTER
+  HALF
+  THREE_QUARTERS
+  FULL
+}
+
+enum TripRoadStopType {
+  REST
+  FUEL
+}
+
+/// The driver's road log of one trip. The crew edits it until the trip's account is closed; the office edits it from the panel.
+model TripRoadLog {
+  id            String         @id @default(uuid())
+  tripId        String         @unique
+  trip          Trip           @relation(fields: [tripId], references: [id], onDelete: Cascade)
+  startOdometer Int?
+  endOdometer   Int?
+  fuelLevel     TripFuelLevel?
+  /// When the trip really started and ended; filled from the start and arrival status updates when not typed.
+  actualStartAt DateTime?
+  actualEndAt   DateTime?
+  note          String?
+  /// The odometer photo at arrival, kept in the database like report attachments.
+  endPhotoName  String?
+  endPhotoMime  String?
+  endPhotoSize  Int?
+  endPhotoData  Bytes?
+  endPhotoAt    DateTime?
+  updatedById   String?
+  updatedByName String?
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @updatedAt
+}
+
+/// A rest or fuel stop the driver recorded on the road; replaces the trip report those tiles used to send.
+model TripRoadStop {
+  id             String           @id @default(uuid())
+  tripId         String
+  trip           Trip             @relation(fields: [tripId], references: [id], onDelete: Cascade)
+  type           TripRoadStopType
+  at             DateTime         @default(now())
+  lat            Float?
+  lng            Float?
+  accuracy       Float?
+  fuelLiters     Decimal?         @db.Decimal(8, 2)
+  amount         Decimal?         @db.Decimal(10, 2)
+  note           String?
+  idempotencyKey String?          @unique
+  createdById    String
+  createdByName  String?
+  updatedByName  String?
+  createdAt      DateTime         @default(now())
+  updatedAt      DateTime         @updatedAt
+
+  @@index([tripId, at])
 }
 
 /// Every change of where the bus is, for the office's timeline. The point's name is copied because editing a trip recreates its points.
@@ -2319,6 +2395,10 @@ model Custody {
   status          CustodyStatus       @default(OPEN)
   spentAmount     Decimal?            @db.Decimal(12, 2)
   returnedAmount  Decimal?            @db.Decimal(12, 2)
+  /// At settlement: booking cash the holder collected on the bus and handed in with the custody (CrewCollection.custodyId).
+  collectedAmount Decimal?            @db.Decimal(12, 2)
+  /// At settlement: cash trip income the holder took on the bus and handed in with the custody (TripIncome.custodyId).
+  incomeAmount    Decimal?            @db.Decimal(12, 2)
   settlementNote  String?
   idempotencyKey  String?             @unique
   issuedById      String
@@ -2629,6 +2709,8 @@ model PushToken {
   user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
   /// android or ios
   platform  String
+  /// customer (the customer app) or team (the team app, pushed only its own events)
+  app       String   @default("customer")
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
@@ -3794,6 +3876,8 @@ model GeneralExpense {
   voidedByName   String?
   voidReason     String?
   attachments    GeneralExpenseAttachment[]
+  /// Set when this expense is a marketer commission payout recorded from the marketers page.
+  marketerPayout MarketerPayout?
 
   @@index([spentOn])
   @@index([branchId, spentOn])
@@ -4160,10 +4244,47 @@ model CrewCollection {
   handedByName    String?
   /// The cashier box the cash went into.
   handedSessionId String?
+  /// Cash the supervisor collected from the team app joins their open custody on the trip and is handed in at its settlement.
+  custodyId       String?
 
   @@index([holderId, handedAt])
+  @@index([custodyId])
   @@index([tripId])
   @@index([createdAt])
+}
+
+enum TripIncomeType {
+  EXTRA_LUGGAGE
+  OTHER
+}
+
+/// Income the crew took on the bus besides the tickets (تسجيل إيراد). It is the trip's revenue from the moment it is
+/// recorded. Cash joins the recorder's open custody on the trip and reaches a drawer at its settlement; card never does.
+/// A mistake is voided, not deleted.
+model TripIncome {
+  id               String           @id @default(uuid())
+  tripId           String
+  trip             Trip             @relation(fields: [tripId], references: [id], onDelete: Restrict)
+  type             TripIncomeType
+  method           CollectionMethod
+  amount           Decimal          @db.Decimal(12, 2)
+  /// Set for cash only: the custody the cash sits in until it is settled.
+  custodyId        String?
+  /// The booking the income came from, when the crew picked a passenger.
+  bookingId        String?
+  passengerName    String?
+  bookingReference String?
+  note             String?
+  idempotencyKey   String           @unique
+  createdById      String
+  createdByName    String?
+  createdAt        DateTime         @default(now())
+  voidedAt         DateTime?
+  voidedByName     String?
+  voidReason       String?
+
+  @@index([tripId, createdAt])
+  @@index([custodyId])
 }
 
 /// What the operations room did on a trip: status commands, rest stops, new stop points, notices and calls. Names are
@@ -4706,9 +4827,116 @@ model Marketer {
   bookings     Booking[]
   customers    User[]                @relation("MarketerCustomers")
   holdRequests MarketerHoldRequest[]
+  /// A marketing company has employees who sign in and bring customers; an individual works alone.
+  kind            MarketerKind           @default(INDIVIDUAL)
+  /// The contract: SAR per boarded seat, or a percent of the booking's transport amount.
+  commissionType  MarketerCommissionType @default(PER_SEAT)
+  /// The flat rate when the marketer has no tiers of their own (SAR per seat, or percent).
+  commissionValue Decimal?               @db.Decimal(10, 2)
+  /// Their own monthly tiers [{fromSeats, amount}], amount in the contract's unit. Empty: the flat rate, else the global tiers.
+  commissionTiers Json?
+  employees       MarketerEmployee[]
+  commissions     MarketerCommission[]
+  payouts         MarketerPayout[]
 
   @@index([branchId])
   @@index([phone])
+}
+
+enum MarketerKind {
+  COMPANY
+  INDIVIDUAL
+}
+
+enum MarketerCommissionType {
+  PER_SEAT
+  PERCENT
+}
+
+enum MarketerCommissionStatus {
+  EARNED
+  PAID
+  VOID
+}
+
+/// An employee of a marketing company: signs in to the cashier program with marketers.request and is named on the bookings they bring.
+model MarketerEmployee {
+  id           String                @id @default(uuid())
+  marketerId   String
+  marketer     Marketer              @relation(fields: [marketerId], references: [id], onDelete: Cascade)
+  name         String
+  phone        String
+  userId       String?               @unique
+  user         User?                 @relation("MarketerEmployeeAccount", fields: [userId], references: [id], onDelete: SetNull)
+  status       MarketerStatus        @default(ACTIVE)
+  notes        String?
+  createdAt    DateTime              @default(now())
+  updatedAt    DateTime              @updatedAt
+  bookings     Booking[]
+  holdRequests MarketerHoldRequest[]
+  commissions  MarketerCommission[]
+
+  @@index([marketerId])
+}
+
+/// A booking's commission, kept as figured so later contract changes never rewrite it. Recomputed until frozen
+/// (its sale month is over and its trip left days ago, or it was paid); then fixed.
+model MarketerCommission {
+  id                 String                   @id @default(uuid())
+  bookingId          String                   @unique
+  booking            Booking                  @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  marketerId         String
+  marketer           Marketer                 @relation(fields: [marketerId], references: [id], onDelete: Cascade)
+  marketerEmployeeId String?
+  marketerEmployee   MarketerEmployee?        @relation(fields: [marketerEmployeeId], references: [id], onDelete: SetNull)
+  /// The Riyadh month the booking was sold in (YYYY-MM): its seats set the tier.
+  month              String
+  seats              Int
+  boardedSeats       Int
+  /// What the customer pays for the booking, and its transport part after discounts and before VAT (the percent's base).
+  bookingTotal       Decimal                  @db.Decimal(10, 2)
+  baseAmount         Decimal                  @db.Decimal(10, 2)
+  type               MarketerCommissionType
+  /// SAR per seat, or percent, as applied.
+  rate               Decimal                  @db.Decimal(10, 2)
+  amount             Decimal                  @db.Decimal(10, 2)
+  status             MarketerCommissionStatus @default(EARNED)
+  voidReason         String?
+  frozenAt           DateTime?
+  payoutId           String?
+  payout             MarketerPayout?          @relation(fields: [payoutId], references: [id], onDelete: SetNull)
+  createdAt          DateTime                 @default(now())
+  updatedAt          DateTime                 @updatedAt
+
+  @@index([marketerId, month])
+  @@index([marketerEmployeeId])
+  @@index([status])
+  @@index([payoutId])
+}
+
+/// The accountant paying a marketer's earned commissions. Never from a cash box: it is posted as a MARKETER_COMMISSION general expense.
+model MarketerPayout {
+  id               String               @id @default(uuid())
+  number           Int                  @unique @default(autoincrement())
+  marketerId       String
+  marketer         Marketer             @relation(fields: [marketerId], references: [id], onDelete: Restrict)
+  amount           Decimal              @db.Decimal(12, 2)
+  method           CollectionMethod     @default(TRANSFER)
+  reference        String?
+  paidOn           DateTime             @db.Date
+  notes            String?
+  generalExpenseId String?              @unique
+  generalExpense   GeneralExpense?      @relation(fields: [generalExpenseId], references: [id], onDelete: SetNull)
+  idempotencyKey   String?              @unique
+  createdById      String
+  createdByName    String?
+  createdAt        DateTime             @default(now())
+  voidedAt         DateTime?
+  voidedByName     String?
+  voidReason       String?
+  commissions      MarketerCommission[]
+
+  @@index([marketerId, paidOn])
 }
 
 enum MarketerHoldStatus {
@@ -4721,32 +4949,196 @@ enum MarketerHoldStatus {
 
 /// A marketer asking the counter to keep seats for their customer. Approving holds real seats (Seat.heldUntil) for 15 minutes.
 model MarketerHoldRequest {
-  id             String             @id @default(uuid())
-  marketerId     String
-  marketer       Marketer           @relation(fields: [marketerId], references: [id], onDelete: Cascade)
-  requestedById  String
-  requestedBy    User               @relation("MarketerHoldRequester", fields: [requestedById], references: [id], onDelete: Cascade)
-  tripId         String
-  trip           Trip               @relation(fields: [tripId], references: [id], onDelete: Cascade)
-  seatCount      Int
-  category       BookingCategory    @default(FAMILY)
-  customerName   String?
-  customerPhone  String?
-  note           String?
-  status         MarketerHoldStatus @default(PENDING)
+  id            String             @id @default(uuid())
+  marketerId    String
+  marketer      Marketer           @relation(fields: [marketerId], references: [id], onDelete: Cascade)
+  requestedById String
+  requestedBy   User               @relation("MarketerHoldRequester", fields: [requestedById], references: [id], onDelete: Cascade)
+  /// Set when a marketing company's employee sent it; the booking that completes it carries them.
+  marketerEmployeeId String?
+  marketerEmployee   MarketerEmployee? @relation(fields: [marketerEmployeeId], references: [id], onDelete: SetNull)
+  tripId        String
+  trip          Trip               @relation(fields: [tripId], references: [id], onDelete: Cascade)
+  seatCount     Int
+  category      BookingCategory    @default(FAMILY)
+  customerName  String?
+  customerPhone String?
+  note          String?
+  status        MarketerHoldStatus @default(PENDING)
   /// The seats held on approval; may be fewer than asked when the trip had fewer free.
-  seats          String[]           @default([])
-  heldUntil      DateTime?
-  decidedById    String?
-  decidedByName  String?
-  decidedAt      DateTime?
-  declineReason  String?
+  seats         String[]           @default([])
+  heldUntil     DateTime?
+  decidedById   String?
+  decidedByName String?
+  decidedAt     DateTime?
+  declineReason String?
   /// The first leg of the booking that completed the hold.
-  bookingId      String?
-  createdAt      DateTime           @default(now())
-  updatedAt      DateTime           @updatedAt
+  bookingId     String?
+  createdAt     DateTime           @default(now())
+  updatedAt     DateTime           @updatedAt
 
   @@index([status, createdAt])
   @@index([marketerId, createdAt])
   @@index([tripId])
+}
+
+enum UrgentBroadcastScope {
+  /// The crews of the day's trips (leaving today, or still on the road), within the sender's branch city.
+  TODAY
+  /// The crew of one trip.
+  TRIP
+  /// The crew members (drivers and supervisors) employed at one branch.
+  BRANCH
+}
+
+enum UrgentBroadcastRoles {
+  ALL
+  SUPERVISORS
+  DRIVERS
+}
+
+/// «بث عاجل»: a message from operations that rings on the crew's phones until each one confirms it.
+/// No foreign keys to User or Trip on purpose: the record keeps the names it was sent with, and survives their removal.
+model UrgentBroadcast {
+  id           String                   @id @default(uuid())
+  message      String
+  priority     String                   @default("HIGH")
+  scope        UrgentBroadcastScope
+  roles        UrgentBroadcastRoles     @default(ALL)
+  tripId       String?
+  branchId     String?
+  /// What the scope reads as, e.g. «طواقم رحلات اليوم» or a trip code; kept for the list.
+  scopeLabel   String
+  senderId     String
+  senderName   String
+  /// Every send of it (the first, the sender's re-broadcasts and the automatic repeats) moves this on.
+  lastSentAt   DateTime                 @default(now())
+  sendCount    Int                      @default(1)
+  /// Closed by the sender: recipients who did not confirm stop being called.
+  closedAt     DateTime?
+  closedByName String?
+  createdAt    DateTime                 @default(now())
+  receipts     UrgentBroadcastReceipt[]
+
+  @@index([createdAt])
+  @@index([closedAt, lastSentAt])
+}
+
+model UrgentBroadcastReceipt {
+  id          String          @id @default(uuid())
+  broadcastId String
+  broadcast   UrgentBroadcast @relation(fields: [broadcastId], references: [id], onDelete: Cascade)
+  userId      String
+  userName    String
+  phone       String?
+  /// SUPERVISOR or DRIVER, as they were counted when it was sent.
+  crewRole    String
+  tripId      String?
+  tripCode    String?
+  /// The app showed it (an open app reads it at once; a closed one when it opens).
+  deliveredAt DateTime?
+  acknowledgedAt DateTime?
+
+  @@unique([broadcastId, userId])
+  @@index([userId, acknowledgedAt])
+}
+
+// ================================================================ attendance and shifts (الحضور والورديات)
+
+/// A working shift. Times are minutes after midnight, Riyadh time; one that crosses midnight ends on the next day.
+model WorkShift {
+  id                     String            @id @default(uuid())
+  name                   String            @unique
+  startMinute            Int
+  endMinute              Int
+  crossesMidnight        Boolean           @default(false)
+  /// Weekdays worked, 0 = Sunday … 6 = Saturday.
+  workDays               Int[]             @default([0, 1, 2, 3, 4])
+  /// Minutes after the start before a check-in counts as late.
+  graceMinutes           Int               @default(10)
+  /// Minutes before the end a check-out may come without counting as leaving early.
+  earlyLeaveGraceMinutes Int               @default(0)
+  isActive               Boolean           @default(true)
+  note                   String?
+  createdAt              DateTime          @default(now())
+  updatedAt              DateTime          @updatedAt
+  assignments            ShiftAssignment[]
+}
+
+/// The employee works this shift from a date onward; a row without a shift ends shift work from that date.
+model ShiftAssignment {
+  id            String     @id @default(uuid())
+  userId        String
+  user          User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  shiftId       String?
+  shift         WorkShift? @relation(fields: [shiftId], references: [id], onDelete: Restrict)
+  effectiveFrom DateTime   @db.Date
+  note          String?
+  createdById   String?
+  createdByName String?
+  createdAt     DateTime   @default(now())
+
+  @@unique([userId, effectiveFrom])
+  @@index([shiftId])
+}
+
+/// Whether the phone gave its position at a check-in or out. Location is kept for review only, never enforced.
+enum AttendanceLocationState {
+  CAPTURED
+  DENIED
+  UNAVAILABLE
+}
+
+/// One employee's working day. The shift's times are copied in when the day is first recorded, so a later shift change never rewrites it.
+model AttendanceRecord {
+  id                String                   @id @default(uuid())
+  userId            String
+  user              User                     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  /// The Riyadh calendar day the shift starts on.
+  day               DateTime                 @db.Date
+  shiftId           String?
+  shiftName         String?
+  shiftStartAt      DateTime?
+  shiftEndAt        DateTime?
+  graceMinutes      Int                      @default(0)
+  earlyGraceMinutes Int                      @default(0)
+  checkInAt         DateTime?
+  checkInLat        Float?
+  checkInLng        Float?
+  checkInAccuracy   Float?
+  checkInLocation   AttendanceLocationState?
+  checkInDevice     String?
+  checkOutAt        DateTime?
+  checkOutLat       Float?
+  checkOutLng       Float?
+  checkOutAccuracy  Float?
+  checkOutLocation  AttendanceLocationState?
+  checkOutDevice    String?
+  lateMinutes       Int                      @default(0)
+  earlyLeaveMinutes Int                      @default(0)
+  /// HR accepted an excuse: the day counts as attended, with no lateness or absence.
+  excused           Boolean                  @default(false)
+  corrected         Boolean                  @default(false)
+  note              String?
+  createdAt         DateTime                 @default(now())
+  updatedAt         DateTime                 @updatedAt
+  corrections       AttendanceCorrection[]
+
+  @@unique([userId, day])
+  @@index([day])
+}
+
+/// Every hand correction HR makes to a day, with what it was before.
+model AttendanceCorrection {
+  id        String           @id @default(uuid())
+  recordId  String
+  record    AttendanceRecord @relation(fields: [recordId], references: [id], onDelete: Cascade)
+  reason    String
+  before    Json
+  after     Json
+  byId      String
+  byName    String?
+  createdAt DateTime         @default(now())
+
+  @@index([recordId])
 }

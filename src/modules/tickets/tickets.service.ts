@@ -158,7 +158,7 @@ const isExpectedBack = (ticket: { returnBoardedAt: Date | null; booking: { compe
 const RETURN_TICKET_INCLUDE = {
   passenger: true,
   // Their stretch of a multi-city route is read from the outbound booking they ride back on.
-  booking: { select: { bookingReference: true, boardingCity: true, dropOffCity: true, boardingPointName: true, category: true, ...RIDE_STATE_SELECT } },
+  booking: { select: { bookingReference: true, boardingCity: true, dropOffCity: true, boardingPointName: true, category: true, totalPrice: true, ...RIDE_STATE_SELECT } },
 } satisfies Prisma.TicketInclude;
 
 /** What the crew's phone keeps of each ticket for boarding without internet. */
@@ -654,7 +654,7 @@ export class TicketsService {
     await this.assertAssigned(actor, tripId);
     const trip = await this.prisma.trip.findUnique({
       where: { id: tripId },
-      select: { id: true, tripCode: true, origin: true, destination: true, arrivalTime: true, busType: true, tripStatus: true, bookingType: true, manifestSentAt: true, ...CREW_WINDOW_SELECT },
+      select: { id: true, tripCode: true, origin: true, destination: true, arrivalTime: true, busType: true, tripStatus: true, bookingType: true, manifestSentAt: true, unpaidBoarding: true, ...CREW_WINDOW_SELECT },
     });
     if (!trip) throw new NotFoundException('Trip not found');
     // Once the office has sent the list, the crew may read it before the trip opens for them.
@@ -676,6 +676,7 @@ export class TicketsService {
             category: true,
             roomChoice: true,
             stayHotelId: true,
+            totalPrice: true,
             user: { select: PROFILE_ACCOUNT_SELECT },
             passengers: { select: PROFILE_PASSENGER_SELECT },
             _count: { select: { passengers: { where: { cancelled: false } } } },
@@ -714,6 +715,9 @@ export class TicketsService {
         roomNumber: ticket.passenger.hotelRoom?.number ?? null,
         roomType: (ticket.passenger.hotelRoom?.type ?? null) as string | null,
         bookingPassengers: ticket.booking._count.passengers,
+        // For the crew's collection on the bus: the booking it is paid against, and its total.
+        bookingId: ticket.bookingId,
+        bookingTotal: Number(ticket.booking.totalPrice),
         ...rideHold(ticket.booking),
       }))
       .concat(
@@ -740,6 +744,8 @@ export class TicketsService {
           roomNumber: null,
           roomType: null,
           bookingPassengers: 1,
+          bookingId: ticket.bookingId,
+          bookingTotal: Number(ticket.booking.totalPrice),
           ...rideHold(ticket.booking),
         })),
       )

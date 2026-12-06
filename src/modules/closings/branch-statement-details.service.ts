@@ -39,6 +39,7 @@ export const MOVEMENT_LABELS: Record<CashMovementType, string> = {
   CASHIER_HANDOVER_OUT: 'تسليم للصندوق الأساسي',
   VOUCHER_IN: 'سند قبض نقدي (أو إلغاء سند صرف)',
   VOUCHER_OUT: 'سند صرف نقدي (أو إلغاء سند قبض)',
+  TRIP_INCOME: 'إيراد رحلة نقدي من عهدة',
 };
 /** Which way a movement moves its drawer. */
 export const MOVEMENT_SIGN: Record<CashMovementType, 1 | -1> = {
@@ -58,6 +59,7 @@ export const MOVEMENT_SIGN: Record<CashMovementType, 1 | -1> = {
   CASHIER_HANDOVER_OUT: -1,
   VOUCHER_IN: 1,
   VOUCHER_OUT: -1,
+  TRIP_INCOME: 1,
 };
 const BOOKING_STATUS: Record<string, [string, Variant]> = {
   PENDING: ['بانتظار الدفع', 'warning'],

@@ -17,6 +17,7 @@ import { BookingsModule } from './modules/bookings/bookings.module';
 import { TicketsModule } from './modules/tickets/tickets.module';
 import { TripStatusModule } from './modules/trip-status/trip-status.module';
 import { OperationsModule } from './modules/operations/operations.module';
+import { UrgentBroadcastsModule } from './modules/urgent-broadcasts/urgent-broadcasts.module';
 import { UsersModule } from './modules/users/users.module';
 import { BusesModule } from './modules/buses/buses.module';
 import { PackagesModule } from './modules/packages/packages.module';
@@ -45,6 +46,7 @@ import { BranchesModule } from './modules/branches/branches.module';
 import { InvoicesModule } from './modules/invoices/invoices.module';
 import { PaymentsModule } from './modules/payments/payments.module';
 import { TripReportsModule } from './modules/trip-reports/trip-reports.module';
+import { TripRoadLogModule } from './modules/trip-road-log/trip-road-log.module';
 import { CrewReadinessModule } from './modules/crew-readiness/crew-readiness.module';
 import { RadioModule } from './modules/radio/radio.module';
 import { MarketersModule } from './modules/marketers/marketers.module';
@@ -85,6 +87,7 @@ import { StaysModule } from './modules/stays/stays.module';
     TicketsModule,
     TripStatusModule,
     OperationsModule,
+    UrgentBroadcastsModule,
     UsersModule,
     BusesModule,
     PackagesModule,
@@ -113,6 +116,7 @@ import { StaysModule } from './modules/stays/stays.module';
     InvoicesModule,
     PaymentsModule,
     TripReportsModule,
+    TripRoadLogModule,
     CrewReadinessModule,
     RadioModule,
     MarketersModule,

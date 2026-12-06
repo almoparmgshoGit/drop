@@ -480,6 +480,8 @@ export class ClosingsService {
         // Cash vouchers (السندات): money in counts with the receipts, money out with the expenses paid from the drawer.
         if (row.type === 'VOUCHER_IN') entry.receipts += amount;
         if (row.type === 'VOUCHER_OUT') entry.expensesPaid += amount;
+        // Cash trip income handed in with a custody (extra luggage and the like) is money in, like a receipt.
+        if (row.type === 'TRIP_INCOME') entry.receipts += amount;
       }
       branches.set(session.branchId, entry);
     }

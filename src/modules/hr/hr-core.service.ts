@@ -86,7 +86,19 @@ export class HrCoreService {
   async self(userId: string, db: Db = this.prisma) {
     const user = await db.user.findUnique({
       where: { id: userId },
-      select: { id: true, name: true, phone: true, role: true, gender: true, nationality: true, branchId: true, rank: { select: { name: true } }, employeeProfile: true },
+      select: {
+        id: true,
+        name: true,
+        phone: true,
+        role: true,
+        gender: true,
+        nationality: true,
+        branchId: true,
+        rank: { select: { name: true } },
+        employeeProfile: true,
+        // A driver's account page shows their licence's expiry.
+        driverProfile: { select: { licenseExpiry: true } },
+      },
     });
     if (!user || user.role === 'PASSENGER') throw new ForbiddenException('هذه الخدمة للموظفين فقط');
     return user;

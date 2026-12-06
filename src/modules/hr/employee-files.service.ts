@@ -291,6 +291,7 @@ export class EmployeeFilesService {
     ]);
     return {
       user: { id: user.id, name: user.name, phone: user.phone, rank: user.rank },
+      licenseExpiry: user.driverProfile?.licenseExpiry ? fromDbDate(user.driverProfile.licenseExpiry) : null,
       profile: profileOut(user.employeeProfile) && { ...profileOut(user.employeeProfile), iban: user.employeeProfile?.iban ? `${user.employeeProfile.iban.slice(0, 4)}••••${user.employeeProfile.iban.slice(-4)}` : null },
       salary: salary ? salaryOut(salary) : null,
       balances,

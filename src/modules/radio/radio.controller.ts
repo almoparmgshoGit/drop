@@ -3,6 +3,7 @@ import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
 import { ArrayMaxSize, IsArray, IsBoolean, IsInt, IsOptional, IsString, MaxLength } from 'class-validator';
 import { RequirePermission } from '../../common/decorators/auth.decorators';
+import { radioFxWav } from './radio-fx';
 import { RadioService } from './radio.service';
 
 export class RadioChannelDto {
@@ -57,10 +58,13 @@ export class RadioController {
   }
 
   @Get('transmissions/:id/audio')
-  @ApiOperation({ summary: 'The recording of one transmission (WAV)' })
-  async audio(@Req() req, @Param('id') id: string) {
+  @ApiOperation({ summary: 'The recording of one transmission (WAV); ?fx=radio plays it through the walkie-talkie voice filter' })
+  async audio(@Req() req, @Param('id') id: string, @Query('fx') fx?: string) {
     const audio = await this.radio.audio(req.user, id);
-    return new StreamableFile(Buffer.from(audio.data), { type: audio.mimeType, length: audio.size, disposition: `attachment; filename="radio-${id}.wav"` });
+    const raw = Buffer.from(audio.data);
+    // Stored raw; the radio voice is put on only for playback, so the original stays clear for any later need.
+    const data = fx === 'radio' ? radioFxWav(raw) : raw;
+    return new StreamableFile(data, { type: audio.mimeType, length: data.length, disposition: `attachment; filename="radio-${id}.wav"` });
   }
 
   @Post('invites/:id/accept')

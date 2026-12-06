@@ -23,6 +23,8 @@ const SUMMARY_SELECT = {
   issuedByName: true,
   spentAmount: true,
   returnedAmount: true,
+  collectedAmount: true,
+  incomeAmount: true,
   settlementNote: true,
   settledAt: true,
   settledByName: true,
@@ -51,11 +53,18 @@ const EXPENSE_SELECT = {
 type Summary = Prisma.CustodyGetPayload<{ select: typeof SUMMARY_SELECT }>;
 type Expense = Prisma.CustodyExpenseGetPayload<{ select: typeof EXPENSE_SELECT }>;
 
-/** Before settlement the figures come from what the holder recorded; afterwards the office's settlement is final. */
-const toSummary = (custody: Summary) => {
+type HeldCash = { collected: number; income: number };
+
+/**
+ * Before settlement the figures come from what the holder recorded; afterwards the office's settlement is final. Cash taken
+ * on the bus (booking balances collected, other trip income) is in the holder's hands with the custody until it is settled.
+ */
+const toSummary = (custody: Summary, held: HeldCash = { collected: 0, income: 0 }) => {
   const settled = custody.status === 'SETTLED';
   const logged = custody.expenses.reduce((sum, row) => sum + halalas(row.amount), 0);
   const spent = settled ? halalas(custody.spentAmount ?? 0) : logged;
+  const collected = settled ? halalas(custody.collectedAmount ?? 0) : held.collected;
+  const income = settled ? halalas(custody.incomeAmount ?? 0) : held.income;
   return {
     id: custody.id,
     code: custodyCode(custody.number),
@@ -63,7 +72,12 @@ const toSummary = (custody: Summary) => {
     status: custody.status,
     amount: Number(custody.amount),
     spent: sar(spent),
-    remaining: settled ? 0 : sar(halalas(custody.amount) - spent),
+    /** Cash in hand: issued less spent, plus what was collected and taken as income on the bus. */
+    remaining: settled ? 0 : sar(halalas(custody.amount) - spent + collected + income),
+    /** What expenses may still use: the issued cash only, so collected money is handed in, not spent. */
+    spendable: settled ? 0 : sar(halalas(custody.amount) - spent),
+    collected: sar(collected),
+    income: sar(income),
     returned: settled ? Number(custody.returnedAmount ?? 0) : null,
     expenseCount: custody.expenses.length,
     issuedAt: custody.issuedAt,
@@ -109,7 +123,8 @@ export class CustodyExpensesService {
       take: LIST_LIMIT,
       select: SUMMARY_SELECT,
     });
-    const items = custodies.map(toSummary);
+    const held = await this.heldCash(custodies.map((custody) => custody.id));
+    const items = custodies.map((custody) => toSummary(custody, held.get(custody.id)));
     return { items, totalRemaining: sar(items.reduce((sum, row) => sum + halalas(row.remaining), 0)) };
   }
 
@@ -123,7 +138,37 @@ export class CustodyExpensesService {
         ? this.prisma.accountCategory.findMany({ where: { isActive: true, group: { in: ['DRIVER', 'ADMIN', 'OTHER'] } }, orderBy: [{ isSystem: 'desc' }, { createdAt: 'asc' }], select: { id: true, name: true } })
         : [],
     ]);
-    return { custody: toSummary(custody), expenses: expenses.map(toExpense), categories };
+    const held = await this.heldCash([custody.id]);
+    const [collections, incomes] = await Promise.all([
+      this.prisma.crewCollection.findMany({ where: { custodyId: id }, orderBy: { createdAt: 'desc' }, select: { id: true, bookingId: true, amount: true, createdAt: true, handedAt: true } }),
+      this.prisma.tripIncome.findMany({ where: { custodyId: id }, orderBy: { createdAt: 'desc' }, select: { id: true, type: true, amount: true, passengerName: true, note: true, createdAt: true, voidedAt: true } }),
+    ]);
+    const refs = await this.prisma.booking.findMany({ where: { id: { in: collections.map((row) => row.bookingId) } }, select: { id: true, bookingReference: true } });
+    const refOf = new Map(refs.map((row) => [row.id, row.bookingReference]));
+    return {
+      custody: toSummary(custody, held.get(custody.id)),
+      expenses: expenses.map(toExpense),
+      categories,
+      collections: collections.map(({ bookingId, ...row }) => ({ ...row, bookingReference: refOf.get(bookingId) ?? null, amount: Number(row.amount) })),
+      incomes: incomes.map((row) => ({ ...row, amount: Number(row.amount) })),
+    };
+  }
+
+  /** Cash each open custody's holder took on the bus and still holds with it, in halalas. */
+  private async heldCash(custodyIds: string[]) {
+    const result = new Map<string, HeldCash>();
+    if (custodyIds.length === 0) return result;
+    const [collections, incomes] = await Promise.all([
+      this.prisma.crewCollection.groupBy({ by: ['custodyId'], where: { custodyId: { in: custodyIds }, method: 'CASH', handedAt: null }, _sum: { amount: true } }),
+      this.prisma.tripIncome.groupBy({ by: ['custodyId'], where: { custodyId: { in: custodyIds }, method: 'CASH', voidedAt: null }, _sum: { amount: true } }),
+    ]);
+    for (const id of custodyIds) {
+      result.set(id, {
+        collected: halalas(collections.find((row) => row.custodyId === id)?._sum.amount ?? 0),
+        income: halalas(incomes.find((row) => row.custodyId === id)?._sum.amount ?? 0),
+      });
+    }
+    return result;
   }
 
   async addExpense(actor: CashActor, custodyId: string, dto: CreateCustodyExpenseDto, files: UploadedInvoice[] = []) {

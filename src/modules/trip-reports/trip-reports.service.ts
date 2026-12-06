@@ -43,7 +43,7 @@ const STATUS_LABELS: Record<TripReportStatus, string> = { OPEN: 'جديد', IN_P
 export const reportCode = (number: number) => `BL-${String(number).padStart(4, '0')}`;
 
 // The declared type comes from the client, so the stored type is decided by the file's own bytes.
-const fileTypeOf = (file: Buffer): { mimeType: string; isVideo: boolean } | null => {
+export const fileTypeOf = (file: Buffer): { mimeType: string; isVideo: boolean } | null => {
   if (file[0] === 0xff && file[1] === 0xd8 && file[2] === 0xff) return { mimeType: 'image/jpeg', isVideo: false };
   if (file.subarray(0, 8).toString('latin1') === '\x89PNG\r\n\x1a\n') return { mimeType: 'image/png', isVideo: false };
   if (file.subarray(0, 4).toString('latin1') === 'RIFF' && file.subarray(8, 12).toString('latin1') === 'WEBP') return { mimeType: 'image/webp', isVideo: false };

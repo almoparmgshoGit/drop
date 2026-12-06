@@ -29,6 +29,7 @@ const MOVEMENTS: Partial<Record<CashMovementType, { label: string; sign: 1 | -1;
   REMITTANCE_RETURN: { label: 'إرجاع توريد ملغى', sign: 1, group: 'remitted' },
   VOUCHER_IN: { label: 'سند قبض نقدي (أو إلغاء سند صرف)', sign: 1, group: 'receipts' },
   VOUCHER_OUT: { label: 'سند صرف نقدي (أو إلغاء سند قبض)', sign: -1, group: 'expenses' },
+  TRIP_INCOME: { label: 'إيراد رحلة نقدي من عهدة', sign: 1, group: 'receipts' },
   // CASHIER_FLOAT, CASHIER_HANDOVER and CASHIER_HANDOVER_OUT move cash between the branch's own boxes, so the statement leaves them out.
 };
 const COLLECTION_LABELS: Record<string, string> = { NETWORK: 'تحصيل حجز شبكة / مدى', TRANSFER: 'تحصيل حجز تحويل بنكي' };

@@ -16,6 +16,7 @@ import { formatRiyadhTime, riyadhDate, riyadhDayRange } from '../../common/utils
 import { toSar } from '../bookings/bookings.service';
 import { CashService } from '../cash/cash.service';
 import { CollectionsService } from '../cash/collections.service';
+import { INSPECTION_ITEMS } from '../crew-readiness/crew-readiness.service';
 import { TripStatusService } from '../trip-status/trip-status.service';
 import { OpsCommandDto, OpsCollectDto, OpsNotifyDto } from './operations.dto';
 
@@ -67,7 +68,11 @@ const TRIP_SELECT = {
   executedAt: true,
   bus: { select: { id: true, plateNumber: true, model: true } },
   drivers: { orderBy: { isPrimary: 'desc' }, select: { isPrimary: true, user: { select: { id: true, name: true, phone: true } } } },
-  supervisors: { orderBy: { isPrimary: 'desc' }, select: { isPrimary: true, readyConfirmedAt: true, user: { select: { id: true, name: true, phone: true } } } },
+  supervisors: {
+    orderBy: { isPrimary: 'desc' },
+    select: { isPrimary: true, manifestReceivedAt: true, custodyReceivedAt: true, readyConfirmedAt: true, user: { select: { id: true, name: true, phone: true } } },
+  },
+  inspectionPhotos: { select: { driverId: true, item: true, updatedAt: true } },
   currentBoardingPointId: true,
   boardingPoints: { select: { id: true, name: true, time: true, lat: true, lng: true } },
   location: { select: { lat: true, lng: true, speed: true, recordedAt: true, source: true } },
@@ -162,8 +167,50 @@ export class OperationsService {
     return driver ? { ...driver, role: 'سائق' } : null;
   }
 
+  /**
+   * Each crew member's readiness from the team app: a supervisor is ready once they confirmed it, a driver once the bus's
+   * photo check is complete (any of the trip's drivers may do it, as the team app counts it). It informs the office only.
+   * `crewAlert` marks a trip not yet moving, within the window before departure (or past it), whose crew is not all ready.
+   */
+  private crewReadinessOf(trip: Pick<OpsTripRow, 'drivers' | 'supervisors' | 'inspectionPhotos' | 'liveStatus' | 'departureTime'>, state: OpsState, windowMinutes: number, now: Date) {
+    const latestOf = (dates: Date[]) => (dates.length ? new Date(Math.max(...dates.map((date) => date.getTime()))) : null);
+    const itemsDone = (photos: { item: string; updatedAt: Date }[]) => INSPECTION_ITEMS.filter((item) => photos.some((photo) => photo.item === item));
+    // Only the drivers assigned now count, like the team app's checklist; a replaced driver's photos stay out.
+    const driverIds = new Set(trip.drivers.map((row) => row.user.id));
+    const photos = trip.inspectionPhotos.filter((photo) => driverIds.has(photo.driverId));
+    const tripCheckDone = itemsDone(photos).length === INSPECTION_ITEMS.length;
+    const tripCheckAt = tripCheckDone ? latestOf(photos.map((photo) => photo.updatedAt)) : null;
+    const crew = [
+      ...trip.supervisors.map((row) => ({
+        ...row.user,
+        role: 'SUPERVISOR' as const,
+        ready: !!row.readyConfirmedAt,
+        readyAt: row.readyConfirmedAt,
+        manifestAt: row.manifestReceivedAt,
+        custodyAt: row.custodyReceivedAt,
+        photos: null as number | null,
+      })),
+      ...trip.drivers.map((row) => {
+        const own = trip.inspectionPhotos.filter((photo) => photo.driverId === row.user.id);
+        return {
+          ...row.user,
+          role: 'DRIVER' as const,
+          ready: tripCheckDone,
+          readyAt: tripCheckAt,
+          manifestAt: null as Date | null,
+          custodyAt: null as Date | null,
+          photos: itemsDone(own).length,
+        };
+      }),
+    ];
+    const crewReady = crew.length > 0 && crew.every((member) => member.ready);
+    const waiting = trip.liveStatus === 'NOT_STARTED' && state !== 'done';
+    const crewAlert = waiting && !crewReady && trip.departureTime.getTime() - now.getTime() <= windowMinutes * MINUTE_MS;
+    return { crew, crewReady, crewAlert, inspectionItems: INSPECTION_ITEMS.length };
+  }
+
   /** One trip as the room shows it: its state, who rides, money still owed and what needs attention. */
-  private describeTrip(trip: OpsTripRow, riders: { booking: RiderBooking; returning: boolean }[], extra: { openIncidents: number; crewCash: number; crewCard: number }, now: Date) {
+  private describeTrip(trip: OpsTripRow, riders: { booking: RiderBooking; returning: boolean }[], extra: { openIncidents: number; crewCash: number; crewCard: number; readyWindowMinutes?: number }, now: Date) {
     const view = tripStatusView(trip, now);
     const tickets = riders.flatMap(({ booking, returning }) =>
       booking.passengers.filter((p) => p.ticket?.status !== 'CANCELLED').map((p) => (returning ? !!p.ticket?.returnBoardedAt : !!p.ticket?.isBoarded)),
@@ -239,6 +286,8 @@ export class OperationsService {
       total,
       boarded,
       notBoarded: total - boarded,
+      /** Seats still on sale, for the team app's «مقاعد متبقية». */
+      availableSeats: trip.availableSeats,
       progress,
       location,
       note,
@@ -246,6 +295,7 @@ export class OperationsService {
       readiness,
       /** When the supervisor confirmed the crew ready in the team app: it informs the office and never blocks the trip. */
       crewReadyAt: trip.supervisors.find((row) => row.readyConfirmedAt)?.readyConfirmedAt ?? null,
+      ...this.crewReadinessOf(trip, state, extra.readyWindowMinutes ?? 60, now),
       delayMinutes: view.delayMinutes,
       /** Halalas still owed on the trip's own bookings. */
       unpaid: toSar(owed),
@@ -291,17 +341,20 @@ export class OperationsService {
     const now = new Date();
     const { day, trips } = await this.dayTrips(actor, date);
     const ids = trips.map((trip) => trip.id);
-    const [riders, incidents, money, openReports] = await Promise.all([
+    const [riders, incidents, money, openReports, readyWindowMinutes] = await Promise.all([
       this.ridersOf(trips),
       this.incidentCounts(ids),
       this.crewMoney(ids),
       this.prisma.tripReport.count({ where: { status: 'OPEN', OR: [{ tripId: { in: ids } }, { category: 'SOS' }] } }),
+      // The same window the crew watchdog starts checking the supervisor's app in.
+      this.appSettings.number('supervisorAppCheckBeforeMinutes'),
     ]);
     const items = trips.map((trip) =>
       this.describeTrip(trip, riders.get(trip.id) ?? [], {
         openIncidents: incidents.get(trip.id) ?? 0,
         crewCash: money.get(trip.id)?.cash ?? 0,
         crewCard: money.get(trip.id)?.card ?? 0,
+        readyWindowMinutes,
       }, now),
     );
     // The system's own alarm: a trip past its departure that has not left counts as an open incident too.
@@ -312,6 +365,7 @@ export class OperationsService {
       trips: items,
       openIncidents: [...incidents.values()].reduce((sum, count) => sum + count, 0) + lateToLeave,
       openReports,
+      readyWindowMinutes,
     };
   }
 
@@ -328,15 +382,16 @@ export class OperationsService {
     const trip = await this.readTrip(id);
     const city = await servedCity(this.prisma, actor);
     if (city && !(trip.origin.includes(city) || trip.destination.includes(city))) throw new ForbiddenException('هذه الرحلة خارج نطاق فرعك');
-    const [riders, incidents, money, crewRows, log, trackingGraceHours] = await Promise.all([
+    const [riders, incidents, money, crewRows, log, trackingGraceHours, readyWindowMinutes] = await Promise.all([
       this.ridersOf([trip]).then((map) => map.get(trip.id) ?? []),
       this.incidentCounts([trip.id]),
       this.crewMoney([trip.id]),
       this.prisma.crewCollection.findMany({ where: { tripId: trip.id }, orderBy: { createdAt: 'asc' } }),
       this.logOf(trip.id),
       this.appSettings.number('trackingClosesAfterHours'),
+      this.appSettings.number('supervisorAppCheckBeforeMinutes'),
     ]);
-    const base = this.describeTrip(trip, riders, { openIncidents: incidents.get(trip.id) ?? 0, crewCash: money.get(trip.id)?.cash ?? 0, crewCard: money.get(trip.id)?.card ?? 0 }, now);
+    const base = this.describeTrip(trip, riders, { openIncidents: incidents.get(trip.id) ?? 0, crewCash: money.get(trip.id)?.cash ?? 0, crewCard: money.get(trip.id)?.card ?? 0, readyWindowMinutes }, now);
 
     const passengers = riders
       .flatMap(({ booking, returning }) =>
@@ -842,6 +897,8 @@ export class OperationsService {
         return {
           key: `alert:${alert.id}`,
           kind: 'alert' as const,
+          /** SUPERVISOR_APP_NOT_OPENED or TRACKING_SILENT, so the team app can offer the right action. */
+          alertKind: alert.kind,
           id: alert.id,
           code: `SY-${alert.id.slice(0, 4).toUpperCase()}`,
           type: CREW_ALERT_LABELS[alert.kind] ?? 'تنبيه النظام',

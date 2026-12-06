@@ -405,7 +405,7 @@ export class FinanceVouchersService {
     }
     let cashSessionId: string | null = null;
     if (voucher.method === 'CASH' && voucher.branchId) {
-      const drawer = await this.cash.voucherMovement(tx, actor, voucher.branchId, voucher.kind === 'RECEIPT' ? 'VOUCHER_IN' : 'VOUCHER_OUT', Number(voucher.amount), voucher.id);
+      const drawer = await this.cash.voucherMovement(tx, actor, voucher.branchId, voucher.kind === 'RECEIPT' ? 'VOUCHER_IN' : 'VOUCHER_OUT', Number(voucher.amount), voucher.id, { holderId: voucher.createdById });
       cashSessionId = drawer.id;
     }
     await tx.financeVoucher.update({
@@ -556,7 +556,7 @@ export class FinanceVouchersService {
       if (voucher.hotelPaymentId) await tx.hotelPayment.updateMany({ where: { id: voucher.hotelPaymentId, voidedAt: null }, data: { voidedAt: new Date(), voidReason: reverseReason } });
       if (voucher.busOfficePaymentId) await tx.busOfficePayment.updateMany({ where: { id: voucher.busOfficePaymentId, voidedAt: null }, data: { voidedAt: new Date(), voidReason: reverseReason } });
       if (voucher.cashSessionId && voucher.branchId) {
-        await this.cash.voucherMovement(tx, actor, voucher.branchId, voucher.kind === 'RECEIPT' ? 'VOUCHER_OUT' : 'VOUCHER_IN', Number(voucher.amount), voucher.id);
+        await this.cash.voucherMovement(tx, actor, voucher.branchId, voucher.kind === 'RECEIPT' ? 'VOUCHER_OUT' : 'VOUCHER_IN', Number(voucher.amount), voucher.id, { reverseOf: voucher.cashSessionId });
       }
       await tx.financeVoucher.update({ where: { id }, data: { status: 'VOIDED', voidedAt: new Date(), voidedByName: actor.name ?? null, voidReason: reason } });
     }, TX_OPTIONS);

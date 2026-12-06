@@ -333,4 +333,18 @@ export class NotificationsService {
     const user = await db.user.findUnique({ where: { id: userId }, select: { id: true, name: true } });
     if (user) await this.send(db, event, [{ user, values, tripId: options.tripId }]);
   }
+
+  /** The same values to several people at once, each with their own trip if any; one read and one write. */
+  async toUsers(db: Db, event: NotificationEvent, recipients: { userId: string; tripId?: string | null }[], values: NotificationValues) {
+    if (recipients.length === 0) return;
+    const users = new Map((await db.user.findMany({ where: { id: { in: recipients.map((row) => row.userId) } }, select: { id: true, name: true } })).map((user) => [user.id, user]));
+    await this.send(
+      db,
+      event,
+      recipients.flatMap((row) => {
+        const user = users.get(row.userId);
+        return user ? [{ user, values, tripId: row.tripId ?? undefined }] : [];
+      }),
+    );
+  }
 }

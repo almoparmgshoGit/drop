@@ -11,23 +11,28 @@ export const MARKETER_HOLD_MINUTES = 15;
 export const normalizeMarketerCode = (code: string) => code.replace(/\s+/g, '').toUpperCase();
 
 export type MarketerHold = { id: string; tripId: string; holderId: string; marketerId: string; seats: string[] };
-export type BookingMarketer = { marketer: { id: string; code: string } | null; hold: MarketerHold | null };
+/** employeeId: the marketing company's employee who brought the customer, when one did. */
+export type BookingMarketer = { marketer: { id: string; code: string; employeeId: string | null } | null; hold: MarketerHold | null };
 
 /**
  * Who the counter booking is credited to: the code typed (an active marketer only), else the marketer whose seat hold is
- * being completed, else, on an edit, whoever the edited booking already carried.
+ * being completed, else, on an edit, whoever the edited booking already carried. The employee is the one picked at the
+ * counter (it must work for that marketer), else the one who sent the hold request, else the edited booking's.
  */
-export async function marketerForBooking(db: Db, input: { code?: string; holdId?: string; editedBookingId?: string }): Promise<BookingMarketer> {
+export async function marketerForBooking(
+  db: Db,
+  input: { code?: string; employeeId?: string; holdId?: string; editedBookingId?: string },
+): Promise<BookingMarketer> {
   const now = new Date();
   let hold: MarketerHold | null = null;
-  let holdMarketer: { id: string; code: string } | null = null;
+  let holdMarketer: { id: string; code: string; employeeId: string | null } | null = null;
   if (input.holdId) {
     const request = await db.marketerHoldRequest.findUnique({ where: { id: input.holdId }, include: { marketer: { select: { id: true, code: true } } } });
     if (!request || request.status !== 'HELD' || !request.heldUntil || request.heldUntil <= now) {
       throw new BadRequestException('انتهى تثبيت مقاعد طلب المسوّق، ثبّتها من جديد أو اختر مقاعد متاحة');
     }
     hold = { id: request.id, tripId: request.tripId, holderId: request.requestedById, marketerId: request.marketerId, seats: request.seats };
-    holdMarketer = request.marketer;
+    holdMarketer = { ...request.marketer, employeeId: request.marketerEmployeeId };
   }
 
   const code = input.code ? normalizeMarketerCode(input.code) : '';
@@ -36,14 +41,38 @@ export async function marketerForBooking(db: Db, input: { code?: string; holdId?
     if (!marketer) throw new BadRequestException(`كود المسوّق ${code} غير صحيح`);
     if (marketer.status !== 'ACTIVE') throw new BadRequestException(`المسوّق ${code} موقوف، احذف الكود أو راجع الإدارة`);
     if (holdMarketer && holdMarketer.id !== marketer.id) throw new BadRequestException(`المقاعد مثبّتة لطلب المسوّق ${holdMarketer.code}`);
-    return { marketer: { id: marketer.id, code: marketer.code }, hold };
+    const employeeId =
+      (await employeeFor(db, marketer.id, input.employeeId)) ??
+      (holdMarketer?.employeeId || null) ??
+      (await editedEmployee(db, marketer.id, input.editedBookingId));
+    return { marketer: { id: marketer.id, code: marketer.code, employeeId }, hold };
   }
-  if (holdMarketer) return { marketer: holdMarketer, hold };
+  if (holdMarketer) return { marketer: { ...holdMarketer, employeeId: (await employeeFor(db, holdMarketer.id, input.employeeId)) ?? holdMarketer.employeeId }, hold };
   if (input.editedBookingId) {
-    const edited = await db.booking.findUnique({ where: { id: input.editedBookingId }, select: { marketerId: true, marketerCode: true } });
-    if (edited?.marketerId && edited.marketerCode) return { marketer: { id: edited.marketerId, code: edited.marketerCode }, hold: null };
+    const edited = await db.booking.findUnique({ where: { id: input.editedBookingId }, select: { marketerId: true, marketerCode: true, marketerEmployeeId: true } });
+    if (edited?.marketerId && edited.marketerCode) {
+      const employeeId = (await employeeFor(db, edited.marketerId, input.employeeId)) ?? edited.marketerEmployeeId;
+      return { marketer: { id: edited.marketerId, code: edited.marketerCode, employeeId }, hold: null };
+    }
   }
+  if (input.employeeId) throw new BadRequestException('اكتب كود المسوّق قبل اختيار موظفه');
   return { marketer: null, hold: null };
+}
+
+/** The employee picked at the counter, checked against the marketer they must work for. */
+async function employeeFor(db: Db, marketerId: string, employeeId?: string) {
+  if (!employeeId) return null;
+  const employee = await db.marketerEmployee.findUnique({ where: { id: employeeId }, select: { marketerId: true, status: true, name: true } });
+  if (!employee || employee.marketerId !== marketerId) throw new BadRequestException('موظف المسوّق لا يتبع هذا المسوّق');
+  if (employee.status !== 'ACTIVE') throw new BadRequestException(`موظف المسوّق ${employee.name} موقوف`);
+  return employeeId;
+}
+
+/** On an edit that keeps the same marketer, the employee stays unless another is picked. */
+async function editedEmployee(db: Db, marketerId: string, editedBookingId?: string) {
+  if (!editedBookingId) return null;
+  const edited = await db.booking.findUnique({ where: { id: editedBookingId }, select: { marketerId: true, marketerEmployeeId: true } });
+  return edited?.marketerId === marketerId ? edited.marketerEmployeeId : null;
 }
 
 /** The seats this counter may take on a trip: what holdAvailableTo allows, plus those held for the marketer request being completed. */

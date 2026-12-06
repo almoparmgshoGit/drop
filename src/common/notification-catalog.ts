@@ -1173,6 +1173,21 @@ export const NOTIFICATION_CATALOG = {
       ur: { title: 'آپ کو {{channelName}} میں شامل کیا گیا', body: '{{senderName}} نے آپ کو وائرلیس چینل «{{channelName}}» میں شامل کیا، یہ اب ٹیم ایپ کے وائرلیس میں ہے۔' },
     },
   },
+  CREW_URGENT_BROADCAST: {
+    audience: 'STAFF',
+    group: 'طاقم الرحلة',
+    label: 'بث عاجل من العمليات',
+    trigger: 'عند إرسال العمليات بثًا عاجلًا للطواقم، ويتكرر كل دقيقتين لمن لم يؤكد الاستلام (يرن بقناة التنبيهات العاجلة)',
+    title: 'بث عاجل من {{senderName}}',
+    body: '{{message}}',
+    variables: ['userName', 'senderName', 'message'],
+    requires: ['message'],
+    expiresMinutes: LIVE_ALERT_EXPIRES_MINUTES,
+    translations: {
+      en: { title: 'Urgent broadcast from {{senderName}}', body: '{{message}}' },
+      ur: { title: '{{senderName}} کی طرف سے فوری نشریہ', body: '{{message}}' },
+    },
+  },
   CREW_SOS_ACKNOWLEDGED: {
     audience: 'STAFF',
     group: 'طاقم الرحلة',
@@ -1929,6 +1944,39 @@ export type NotificationValues = Partial<Record<NotificationVariable, string | n
 const PLACEHOLDER = /\{\{\s*([A-Za-z0-9_]+)\s*\}\}/g;
 
 export const isNotificationEvent = (value: string): value is NotificationEvent => Object.prototype.hasOwnProperty.call(NOTIFICATION_CATALOG, value);
+
+/**
+ * What the team app (com.durobalhejra.staff) shows and pushes: the crew's own trips, radio, custody and personal HR
+ * answers. Office work (new bookings, cancellations, cash, remittances, complaints, chats) stays in the panel.
+ * Every CREW_ event belongs here; the others are named. A direct message from the management and a template test
+ * are not catalog events but reach the team app too.
+ */
+const TEAM_APP_NAMED = new Set<string>([
+  'OFFICE_CREW_NOTICE',
+  'TRIP_CHAT_PASSENGER_MESSAGE',
+  'STAFF_RADIO_INVITE',
+  'STAFF_RADIO_EMERGENCY',
+  'STAFF_RADIO_ADDED',
+  'CUSTODY_ISSUED',
+  'CUSTODY_SETTLED',
+  'CUSTODY_EXPENSE_VOIDED',
+  'LEAVE_APPROVED',
+  'LEAVE_REJECTED',
+  'LEAVE_CHANGED',
+  'ADVANCE_APPROVED',
+  'ADVANCE_REJECTED',
+  'ADVANCE_DISBURSED',
+  'PAYSLIP_READY',
+  'SALARY_PAID',
+  'SALARY_ADJUSTMENT_ADDED',
+  'STAFF_PENALTY_ISSUED',
+  'BRANCH_ASSIGNED',
+  'STAFF_MESSAGE',
+  'TEMPLATE_TEST',
+]);
+export const isTeamAppEvent = (event: string) => event.startsWith('CREW_') || TEAM_APP_NAMED.has(event);
+/** The same list spelled out, for a database filter. */
+export const TEAM_APP_EVENTS = [...new Set([...Object.keys(NOTIFICATION_CATALOG), ...TEAM_APP_NAMED])].filter(isTeamAppEvent);
 
 /** Internal to the company: the client asked that customers never see the trip number, in any channel. */
 const STAFF_ONLY_VARIABLES: NotificationVariable[] = ['tripCode'];

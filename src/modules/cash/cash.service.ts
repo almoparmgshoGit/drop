@@ -88,6 +88,7 @@ const linesOf = (balance: Balance) => ({
   handedOver: toSar(balance.handedOver),
   vouchersIn: toSar(balance.vouchersIn),
   vouchersOut: toSar(balance.vouchersOut),
+  tripIncome: toSar(balance.tripIncome),
   expected: toSar(balance.expected),
 });
 
@@ -103,6 +104,8 @@ const CUSTODY_ROW = {
   status: true,
   spentAmount: true,
   returnedAmount: true,
+  collectedAmount: true,
+  incomeAmount: true,
   settlementNote: true,
   issuedByName: true,
   issuedAt: true,
@@ -223,7 +226,7 @@ export class CashService {
     ]);
     // Oldest first, because that is the one the page asks to settle next.
     const open = await this.prisma.custody.findMany({ where: { branchId, status: 'OPEN' }, select: CUSTODY_ROW, orderBy: { number: 'asc' }, take: 50 });
-    return { items, open, total, page, limit };
+    return { items: await this.withCrewMoney(items), open: await this.withCrewMoney(open), total, page, limit };
   }
 
   async listSessions(actor: CashActor, branchId: string, page = 1, limit = 30) {
@@ -570,11 +573,27 @@ export class CashService {
       // Expenses from the app came with their invoices; only spending beyond them still needs one here.
       if (spent > loggedSpent && invoices.length === 0) throw new BadRequestException('أرفق فاتورة واحدة على الأقل للمصروف');
       const returned = total - spent;
+      // Cash the holder took on the bus joins the custody and is handed in with it: booking balances they collected, and
+      // other trip income. The custody's row lock above keeps the team app from adding to either while this runs.
+      const crew = await this.crewCashInTx(tx, custody.id);
 
       if (returned > 0) {
         // The returned cash physically goes back in the drawer, so today's drawer must be open to receive it.
         const session = await this.drawerFor(tx, actor, branch);
         await this.addMovement(tx, actor, session.id, 'CUSTODY_RETURN', toSar(returned), { custodyId: custody.id });
+      }
+      if (crew.collections.length) {
+        // Booking cash goes through a cashier's own box only, as at the counter and the operations room's handover.
+        const box = await this.drawerFor(tx, actor, branch, true);
+        for (const row of crew.collections) await this.addMovement(tx, actor, box.id, 'BOOKING_RECEIPT', Number(row.amount), { bookingId: row.bookingId, custodyId: custody.id });
+        await tx.crewCollection.updateMany({
+          where: { id: { in: crew.collections.map((row) => row.id) }, handedAt: null },
+          data: { handedAt: new Date(), handedById: actor.userId, handedByName: actor.name ?? null, handedSessionId: box.id },
+        });
+      }
+      if (crew.income > 0) {
+        const session = await this.drawerFor(tx, actor, branch);
+        await this.addMovement(tx, actor, session.id, 'TRIP_INCOME', toSar(crew.income), { custodyId: custody.id });
       }
 
       if (invoices.length) await tx.custodyAttachment.createMany({ data: invoices.map((invoice) => ({ ...invoice, custodyId: custody.id })) });
@@ -584,6 +603,8 @@ export class CashService {
           status: 'SETTLED',
           spentAmount: toSar(spent),
           returnedAmount: toSar(returned),
+          collectedAmount: toSar(crew.collected),
+          incomeAmount: toSar(crew.income),
           settlementNote: dto.note || null,
           settledById: actor.userId,
           settledByName: actor.name ?? null,
@@ -603,6 +624,79 @@ export class CashService {
       }
       return settled;
     }, TX_OPTIONS);
+  }
+
+  /** The cash a custody's holder took on the bus and still holds with it, in halalas, with the booking rows behind it. */
+  async crewCashInTx(db: Db, custodyId: string) {
+    const [collections, incomes] = await Promise.all([
+      db.crewCollection.findMany({ where: { custodyId, method: 'CASH', handedAt: null }, select: { id: true, bookingId: true, amount: true } }),
+      db.tripIncome.aggregate({ where: { custodyId, method: 'CASH', voidedAt: null }, _sum: { amount: true } }),
+    ]);
+    return {
+      collections,
+      collected: collections.reduce((sum, row) => sum + toHalalas(row.amount), 0),
+      income: toHalalas(incomes._sum.amount ?? 0),
+    };
+  }
+
+  /**
+   * For the office's custody pages: what each custody's holder collected on the bus and the other trip income they recorded,
+   * in riyals. Open custodies count the cash still held (crewCash), settled ones what was handed in at settlement.
+   */
+  async crewMoneyOf(custodyIds: string[]) {
+    const result = new Map<string, { collections: unknown[]; incomes: unknown[]; heldCollected: number; heldIncome: number }>();
+    if (custodyIds.length === 0) return result;
+    const [collections, incomes] = await Promise.all([
+      this.prisma.crewCollection.findMany({ where: { custodyId: { in: custodyIds } }, orderBy: { createdAt: 'asc' } }),
+      this.prisma.tripIncome.findMany({ where: { custodyId: { in: custodyIds } }, orderBy: { createdAt: 'asc' } }),
+    ]);
+    const bookings = await this.prisma.booking.findMany({
+      where: { id: { in: [...new Set(collections.map((row) => row.bookingId))] } },
+      select: { id: true, bookingReference: true, user: { select: { name: true } } },
+    });
+    const byBooking = new Map(bookings.map((booking) => [booking.id, booking]));
+    for (const id of custodyIds) {
+      const mine = collections.filter((row) => row.custodyId === id);
+      const income = incomes.filter((row) => row.custodyId === id);
+      result.set(id, {
+        collections: mine.map((row) => ({
+          id: row.id,
+          bookingReference: byBooking.get(row.bookingId)?.bookingReference ?? null,
+          passengerName: byBooking.get(row.bookingId)?.user.name ?? null,
+          amount: Number(row.amount),
+          createdAt: row.createdAt,
+          createdByName: row.createdByName,
+          handedAt: row.handedAt,
+          handedByName: row.handedByName,
+        })),
+        incomes: income.map((row) => ({
+          id: row.id,
+          type: row.type,
+          amount: Number(row.amount),
+          passengerName: row.passengerName,
+          bookingReference: row.bookingReference,
+          note: row.note,
+          createdAt: row.createdAt,
+          createdByName: row.createdByName,
+          voidedAt: row.voidedAt,
+          voidReason: row.voidReason,
+        })),
+        heldCollected: toSar(mine.filter((row) => row.method === 'CASH' && !row.handedAt).reduce((sum, row) => sum + toHalalas(row.amount), 0)),
+        heldIncome: toSar(income.filter((row) => !row.voidedAt).reduce((sum, row) => sum + toHalalas(row.amount), 0)),
+      });
+    }
+    return result;
+  }
+
+  /** Adds the crew cash of each custody to the rows the custody pages list. */
+  private async withCrewMoney<T extends { id: string; status: string }>(rows: T[]) {
+    const money = await this.crewMoneyOf(rows.map((row) => row.id));
+    return rows.map((row) => {
+      const crew = money.get(row.id)!;
+      // A settled custody's held cash was handed in, so only an open one still carries it.
+      const open = row.status === 'OPEN';
+      return { ...row, crewCollections: crew.collections, crewIncomes: crew.incomes, heldCollected: open ? crew.heldCollected : 0, heldIncome: open ? crew.heldIncome : 0 };
+    });
   }
 
   // ---------------------------------------------------------------- booking cash
@@ -696,6 +790,8 @@ export class CashService {
     // Receipt and payment vouchers (السندات) paid in cash, each voided one reversed by the opposite entry.
     const vouchersIn = sum('VOUCHER_IN');
     const vouchersOut = sum('VOUCHER_OUT');
+    // Cash trip income (extra luggage and the like) handed in with a custody at its settlement.
+    const tripIncome = sum('TRIP_INCOME');
     return {
       opening,
       receipts,
@@ -712,8 +808,9 @@ export class CashService {
       handedOver,
       vouchersIn,
       vouchersOut,
+      tripIncome,
       expected:
-        opening + receipts - refunds - custodyIssued + custodyReturned - advancesIssued + advancesRepaid - salariesPaid - expensesPaid - remitted - cashierFloats + cashierHandovers - handedOver + vouchersIn - vouchersOut,
+        opening + receipts - refunds - custodyIssued + custodyReturned - advancesIssued + advancesRepaid - salariesPaid - expensesPaid - remitted - cashierFloats + cashierHandovers - handedOver + vouchersIn - vouchersOut + tripIncome,
     };
   }
 
@@ -797,12 +894,29 @@ export class CashService {
   }
 
   /**
-   * Cash in or out of the branch's main box for a receipt or payment voucher (سند), under the branch lock like every other
-   * drawer write. Cash out cannot exceed what the box should hold. Returns the box it went through.
+   * Cash in or out of a box for a receipt or payment voucher (سند), under the branch lock like every other drawer write.
+   * A cashier works only from their own box, so the voucher's cash goes through the box its clerk (`holderId`) has open
+   * today in this branch, else the branch's main box. A reversal (`reverseOf`) goes back into the box the voucher moved
+   * while that box is still open today, else the voider's own box, else the main box. Cash out cannot exceed what the box
+   * should hold. Returns the box it went through.
    */
-  async voucherMovement(tx: Db, actor: CashActor, branchId: string, type: 'VOUCHER_IN' | 'VOUCHER_OUT', amount: number, voucherId: string) {
+  async voucherMovement(
+    tx: Db,
+    actor: CashActor,
+    branchId: string,
+    type: 'VOUCHER_IN' | 'VOUCHER_OUT',
+    amount: number,
+    voucherId: string,
+    from: { holderId?: string; reverseOf?: string | null } = {},
+  ) {
     const branch = await this.lockBranch(tx, branchId);
-    const drawer = await this.currentMain(tx, branchId);
+    const today = riyadhToday();
+    const openToday = (session: CashSession | null) => (session && session.branchId === branchId && session.status === 'OPEN' && dateOnly(session.businessDate) === today ? session : null);
+    const ownBox = async (userId: string) => openToday(await tx.cashSession.findFirst({ where: { holderId: userId, kind: 'CASHIER', status: 'OPEN' } }));
+    const drawer =
+      (from.reverseOf ? openToday(await tx.cashSession.findUnique({ where: { id: from.reverseOf } })) : null) ??
+      (await ownBox(from.reverseOf ? actor.userId : (from.holderId ?? actor.userId))) ??
+      (await this.currentMain(tx, branchId));
     if (type === 'VOUCHER_OUT') {
       const { expected } = await this.balanceOf(tx, drawer);
       if (toHalalas(amount) > expected) throw new ConflictException(`المبلغ أكبر من الرصيد المتوقع في صندوق ${branch.name} (${formatSar(toSar(expected))})`);
@@ -918,7 +1032,12 @@ export class CashService {
       select: { ...CUSTODY_ROW, branch: { select: { id: true, name: true } } },
     });
     const logged = (row: (typeof rows)[number]) => row.expenses.filter((expense) => !expense.voidedAt).reduce((sum, expense) => sum + toHalalas(expense.amount), 0);
-    const items = rows.map((row) => ({ ...row, code: custodyCode(row.number), remaining: row.status === 'OPEN' ? toSar(toHalalas(row.amount) - logged(row)) : 0 }));
+    // Cash collected and income taken on the bus are in the holder's hands too, until the settlement.
+    const items = (await this.withCrewMoney(rows)).map((row) => ({
+      ...row,
+      code: custodyCode(row.number),
+      remaining: row.status === 'OPEN' ? toSar(toHalalas(row.amount) - logged(row) + toHalalas(row.heldCollected) + toHalalas(row.heldIncome)) : 0,
+    }));
     const open = items.filter((row) => row.status === 'OPEN');
     return {
       items,

@@ -25,6 +25,7 @@ import { singlesOverflow } from '../../common/utils/singles-seats.util';
 import { allocate, BookingsService, holdAvailableTo, randomCode, toHalalas, toSar } from './bookings.service';
 import { LIVE_PASSENGER } from '../../common/utils/ticket-cancel.util';
 import { POINT_AREA_SELECT, bookingRoute, withRoute } from '../../common/utils/booking-route.util';
+import { bookingMarketerInfo } from '../marketers/marketer-commission.util';
 
 const EDIT_TX_OPTIONS = { maxWait: 10_000, timeout: 30_000 };
 const EXPORT_LIMIT = 5000;
@@ -438,8 +439,11 @@ export class BookingsAdminService {
     };
     // Who decided the cancellation (or rejected the request), shown beside its date and reason.
     const cancelReviewer = booking.cancelReviewedById ? await this.prisma.user.findUnique({ where: { id: booking.cancelReviewedById }, select: { name: true } }) : null;
+    // The marketer and employee who brought it, its commission and the net after it (the customer's price never carries it).
+    const marketerInfo = booking.marketerId ? await bookingMarketerInfo(this.prisma, booking.id) : null;
     return {
       ...withRoute(booking),
+      marketerInfo,
       cancelReviewerName: cancelReviewer?.name ?? null,
       invoiceNumber: booking.invoice ? invoiceNumber(booking.invoice.tripCode, booking.invoice.number) : null,
       passengers: [...booking.passengers].sort((a, b) => compareSeats(a.seatNumber, b.seatNumber)),

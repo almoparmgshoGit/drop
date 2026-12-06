@@ -199,7 +199,7 @@ const TABLE_LABELS: Record<string, string> = {
   HotelRoomBlock: 'الغرف المغلقة', StayBooking: 'حجوزات السكن فقط', StayCollection: 'تحصيلات السكن فقط', HotelRating: 'تقييمات الفنادق', HotelPayment: 'مدفوعات الفنادق', Bus: 'الحافلات', BusImage: 'صور الحافلات', BusService: 'خدمات الحافلات', BusGpsDevice: 'أجهزة التتبع',
   BusMaintenanceLog: 'سجلات الصيانة', BusOffice: 'مكاتب الباصات', BusOfficeRate: 'عقود المكاتب', BusOfficePayment: 'مدفوعات المكاتب',
   CashSession: 'جلسات الصندوق', CashMovement: 'حركات الصندوق', Custody: 'العهد', CustodyExpense: 'مصروفات العهد', CustodyAttachment: 'مرفقات العهد',
-  TripAccountEntry: 'قيود حسابات الرحلات', TripAccountAttachment: 'مرفقات حسابات الرحلات', GeneralExpense: 'المصروفات العامة',
+  TripAccountEntry: 'قيود حسابات الرحلات', TripIncome: 'إيرادات الرحلات من الطاقم',TripAccountAttachment: 'مرفقات حسابات الرحلات', GeneralExpense: 'المصروفات العامة',
   GeneralExpenseAttachment: 'مرفقات المصروفات', FixedExpense: 'المصروفات الثابتة', FixedExpensePosting: 'قيود المصروفات الثابتة',
   FixedExpensePayment: 'سداد المصروفات الثابتة', FixedExpenseAttachment: 'مرفقات المصروفات الثابتة', AccountClosing: 'التصفيات',
   MonthSettlementApproval: 'اعتمادات التصفية الشهرية', CashRemittance: 'التوريدات', RemittedSession: 'جلسات التوريد', CashRemittanceAttachment: 'مرفقات التوريدات',

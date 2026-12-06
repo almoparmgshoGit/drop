@@ -106,6 +106,8 @@ export class FinancialIndicatorsService {
 
     const opex: Record<OpexLine, number> = { rent: 0, salaries: 0, marketing: 0, services: 0, general: 0 };
     for (const row of generals) opex[opexLineOf(row.category)] += halalas(row.amount);
+    // Marketer commissions paid (payouts post as MARKETER_COMMISSION expenses): inside «التسويق», shown on their own too.
+    const marketerCommissions = generals.filter((row) => row.category === 'MARKETER_COMMISSION').reduce((sum, row) => sum + halalas(row.amount), 0);
     for (const row of fixedRows) opex[opexLineOf(row.category)] += row.amount;
     for (const row of custodies) opex.general += halalas(row.spentAmount ?? 0);
     for (const run of runs) for (const line of run.lines) opex.salaries += halalas(line.gross) + halalas(line.gosiEmployer);
@@ -133,7 +135,7 @@ export class FinancialIndicatorsService {
         vat: sar(income.vat),
         revenue: sar(income.revenue),
         cogs: { total: sar(income.cogs), bus: sar(income.bus), hotels: sar(income.hotels), driver: sar(income.driver), admin: sar(income.admin), other: sar(income.other) },
-        opex: { total: sar(opexTotal), rent: sar(opex.rent), salaries: sar(opex.salaries), marketing: sar(opex.marketing), services: sar(opex.services), general: sar(opex.general) },
+        opex: { total: sar(opexTotal), rent: sar(opex.rent), salaries: sar(opex.salaries), marketing: sar(opex.marketing), marketerCommissions: sar(marketerCommissions), services: sar(opex.services), general: sar(opex.general) },
         previousRevenue: sar(previousRevenue),
         years: await this.yearlyRevenue(to, vatRate),
       },

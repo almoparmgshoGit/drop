@@ -386,6 +386,12 @@ export class CreateJourneyDto extends JourneyQuoteDto {
   @MaxLength(30)
   marketerCode?: string;
 
+  /** The marketing company's employee who brought the customer, picked after the code. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(60)
+  marketerEmployeeId?: string;
+
   /** A marketer's seat hold being completed: its held seats become bookable by this counter. */
   @IsOptional()
   @IsString()

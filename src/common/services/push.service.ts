@@ -1,4 +1,5 @@
 import { Injectable, Logger, OnModuleDestroy } from '@nestjs/common';
+import { isTeamAppEvent } from '../notification-catalog';
 import { IntegrationsService } from './integrations.service';
 import { PrismaService } from './prisma.service';
 
@@ -15,6 +16,17 @@ const REQUEST_TIMEOUT_MS = 15_000;
  * An app build older than the channel shows the message on Expo's fallback channel instead.
  */
 const ANDROID_CHANNEL_ID = 'durob_alerts';
+/**
+ * Events that ring on their own Android channel (made by the team app with an alarm's loudness, able to pass Do Not
+ * Disturb where the person allowed it) and that ask iOS to break through Focus. An older app build without the
+ * channel shows them on Expo's fallback channel.
+ * sound names a file bundled in the team app (app.json expo-notifications sounds): iOS plays it by name, and Android
+ * plays the channel's own sound, which is why the alarm got a new channel id when its tone changed (Android fixes a
+ * channel's sound when it is first made). An iOS build without the file plays the default sound instead.
+ */
+const EVENT_CHANNELS: Record<string, { channelId: string; sound?: string; interruptionLevel?: 'time-sensitive' }> = {
+  CREW_URGENT_BROADCAST: { channelId: 'urgent_alarm_v2', sound: 'urgent_alarm.wav', interruptionLevel: 'time-sensitive' },
+};
 const BODY_LIMIT = 500;
 
 export const EXPO_TOKEN_PATTERN = /^Expo(nent)?PushToken\[[\w-]+\]$/;
@@ -60,11 +72,20 @@ export class PushService implements OnModuleDestroy {
     });
   }
 
-  async register(userId: string, token: string, platform: string) {
+  /**
+   * A push with no notification row behind it, for a reminder that must ring again without filling the person's list
+   * (the urgent broadcast's repeats). id may be empty: the tap then only opens the app.
+   */
+  pushOnly(messages: PushMessage[]) {
+    if (messages.length === 0) return;
+    this.deliver(messages).catch((err) => this.logger.warn(`Push failed: ${(err as Error).message}`));
+  }
+
+  async register(userId: string, token: string, platform: string, app = 'customer') {
     await this.prisma.pushToken.upsert({
       where: { token },
-      create: { token, userId, platform },
-      update: { userId, platform },
+      create: { token, userId, platform, app },
+      update: { userId, platform, app },
     });
   }
 
@@ -74,21 +95,23 @@ export class PushService implements OnModuleDestroy {
   }
 
   private async deliver(messages: PushMessage[]) {
-    const rows = await this.prisma.pushToken.findMany({ where: { userId: { in: [...new Set(messages.map((message) => message.userId))] } }, select: { token: true, userId: true } });
+    const rows = await this.prisma.pushToken.findMany({ where: { userId: { in: [...new Set(messages.map((message) => message.userId))] } }, select: { token: true, userId: true, app: true } });
     if (rows.length === 0) return;
-    const tokensOf = new Map<string, string[]>();
-    rows.forEach((row) => tokensOf.set(row.userId, [...(tokensOf.get(row.userId) ?? []), row.token]));
+    const tokensOf = new Map<string, { token: string; app: string }[]>();
+    rows.forEach((row) => tokensOf.set(row.userId, [...(tokensOf.get(row.userId) ?? []), row]));
 
+    // A team-app phone rings only for the team app's own events; the office's work stays in the panel.
     const outgoing = messages.flatMap((message) =>
-      (tokensOf.get(message.userId) ?? []).map((to) => ({
+      (tokensOf.get(message.userId) ?? []).filter((row) => row.app !== 'team' || isTeamAppEvent(message.event)).map(({ token: to }) => ({
         to,
         title: message.title,
         body: message.body.length > BODY_LIMIT ? `${message.body.slice(0, BODY_LIMIT - 1)}…` : message.body,
         // What the app needs to open the right screen and mark this one read.
         data: { notificationId: message.id, event: message.event, bookingId: message.bookingId ?? null, tripId: message.tripId ?? null, reportId: message.reportId ?? null },
-        sound: 'default',
+        sound: EVENT_CHANNELS[message.event]?.sound ?? 'default',
         priority: 'high',
-        channelId: ANDROID_CHANNEL_ID,
+        channelId: EVENT_CHANNELS[message.event]?.channelId ?? ANDROID_CHANNEL_ID,
+        ...(EVENT_CHANNELS[message.event]?.interruptionLevel && { interruptionLevel: EVENT_CHANNELS[message.event].interruptionLevel }),
       })),
     );
 

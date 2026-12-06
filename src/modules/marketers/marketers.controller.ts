@@ -1,12 +1,28 @@
 import { Body, Controller, Get, Param, Patch, Post, Put, Query, Req } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { RequirePermission } from '../../common/decorators/auth.decorators';
-import { CodeQuery, CommissionTiersDto, DeclineDto, HoldRequestDto, MarketerDto, MarketerSearchQuery, MonthQuery, PhoneQuery, UpdateMarketerDto } from './marketers.dto';
+import {
+  CodeQuery,
+  CommissionTiersDto,
+  DeclineDto,
+  HoldRequestDto,
+  MarketerDto,
+  MarketerEmployeeDto,
+  MarketerListQuery,
+  MarketerSearchQuery,
+  MonthQuery,
+  MonthRangeQuery,
+  PayoutDto,
+  PhoneQuery,
+  ReasonDto,
+  UpdateMarketerDto,
+  UpdateMarketerEmployeeDto,
+} from './marketers.dto';
 import { MarketersService } from './marketers.service';
 
 /**
- * المسوّقون in the cashier program. Static routes come before /:id so they are never read as an id.
- * marketers.request is the marketer's own sign-in: their requests, bookings and commission only.
+ * المسوّقون, for the cashier program and the panel. Static routes come before /:id so they are never read as an id.
+ * marketers.request is the marketer's own sign-in (or a marketing company employee's): their requests, bookings and commission only.
  */
 @ApiTags('Marketers')
 @Controller('marketers')
@@ -16,7 +32,7 @@ export class MarketersController {
 
   @Get('lookup')
   @RequirePermission('bookings.create', 'marketers.view')
-  @ApiOperation({ summary: 'Check a marketer code typed at the counter' })
+  @ApiOperation({ summary: 'Check a marketer code typed at the counter; a company lists its employees' })
   lookup(@Query() query: CodeQuery) {
     return this.marketers.lookup(query.code);
   }
@@ -30,14 +46,14 @@ export class MarketersController {
 
   @Get('tiers')
   @RequirePermission('marketers.view', 'marketers.manage', 'marketers.request')
-  @ApiOperation({ summary: 'Commission tiers: seats this month to SAR per boarded seat' })
+  @ApiOperation({ summary: 'Global commission tiers: seats this month to SAR per boarded seat' })
   tiers() {
     return this.marketers.tiers();
   }
 
   @Put('tiers')
   @RequirePermission('marketers.manage')
-  @ApiOperation({ summary: 'Replace the commission tiers' })
+  @ApiOperation({ summary: 'Replace the global commission tiers' })
   saveTiers(@Body() dto: CommissionTiersDto) {
     return this.marketers.saveTiers(dto.tiers);
   }
@@ -47,6 +63,34 @@ export class MarketersController {
   @ApiOperation({ summary: "Today's bookings carrying a marketer code at this branch" })
   today(@Req() req) {
     return this.marketers.today(req.user);
+  }
+
+  @Get('meta')
+  @RequirePermission('marketers.view', 'marketers.manage', 'marketers.commissions')
+  @ApiOperation({ summary: "The marketers page's pickers: branches and the global tiers" })
+  meta() {
+    return this.marketers.meta();
+  }
+
+  @Get('report')
+  @RequirePermission('marketers.view', 'marketers.commissions')
+  @ApiOperation({ summary: 'Marketers report: per marketer and employee bookings, seats, revenue, commission and net' })
+  report(@Req() req, @Query() query: MonthRangeQuery) {
+    return this.marketers.report(req.user, query);
+  }
+
+  @Post('payouts/:payoutId/void')
+  @RequirePermission('marketers.commissions')
+  @ApiOperation({ summary: 'Cancel a commission payout: its expense is voided and its commissions are owed again' })
+  voidPayout(@Req() req, @Param('payoutId') payoutId: string, @Body() dto: ReasonDto) {
+    return this.marketers.voidPayout(req.user, payoutId, dto.reason);
+  }
+
+  @Post('commissions/:commissionId/void')
+  @RequirePermission('marketers.commissions')
+  @ApiOperation({ summary: "Take an earned, unpaid booking commission off by hand" })
+  voidCommission(@Req() req, @Param('commissionId') commissionId: string, @Body() dto: ReasonDto) {
+    return this.marketers.voidCommission(req.user, commissionId, dto.reason);
   }
 
   @Get('requests')
@@ -91,6 +135,13 @@ export class MarketersController {
     return this.marketers.me(req.user);
   }
 
+  @Get('me/statement')
+  @RequirePermission('marketers.request')
+  @ApiOperation({ summary: "The signed-in marketer's commission statement" })
+  myStatement(@Req() req, @Query() query: MonthRangeQuery) {
+    return this.marketers.myStatement(req.user, query);
+  }
+
   @Get('me/trips')
   @RequirePermission('marketers.request')
   @ApiOperation({ summary: 'Trips the marketer may ask seats on' })
@@ -106,30 +157,58 @@ export class MarketersController {
   }
 
   @Get()
-  @RequirePermission('marketers.view', 'marketers.manage')
-  @ApiOperation({ summary: 'Marketers, searchable by code, name or phone, with this month' })
-  list(@Req() req, @Query() query: MarketerSearchQuery) {
-    return this.marketers.list(req.user, query.q);
+  @RequirePermission('marketers.view', 'marketers.manage', 'marketers.commissions')
+  @ApiOperation({ summary: 'Marketers, searchable by code, name, employee or phone, with this month and their balance' })
+  list(@Req() req, @Query() query: MarketerListQuery) {
+    return this.marketers.list(req.user, query.q, query);
   }
 
   @Post()
   @RequirePermission('marketers.manage')
-  @ApiOperation({ summary: 'Add a marketer, optionally with a sign-in to the cashier program' })
+  @ApiOperation({ summary: 'Add a marketer (company or individual), optionally with a sign-in to the cashier program' })
   create(@Req() req, @Body() dto: MarketerDto) {
     return this.marketers.create(req.user, dto);
   }
 
   @Get(':id')
-  @RequirePermission('marketers.view', 'marketers.manage')
-  @ApiOperation({ summary: "A marketer's profile: this month, tier, customers and bookings" })
+  @RequirePermission('marketers.view', 'marketers.manage', 'marketers.commissions')
+  @ApiOperation({ summary: "A marketer's profile: employees, contract, this month, tier, balance and bookings" })
   profile(@Req() req, @Param('id') id: string, @Query() query: MonthQuery) {
     return this.marketers.profile(req.user, id, query.month);
   }
 
   @Patch(':id')
   @RequirePermission('marketers.manage')
-  @ApiOperation({ summary: 'Edit, suspend or reactivate a marketer, or set their password' })
+  @ApiOperation({ summary: 'Edit, suspend or reactivate a marketer, their contract, or set their password' })
   update(@Param('id') id: string, @Body() dto: UpdateMarketerDto) {
     return this.marketers.update(id, dto);
+  }
+
+  @Post(':id/employees')
+  @RequirePermission('marketers.manage')
+  @ApiOperation({ summary: "Add an employee to a marketing company, optionally with a sign-in" })
+  addEmployee(@Param('id') id: string, @Body() dto: MarketerEmployeeDto) {
+    return this.marketers.addEmployee(id, dto);
+  }
+
+  @Patch(':id/employees/:employeeId')
+  @RequirePermission('marketers.manage')
+  @ApiOperation({ summary: "Edit, suspend or reactivate a company's employee, or set their password" })
+  updateEmployee(@Param('id') id: string, @Param('employeeId') employeeId: string, @Body() dto: UpdateMarketerEmployeeDto) {
+    return this.marketers.updateEmployee(id, employeeId, dto);
+  }
+
+  @Get(':id/statement')
+  @RequirePermission('marketers.view', 'marketers.commissions')
+  @ApiOperation({ summary: "كشف حساب المسوّق: months, commissions, payouts and balance" })
+  statement(@Req() req, @Param('id') id: string, @Query() query: MonthRangeQuery) {
+    return this.marketers.statement(req.user, id, query);
+  }
+
+  @Post(':id/payouts')
+  @RequirePermission('marketers.commissions')
+  @ApiOperation({ summary: 'Pay earned commissions (posted as a marketer-commission expense, never from a cash box)' })
+  pay(@Req() req, @Param('id') id: string, @Body() dto: PayoutDto) {
+    return this.marketers.pay(req.user, id, dto);
   }
 }

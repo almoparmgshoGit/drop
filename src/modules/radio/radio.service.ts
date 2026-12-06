@@ -177,6 +177,8 @@ export class RadioService {
 
     return {
       available: !!config,
+      /** Whether the account holds the radio permission at all, so an empty list can say why. */
+      canUse: this.manages(actor) || actor.permissions.includes('radio.use'),
       url: config?.url ?? null,
       recording: !!config?.recording,
       channels: list.map((item) => ({ ...item, lastAt: lastAt.get(item.room) ?? null })),

@@ -3773,6 +3773,7 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
       await tx.custody.deleteMany({ where: { id: { in: custodyIds } } });
       await tx.tripAccountAttachment.deleteMany({ where: { entry: { tripId } } });
       await tx.tripAccountEntry.deleteMany({ where: { tripId } });
+      await tx.tripIncome.deleteMany({ where: { tripId } });
       await tx.bookingCollection.deleteMany({ where: { bookingId: { in: bookingIds } } });
       await tx.bookingEvent.deleteMany({ where: { bookingId: { in: bookingIds } } });
       await tx.paymentTransaction.deleteMany({ where: { bookingId: { in: bookingIds } } });
