@@ -73,8 +73,6 @@ const JOURNEY_TRIP = {
   // Every package the trip leaves on; soldAs keeps the one the counter sells it as, or none.
   ...departuresWith({ ...PACKAGE_PRICE_SELECT, status: true }),
   hotelBookings: { where: { status: 'CONFIRMED' as const }, select: { hotelId: true } },
-  // The trip's own nights: a stay on one leg of an ordinary trip lasts that long.
-  accommodations: { select: { nights: true }, take: 1 },
   convoyLeadId: true,
 } satisfies Prisma.TripSelect;
 
@@ -641,32 +639,14 @@ export class BranchBookingsService {
 
   private async priceStay(db: Db, dto: JourneyQuoteDto, persons: number, trips: JourneyTrip[], outbound?: JourneyTrip, inbound?: JourneyTrip) {
     const stay = dto.stay!;
-    // Only a package's nights are chosen; an ordinary trip's are set here whatever is sent: out and back, the days between
-    // the two trips, neither travel day counted (out on the 1st, back on the 5th: in on the 2nd, out on the 5th, 3 nights);
-    // one way, the trip's own nights from the day after it leaves; return only, the trip's nights before its day.
-    let checkIn = dateOnly(stay.checkIn);
-    let checkOut = dateOnly(stay.checkOut);
-    if (!trips.some((trip) => trip.package)) {
-      const day = (trip: JourneyTrip) => dateOnly(riyadhDate(trip.departureTime));
-      const tripNights = (trip: JourneyTrip) => Math.max(1, trip.accommodations[0]?.nights ?? 1);
-      if (outbound && inbound) {
-        checkIn = new Date(day(outbound).getTime() + DAY_MS);
-        checkOut = day(inbound);
-        if (checkOut.getTime() - checkIn.getTime() < DAY_MS) throw new BadRequestException('لا توجد ليالٍ للسكن بين يوم الذهاب ويوم العودة');
-      } else if (inbound) {
-        checkOut = day(inbound);
-        checkIn = new Date(checkOut.getTime() - tripNights(inbound) * DAY_MS);
-      } else if (outbound ?? trips[0]) {
-        const trip = outbound ?? trips[0];
-        checkIn = new Date(day(trip).getTime() + DAY_MS);
-        checkOut = new Date(checkIn.getTime() + tripNights(trip) * DAY_MS);
-      }
-    }
+    // The counter sends the stay's dates: by default the nights between the two trips (neither travel day counted) or the
+    // trip's own nights, which the employee may change. A stay running past the return is only a warning on the counter.
+    const checkIn = dateOnly(stay.checkIn);
+    const checkOut = dateOnly(stay.checkOut);
     const nights = Math.round((checkOut.getTime() - checkIn.getTime()) / DAY_MS);
     if (nights < 1) throw new BadRequestException('تاريخ الخروج يجب أن يكون بعد تاريخ الدخول');
     if (nights > MAX_NIGHTS) throw new BadRequestException(`الحد الأقصى للسكن ${MAX_NIGHTS} ليلة`);
     if (outbound && checkIn.toISOString().slice(0, 10) < riyadhDate(outbound.departureTime)) throw new BadRequestException('تاريخ الدخول قبل موعد رحلة الذهاب');
-    if (inbound && checkOut.toISOString().slice(0, 10) > riyadhDate(inbound.departureTime)) throw new BadRequestException('تاريخ الخروج بعد موعد رحلة العودة');
 
     const hotel = await db.hotel.findUnique({ where: { id: stay.hotelId } });
     if (!hotel?.isActive) throw new BadRequestException('الفندق غير موجود أو موقوف');

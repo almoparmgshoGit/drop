@@ -1,0 +1,232 @@
+import { BadRequestException, Body, Controller, Delete, Get, Injectable, Module, NotFoundException, Param, Patch, Post, Query, Req } from '@nestjs/common';
+import { ApiBearerAuth, ApiOperation, ApiTags, PartialType } from '@nestjs/swagger';
+import { Prisma, SupplierRequestKind } from '@prisma/client';
+import { Transform } from 'class-transformer';
+import { IsArray, IsBoolean, IsEnum, IsNumber, IsOptional, IsString, Length, Matches, Max, MaxLength, Min } from 'class-validator';
+import { RequirePermission } from '../../common/decorators/auth.decorators';
+import { PrismaService } from '../../common/services/prisma.service';
+import { cleanElements, imageUrl } from '../room-cards/room-cards.module';
+
+/**
+ * What a letter's text layers can show; the panel fills them from the request (letterValues in
+ * durob-admin/lib/letterDesign.ts), so keep the two lists in step. Only these may feed a QR code.
+ */
+export const LETTER_FIELDS = [
+  'code', 'kindTitle', 'kindTitleEn', 'date', 'replyBy', 'period', 'tripCode', 'statusLabel',
+  'partyName', 'partyAttn', 'partyMobile', 'partyCity', 'partyVat', 'contactName', 'branchName',
+  'subtotal', 'vatRate', 'vat', 'total', 'amountInWords', 'confirmationNo',
+  'sellerName', 'sellerTagline', 'sellerVat', 'sellerCr', 'sellerCity', 'sellerContacts', 'branches',
+] as const;
+
+/** The request's own parts a letter places as one layer each (LETTER_BLOCKS in durob-admin/lib/letterDesign.ts). */
+export const LETTER_BLOCKS = ['header', 'info', 'parties', 'lines', 'terms', 'totals', 'confirmation', 'barcode', 'signatures', 'footer'] as const;
+
+const TYPES = ['text', 'qr', 'barcode', 'image', 'shape'] as const;
+/** brand:invoice is the invoice logo of الإعدادات ← إدارة الشعارات, read when printing so a new logo reaches every letter. */
+const letterImage = (value: unknown) => (value === 'brand:invoice' ? value : imageUrl(value));
+const COLOR = /^(#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?|transparent)$/;
+const MAX_ELEMENTS = 80;
+
+const num = (value: unknown, min: number, max: number, fallback: number) => {
+  const n = Number(value);
+  return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : fallback;
+};
+
+/**
+ * The designer's ordinary layers are cleaned as the room cards' are; a block keeps its place, its kind of part and its
+ * zoom. Anything else is dropped, so a design saved from a bad request can never break a printed letter.
+ */
+export function cleanLetterElements(raw: unknown, { blocks = LETTER_BLOCKS as readonly string[], fields = LETTER_FIELDS as readonly string[], noun = 'الخطاب' } = {}) {
+  if (!Array.isArray(raw)) throw new BadRequestException(`طبقات ${noun} غير صالحة`);
+  if (raw.length > MAX_ELEMENTS) throw new BadRequestException(`الحد الأقصى ${MAX_ELEMENTS} طبقة في ${noun}`);
+  return raw.map((item: any, index) => {
+    if (item?.type !== 'block') return cleanElements([item], { types: TYPES, fields, image: letterImage })[0];
+    const block = blocks.includes(item?.block) ? item.block : 'lines';
+    return {
+      id: typeof item?.id === 'string' && /^[\w-]{1,40}$/.test(item.id) ? item.id : `el-${index}`,
+      type: 'block',
+      block,
+      name: typeof item?.name === 'string' ? item.name.slice(0, 60) || undefined : undefined,
+      x: num(item?.x, -1, 2, 0.05),
+      y: num(item?.y, -1, 2, 0.1),
+      w: num(item?.w, 0.01, 3, 0.9),
+      h: num(item?.h, 0.005, 3, 0.2),
+      rotation: num(item?.rotation, -360, 360, 0),
+      opacity: num(item?.opacity, 0, 1, 1),
+      hidden: item?.hidden === true || undefined,
+      locked: item?.locked === true || undefined,
+      zoom: num(item?.zoom, 0.4, 2.5, 1),
+    };
+  });
+}
+
+const trimmed = () => Transform(({ value }) => (typeof value === 'string' ? value.trim() : value));
+
+class CreateLetterTemplateDto {
+  @trimmed() @IsString() @Length(2, 80) name: string;
+  @IsEnum(SupplierRequestKind) kind: SupplierRequestKind;
+  @IsOptional() @IsBoolean() isActive?: boolean;
+  @IsOptional() @IsNumber() @Min(0.3) @Max(3) ratio?: number;
+  @IsOptional() @IsString() @Matches(COLOR) background?: string;
+  @IsOptional() @IsString() @MaxLength(300) backgroundImage?: string | null;
+  @IsOptional() @IsArray() elements?: unknown[];
+}
+
+class UpdateLetterTemplateDto extends PartialType(CreateLetterTemplateDto) {}
+
+class LetterTemplatesQuery {
+  @IsOptional() @IsEnum(SupplierRequestKind) kind?: SupplierRequestKind;
+}
+
+const SELECT = {
+  id: true,
+  name: true,
+  kind: true,
+  isActive: true,
+  ratio: true,
+  background: true,
+  backgroundImage: true,
+  elements: true,
+  updatedByName: true,
+  updatedAt: true,
+} satisfies Prisma.LetterTemplateSelect;
+
+@Injectable()
+export class LetterTemplatesService {
+  constructor(private prisma: PrismaService) {}
+
+  list(kind?: SupplierRequestKind) {
+    return this.prisma.letterTemplate.findMany({ where: kind ? { kind } : {}, orderBy: [{ kind: 'asc' }, { isActive: 'desc' }, { updatedAt: 'desc' }], select: SELECT });
+  }
+
+  async get(id: string) {
+    const template = await this.prisma.letterTemplate.findUnique({ where: { id }, select: SELECT });
+    if (!template) throw new NotFoundException('التصميم غير موجود');
+    return template;
+  }
+
+  private async authorName(userId: string) {
+    return (await this.prisma.user.findUnique({ where: { id: userId }, select: { name: true } }))?.name ?? null;
+  }
+
+  private data(dto: UpdateLetterTemplateDto) {
+    return {
+      ...(dto.name !== undefined && { name: dto.name }),
+      ...(dto.ratio !== undefined && { ratio: dto.ratio }),
+      ...(dto.background !== undefined && { background: dto.background }),
+      ...(dto.backgroundImage !== undefined && { backgroundImage: imageUrl(dto.backgroundImage) }),
+      ...(dto.elements !== undefined && { elements: cleanLetterElements(dto.elements) as Prisma.InputJsonValue }),
+    };
+  }
+
+  /** One design per kind prints: turning one on turns off the other of its kind. */
+  private async deactivateOthers(tx: Prisma.TransactionClient, kind: SupplierRequestKind, exceptId: string) {
+    await tx.letterTemplate.updateMany({ where: { kind, isActive: true, id: { not: exceptId } }, data: { isActive: false } });
+  }
+
+  async create(actor: { userId: string }, dto: CreateLetterTemplateDto) {
+    const updatedByName = await this.authorName(actor.userId);
+    return this.prisma.$transaction(async (tx) => {
+      const row = await tx.letterTemplate.create({
+        data: { ...this.data(dto), name: dto.name, kind: dto.kind, isActive: !!dto.isActive, elements: cleanLetterElements(dto.elements ?? []) as Prisma.InputJsonValue, updatedByName },
+        select: SELECT,
+      });
+      if (row.isActive) await this.deactivateOthers(tx, row.kind, row.id);
+      return row;
+    });
+  }
+
+  async update(actor: { userId: string }, id: string, dto: UpdateLetterTemplateDto) {
+    const current = await this.get(id);
+    const updatedByName = await this.authorName(actor.userId);
+    const kind = dto.kind ?? current.kind;
+    return this.prisma.$transaction(async (tx) => {
+      const row = await tx.letterTemplate.update({
+        where: { id },
+        data: { ...this.data(dto), ...(dto.kind !== undefined && { kind }), ...(dto.isActive !== undefined && { isActive: dto.isActive }), updatedByName },
+        select: SELECT,
+      });
+      if (row.isActive) await this.deactivateOthers(tx, row.kind, row.id);
+      return row;
+    });
+  }
+
+  async duplicate(actor: { userId: string }, id: string) {
+    const source = await this.get(id);
+    return this.prisma.letterTemplate.create({
+      data: {
+        name: `${source.name} (نسخة)`.slice(0, 80),
+        kind: source.kind,
+        isActive: false,
+        ratio: source.ratio,
+        background: source.background,
+        backgroundImage: source.backgroundImage,
+        elements: source.elements as Prisma.InputJsonValue,
+        updatedByName: await this.authorName(actor.userId),
+      },
+      select: SELECT,
+    });
+  }
+
+  async remove(id: string) {
+    await this.get(id);
+    await this.prisma.letterTemplate.delete({ where: { id } });
+    return { success: true };
+  }
+}
+
+@ApiTags('Supplier requests (طلبات الموردين)')
+@Controller('letter-templates')
+@ApiBearerAuth()
+export class LetterTemplatesController {
+  constructor(private templates: LetterTemplatesService) {}
+
+  @Get()
+  @RequirePermission('supplier_requests.view', 'supplier_requests.manage', 'supplier_requests.design')
+  @ApiOperation({ summary: 'Letter designs, optionally of one kind; the active one of a kind prints its letters' })
+  list(@Query() query: LetterTemplatesQuery) {
+    return this.templates.list(query.kind);
+  }
+
+  @Get(':id')
+  @RequirePermission('supplier_requests.view', 'supplier_requests.manage', 'supplier_requests.design')
+  @ApiOperation({ summary: 'A letter design' })
+  get(@Param('id') id: string) {
+    return this.templates.get(id);
+  }
+
+  @Post()
+  @RequirePermission('supplier_requests.design')
+  @ApiOperation({ summary: 'Add a letter design' })
+  create(@Req() req, @Body() dto: CreateLetterTemplateDto) {
+    return this.templates.create(req.user, dto);
+  }
+
+  @Patch(':id')
+  @RequirePermission('supplier_requests.design')
+  @ApiOperation({ summary: 'Edit a letter design, or turn it on for its kind' })
+  update(@Req() req, @Param('id') id: string, @Body() dto: UpdateLetterTemplateDto) {
+    return this.templates.update(req.user, id, dto);
+  }
+
+  @Post(':id/duplicate')
+  @RequirePermission('supplier_requests.design')
+  @ApiOperation({ summary: 'Copy a letter design (the copy starts off)' })
+  duplicate(@Req() req, @Param('id') id: string) {
+    return this.templates.duplicate(req.user, id);
+  }
+
+  @Delete(':id')
+  @RequirePermission('supplier_requests.design')
+  @ApiOperation({ summary: 'Delete a letter design' })
+  remove(@Param('id') id: string) {
+    return this.templates.remove(id);
+  }
+}
+
+/** تصاميم الخطابات: the printed look of quotations and bus and room requests. */
+@Module({
+  controllers: [LetterTemplatesController],
+  providers: [LetterTemplatesService],
+})
+export class LetterTemplatesModule {}

@@ -40,6 +40,8 @@ const MAX_ELEMENTS = 60;
 const COLOR = /^(#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?|transparent)$/;
 /** guests: the room's guests list, one row per traveler in the room, drawn by the app from the card's occupants. */
 const ELEMENT_TYPES = ['text', 'qr', 'image', 'shape', 'guests'] as const;
+/** Every layer type the shared designer knows; barcode is for printed vouchers only (the app never draws it). */
+const ALL_ELEMENT_TYPES = [...ELEMENT_TYPES, 'barcode'] as const;
 const FONTS = ['kufi', 'plex'];
 const ALIGNS = ['left', 'center', 'right'];
 const FITS = ['contain', 'cover'];
@@ -52,14 +54,21 @@ const color = (value: unknown, fallback: string) => (typeof value === 'string' &
 const oneOf = <T extends string>(value: unknown, options: readonly T[], fallback: T): T => (options.includes(value as T) ? (value as T) : fallback);
 const text = (value: unknown, max: number) => (typeof value === 'string' ? value.slice(0, max) : '');
 /** Only the panel's own uploads, or an https address. */
-const imageUrl = (value: unknown) => (typeof value === 'string' && /^(\/trips\/images\/[\w-]+|https:\/\/\S+)$/.test(value) && value.length <= 300 ? value : null);
+export const imageUrl = (value: unknown) => (typeof value === 'string' && /^(\/trips\/images\/[\w-]+|https:\/\/\S+)$/.test(value) && value.length <= 300 ? value : null);
+
+/** What another design (a printed voucher) allows: its layer types, the fields a code may carry, and its images. */
+export type CleanOptions = { types?: readonly string[]; fields?: readonly string[]; image?: (value: unknown) => string | null };
 
 /** Keeps only known keys with values in range, so a card saved from a bad request can never break the app that draws it. */
-export function cleanElements(raw: unknown) {
+export function cleanElements(raw: unknown, options: CleanOptions = {}) {
   if (!Array.isArray(raw)) throw new BadRequestException('طبقات الكارت غير صالحة');
   if (raw.length > MAX_ELEMENTS) throw new BadRequestException(`الحد الأقصى ${MAX_ELEMENTS} طبقة في الكارت`);
+  const types = (options.types ?? ELEMENT_TYPES) as readonly (typeof ALL_ELEMENT_TYPES)[number][];
+  const fields: readonly string[] = options.fields ?? VARIABLE_KEYS;
+  const defaultField = options.fields ? fields[0] : 'bookingReference';
+  const image = options.image ?? imageUrl;
   return raw.map((item: any, index) => {
-    const type = oneOf(item?.type, ELEMENT_TYPES, 'text');
+    const type = oneOf(item?.type, types, 'text');
     const base = {
       id: typeof item?.id === 'string' && /^[\w-]{1,40}$/.test(item.id) ? item.id : `el-${index}`,
       type,
@@ -90,13 +99,16 @@ export function cleanElements(raw: unknown) {
     if (type === 'qr') {
       return {
         ...base,
-        field: oneOf(item?.field, VARIABLE_KEYS, 'bookingReference'),
+        field: oneOf(item?.field, fields, defaultField),
         color: color(item?.color, '#0F2A5C'),
         background: color(item?.background, '#FFFFFF'),
       };
     }
+    if (type === 'barcode') {
+      return { ...base, field: oneOf(item?.field, fields, defaultField), color: color(item?.color, '#000000'), showText: item?.showText !== false };
+    }
     if (type === 'image') {
-      return { ...base, src: imageUrl(item?.src), fit: oneOf(item?.fit, FITS, 'contain'), radius: num(item?.radius, 0, 0.5, 0) };
+      return { ...base, src: image(item?.src), fit: oneOf(item?.fit, FITS, 'contain'), radius: num(item?.radius, 0, 0.5, 0) };
     }
     if (type === 'guests') {
       return {

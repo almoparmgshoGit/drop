@@ -4412,3 +4412,92 @@ model SupplierRequest {
   @@index([tripId])
   @@index([sourceId])
 }
+
+/// How receipt and payment vouchers print (تصميم السندات), designed in the panel like the room cards: a background and
+/// layers whose positions are fractions of the paper. The one officially adopted (isActive) for a paper and voucher kind
+/// is what printing uses; a design for one kind wins over one for both; with none, the built-in layout prints.
+model VoucherTemplate {
+  id              String              @id @default(uuid())
+  name            String
+  /// null: both receipts and payments.
+  kind            FinanceVoucherKind?
+  /// A4 or THERMAL (the 80 mm roll).
+  paper           String              @default("A4")
+  /// Officially adopted for printing; adopting one retires the other adopted one of the same paper and kind.
+  isActive        Boolean             @default(false)
+  /// Width over height of the printed voucher.
+  ratio           Float               @default(0.7071)
+  background      String              @default("#FFFFFF")
+  backgroundImage String?
+  elements        Json                @default("[]")
+  adoptedByName   String?
+  adoptedAt       DateTime?
+  updatedByName   String?
+  createdAt       DateTime            @default(now())
+  updatedAt       DateTime            @updatedAt
+
+  @@index([paper, kind, isActive])
+}
+
+/// A design of a printed letter (خطاب) for one kind of request: عرض سعر، طلب استئجار باصات، طلب حجز غرف. Built like the
+/// room cards: a background and layers placed by fractions of the A4 page, plus «blocks» that draw the request's own
+/// parts (its lines, totals, terms, confirmation box). The active design of a kind prints its letters; with none, the
+/// built-in letter prints.
+model LetterTemplate {
+  id              String              @id @default(uuid())
+  name            String
+  kind            SupplierRequestKind
+  isActive        Boolean             @default(false)
+  /// Width over height; A4 portrait by default.
+  ratio           Float               @default(0.7071)
+  background      String              @default("#FFFFFF")
+  backgroundImage String?
+  elements        Json                @default("[]")
+  updatedByName   String?
+  createdAt       DateTime            @default(now())
+  updatedAt       DateTime            @updatedAt
+
+  @@index([kind, isActive])
+}
+
+/// The supplier statements printed on the company's A4 form: كشف حساب الفندق (SH) and كشف حساب مكتب الباصات (SB).
+enum StatementDocKind {
+  HOTEL
+  BUS
+}
+
+/// تصميم كشوف الحساب: the printed look of the hotel and bus office statements, laid out like the letters. One active design per kind prints.
+model StatementTemplate {
+  id              String           @id @default(uuid())
+  name            String
+  kind            StatementDocKind
+  isActive        Boolean          @default(false)
+  /// Width over height; A4 portrait by default.
+  ratio           Float            @default(0.7071)
+  background      String           @default("#FFFFFF")
+  backgroundImage String?
+  elements        Json             @default("[]")
+  updatedByName   String?
+  createdAt       DateTime         @default(now())
+  updatedAt       DateTime         @updatedAt
+
+  @@index([kind, isActive])
+}
+
+/// A printed statement's number (SH-YYMM-NNNN / SB-YYMM-NNNN), given the first time a supplier's statement for a period is
+/// printed; printing the same supplier, period and filter again keeps its number.
+model StatementIssue {
+  id           String           @id @default(uuid())
+  code         String           @unique
+  kind         StatementDocKind
+  partyId      String
+  partyName    String
+  /// The statement's days (YYYY-MM-DD, both included) and its filter (the hotel statement's scope and trip).
+  from         String
+  to           String
+  scope        String           @default("")
+  issuedAt     DateTime         @default(now())
+  issuedByName String?
+
+  @@unique([kind, partyId, from, to, scope])
+}
