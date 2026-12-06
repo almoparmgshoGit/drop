@@ -1,7 +1,7 @@
 import { Body, Controller, Delete, Get, Param, Patch, Post, Query, Req, StreamableFile } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
-import { ArrayMaxSize, IsArray, IsBoolean, IsInt, IsOptional, IsString, IsUUID, MaxLength } from 'class-validator';
+import { ArrayMaxSize, IsArray, IsBoolean, IsInt, IsOptional, IsString, MaxLength } from 'class-validator';
 import { RequirePermission } from '../../common/decorators/auth.decorators';
 import { RadioService } from './radio.service';
 
@@ -17,7 +17,7 @@ export class RadioChannelDto {
 }
 
 export class RadioMemberDto {
-  @IsUUID() userId!: string;
+  @IsString() @MaxLength(64) userId!: string;
   /** true: the employee accepts from the app; false: added at once. */
   @IsOptional() @IsBoolean() invite?: boolean;
   @IsOptional() @IsBoolean() canTalk?: boolean;
