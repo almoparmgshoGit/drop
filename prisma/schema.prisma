@@ -750,6 +750,7 @@ model Trip {
   accommodations             Accommodation[]
   drivers                    TripDriver[]
   supervisors                TripSupervisor[]
+  inspectionPhotos           TripInspectionPhoto[]
   releaseRequests            CrewReleaseRequest[]
   crewAssignmentLogs         CrewAssignmentLog[]
   staffPenalties             StaffPenalty[]
@@ -1037,6 +1038,10 @@ model TripSupervisor {
   userId    String
   user      User    @relation(fields: [userId], references: [id], onDelete: Cascade)
   isPrimary Boolean @default(false)
+  /// Crew readiness, from the team app: the supervisor confirms receiving the manifest and the trip's custody, then tells the office the crew is ready. Informs only; it never holds the trip back.
+  manifestReceivedAt DateTime?
+  custodyReceivedAt  DateTime?
+  readyConfirmedAt   DateTime?
 
   @@unique([tripId, userId])
 }
@@ -1608,6 +1613,25 @@ model VoucherCard {
 }
 
 /// Only the latest position per trip: passengers need "where is the bus", not a record of the crew's movements.
+/// The driver's check before the trip (team app 02a): one photo per item, replaced if taken again.
+model TripInspectionPhoto {
+  id        String   @id @default(uuid())
+  tripId    String
+  trip      Trip     @relation(fields: [tripId], references: [id], onDelete: Cascade)
+  driverId  String
+  /// TIRES, AC, FUEL or CLEANLINESS.
+  item      String
+  fileName  String
+  mimeType  String
+  size      Int
+  data      Bytes
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([tripId, driverId, item])
+  @@index([tripId])
+}
+
 model TripLocation {
   tripId       String   @id
   trip         Trip     @relation(fields: [tripId], references: [id], onDelete: Cascade)

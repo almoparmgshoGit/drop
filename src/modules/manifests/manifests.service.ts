@@ -548,6 +548,10 @@ export class ManifestsService {
         (['cash', 'network', 'transfer'] as const).forEach((channel) => collect(booker, channel, byChannel[channel]));
       }
       collect(booker, 'wallet', wallet);
+      // Who took this booking's money: each staff collector once, else whoever made it when anything came in.
+      const collectedBy = booking.collections.length > 0
+        ? [...new Set(booking.collections.map((row) => row.createdByName ?? booker))]
+        : online + wallet > 0 ? [booker] : [];
       const route = bookingRoute(trip, booking);
       const cityKey = route.boardingCity.trim().toLowerCase();
       const cityTally = byCity.get(cityKey) ?? { city: route.boardingCity, passengers: 0, sales: 0 };
@@ -578,6 +582,8 @@ export class ManifestsService {
           wallet: toSar(walletShares[idx]),
           isPaid,
           place,
+          createdBy: booker,
+          collectedBy,
           boardingCity: route.boardingCity,
           dropOffCity: route.dropOffCity,
           notes: passenger.notes,

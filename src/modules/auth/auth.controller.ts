@@ -71,6 +71,17 @@ class ForgotPasswordDto {
   phone: string;
 }
 
+class ChangePasswordDto {
+  @IsString()
+  @IsNotEmpty()
+  currentPassword: string;
+
+  // The same rule as when an admin sets an employee's password.
+  @IsString()
+  @Length(10, 200, { message: 'كلمة المرور يجب ألا تقل عن 10 أحرف' })
+  newPassword: string;
+}
+
 class ResetPasswordDto {
   @IsString()
   @IsNotEmpty()
@@ -215,6 +226,14 @@ export class AuthController {
   @ApiOperation({ summary: 'Set a new staff password with the WhatsApp code' })
   async resetPassword(@Body() dto: ResetPasswordDto) {
     return this.authService.resetStaffPassword(dto.phone, dto.code, dto.newPassword);
+  }
+
+  @Throttle({ default: { limit: 5, ttl: 60_000 } })
+  @Post('password/change')
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'A signed-in staff member changes their own password; every other session is signed out' })
+  async changePassword(@Body() dto: ChangePasswordDto, @Req() req) {
+    return this.authService.changeStaffPassword(req.user.userId, dto.currentPassword, dto.newPassword, req.ip, req.headers['user-agent']);
   }
 
   @Public()

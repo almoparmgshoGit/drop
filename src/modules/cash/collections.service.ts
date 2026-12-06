@@ -62,6 +62,9 @@ type ListRow = {
   hasPaidAnything: boolean;
   followUpNote: string | null;
   passengerCount: number;
+  /** Who made each leg's booking and who collected on it so far, each name once. */
+  createdBy: string[];
+  collectedBy: string[];
 };
 
 /** The legs of one round trip read as a single row: the earliest leg leads, and the money is added up. */
@@ -85,6 +88,8 @@ function mergeJourneys<T extends ListRow>(rows: T[]): T[] {
     lead.remaining = toSar(toHalalas(lead.remaining) + toHalalas(row.remaining));
     lead.hasPaidAnything ||= row.hasPaidAnything;
     lead.followUpNote ??= row.followUpNote;
+    lead.createdBy = [...new Set([...lead.createdBy, ...row.createdBy])];
+    lead.collectedBy = [...new Set([...lead.collectedBy, ...row.collectedBy])];
     lead.passengerCount = Math.max(lead.passengerCount, row.passengerCount);
     lead.searchText = `${lead.searchText} ${row.searchText}`;
   }
@@ -126,11 +131,14 @@ export class CollectionsService {
           packageId: true,
           totalPrice: true,
           branchId: true,
+          source: true,
+          createdByName: true,
+          branch: { select: { name: true } },
           user: { select: { phone: true, name: true } },
           trip: { select: { id: true, tripCode: true, departureTime: true } },
           passengers: { where: { cancelled: false }, select: { fullName: true, phone: true }, orderBy: { seatNumber: 'asc' } },
           payment: { select: { amount: true, walletAmount: true, status: true, followUpNote: true } },
-          collections: { select: { amount: true } },
+          collections: { select: { amount: true, createdByName: true }, orderBy: { createdAt: 'asc' } },
         },
       }),
       this.prisma.booking.findMany({
@@ -143,6 +151,7 @@ export class CollectionsService {
       .map((booking) => {
         const figures = paymentFigures(booking.payment, booking.collections);
         const passenger = booking.passengers[0];
+        const booker = booking.createdByName ?? (booking.source === 'APP' ? 'التطبيق' : booking.branch?.name ?? 'غير محدد');
         return {
           id: booking.id,
           bookingIds: [booking.id],
@@ -164,6 +173,8 @@ export class CollectionsService {
           remaining: toSar(figures.remaining),
           hasPaidAnything: figures.received + figures.wallet > 0,
           followUpNote: booking.payment?.followUpNote ?? null,
+          createdBy: [booker],
+          collectedBy: [...new Set(booking.collections.map((row) => row.createdByName ?? 'غير محدد'))],
           searchText: [
             booking.bookingReference,
             booking.groupReference,

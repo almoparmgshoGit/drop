@@ -86,7 +86,7 @@ const AUTH_USER_SELECT = {
   walletBalance: true,
   walletTransportBalance: true,
   branchId: true,
-  branch: { select: { id: true, name: true } },
+  branch: { select: { id: true, name: true, city: true } },
   extraPermissions: true,
   revokedPermissions: true,
   canSupervise: true,
@@ -490,6 +490,23 @@ export class AuthService {
     return { success: true, message: 'تم تغيير كلمة المرور، سجّل الدخول بها الآن' };
   }
 
+  /**
+   * Changes a signed-in employee's password after checking the current one, with the sign-in lockout rules.
+   * Every session ends, so whoever knew the old password is out; this phone gets a fresh one.
+   */
+  async changeStaffPassword(userId: string, currentPassword: string, newPassword: string, ip?: string, userAgent?: string) {
+    const user = await this.prisma.user.findUnique({ where: { id: userId }, select: { id: true, phone: true, role: true, passwordHash: true } });
+    if (!user || user.role === 'PASSENGER' || !user.passwordHash) throw new ForbiddenException('تغيير كلمة المرور متاح لحسابات الموظفين فقط');
+    // Counts against the same lock as signing in, so this cannot be used to guess the password.
+    await this.verifyStaffPassword(user.phone, currentPassword, ip);
+    if (await argon2.verify(user.passwordHash, newPassword)) throw new BadRequestException('اختر كلمة مرور مختلفة عن الحالية');
+    await this.prisma.$transaction([
+      this.prisma.user.update({ where: { id: user.id }, data: { passwordHash: await argon2.hash(newPassword) } }),
+      this.prisma.refreshToken.updateMany({ where: { userId: user.id, revoked: false }, data: { revoked: true } }),
+    ]);
+    return this.generateAuthTokens(user.id, user.role, ip, userAgent);
+  }
+
   async staffLogin(rawIdentifier: string, password: string, ip?: string, userAgent?: string) {
     const user = await this.verifyStaffPassword(rawIdentifier, password, ip);
     return this.generateAuthTokens(user.id, user.role, ip, userAgent);
@@ -521,16 +538,26 @@ export class AuthService {
       await this.redis.incr(accountLockKey, loginLockMinutes * 60);
       throw new UnauthorizedException('بيانات الدخول غير صحيحة');
     }
-    if (user.blockedAt) {
-      throw new ForbiddenException('هذا الحساب موقوف. راجع الإدارة');
-    }
-    if (user.driverProfile?.isActive === false) {
-      throw new ForbiddenException('هذا الحساب موقوف، راجع الإدارة');
+    if (user.blockedAt || user.driverProfile?.isActive === false) {
+      // Only after the right password, so the branch's number tells a stranger nothing; the team app offers to call it.
+      throw new ForbiddenException({
+        statusCode: HttpStatus.FORBIDDEN,
+        message: 'هذا الحساب موقوف. راجع الإدارة',
+        code: 'ACCOUNT_SUSPENDED',
+        contactPhone: await this.branchContactPhone(user.branchId),
+      });
     }
 
     await this.redis.del(lockKey);
     await this.redis.del(accountLockKey);
     return user;
+  }
+
+  /** Who a suspended employee should call: their branch manager, else the branch's own number. */
+  private async branchContactPhone(branchId: string | null) {
+    if (!branchId) return null;
+    const branch = await this.prisma.branch.findUnique({ where: { id: branchId }, select: { phone: true, manager: { select: { phone: true } } } });
+    return branch?.manager?.phone ?? branch?.phone ?? null;
   }
 
   async refresh(refreshToken: string, ip?: string, userAgent?: string) {

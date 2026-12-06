@@ -1120,6 +1120,19 @@ export const NOTIFICATION_CATALOG = {
       ur: { title: 'اضافہ: سفر {{tripCode}} پر جواب طلب ہنگامی اپیل', body: 'سفر {{tripCode}} پر {{reporterName}} کی ہنگامی اپیل ({{reportCode}}) کی وصولی دو منٹ سے کسی نے تسلیم نہیں کی: {{reportDetails}}' },
     },
   },
+  STAFF_CREW_READY: {
+    audience: 'STAFF',
+    group: 'المكتب',
+    label: 'تأكيد جاهزية الطاقم',
+    trigger: 'عند تأكيد المشرف جاهزية الطاقم من تطبيق الفريق (لمن يملك تشغيل الرحلات أو إدارتها)',
+    title: 'الطاقم جاهز لرحلة {{tripCode}}',
+    body: 'أكد {{senderName}} جاهزية طاقم رحلة {{tripCode}} ({{origin}} ← {{destination}}) المنطلقة {{departureTime}}.',
+    variables: [...TRIP, 'senderName'],
+    translations: {
+      en: { title: 'Crew ready for trip {{tripCode}}', body: '{{senderName}} confirmed the crew of trip {{tripCode}} ({{origin}} → {{destination}}) is ready for its {{departureTime}} departure.' },
+      ur: { title: 'سفر {{tripCode}} کا عملہ تیار ہے', body: '{{senderName}} نے سفر {{tripCode}} ({{origin}} ← {{destination}}) کے عملے کی تیاری کی تصدیق کر دی، روانگی {{departureTime}}۔' },
+    },
+  },
   CREW_SOS_ACKNOWLEDGED: {
     audience: 'STAFF',
     group: 'طاقم الرحلة',
