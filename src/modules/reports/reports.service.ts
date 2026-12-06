@@ -8,6 +8,7 @@ import { includedBedValue } from '../../common/utils/housing-price.util';
 import { halalas, netBookingFigures, paymentFigures } from '../../common/utils/payment.util';
 import { addDays, riyadhDate, riyadhDayRange } from '../../common/utils/time.util';
 import { tripRatingSummaries } from '../../common/utils/trip-ratings.util';
+import { POINT_AREA_SELECT, bookingRoute } from '../../common/utils/booking-route.util';
 import { AppEventDto, DateBasis, ReportRangeQuery, ReportRecordsQuery } from './reports.dto';
 
 const MAX_RANGE_DAYS = 366;
@@ -130,7 +131,11 @@ const BOOKING_SELECT = {
   refundAmount: true,
   externalRefunded: true,
   branch: { select: { name: true } },
-  trip: { select: { origin: true, destination: true, bookingType: true, departureTime: true } },
+  // A booking on a multi-city route counts under its own stretch of it (مدينة الصعود ← مدينة النزول).
+  boardingCity: true,
+  dropOffCity: true,
+  boardingPointName: true,
+  trip: { select: { origin: true, destination: true, bookingType: true, departureTime: true, boardingPoints: POINT_AREA_SELECT } },
   payment: { select: { amount: true, walletAmount: true, status: true, method: true } },
   collections: { select: { method: true, amount: true, createdAt: true } },
   cashMovements: { where: { type: 'BOOKING_REFUND' as const }, select: { amount: true } },
@@ -398,7 +403,8 @@ export class ReportsService {
       uncollected += figures.uncollected;
       if (booking.status !== 'CANCELLED') liveValue += figures.sold;
       const suffix = ROUTE_SUFFIX[booking.trip.bookingType] ?? '';
-      increase(routes, `${routeLabel(booking.trip.origin, booking.trip.destination)}${suffix}`, figures.net);
+      const own = bookingRoute(booking.trip, booking);
+      increase(routes, `${routeLabel(own.boardingCity, own.dropOffCity)}${suffix}`, figures.net);
       increase(types, booking.trip.bookingType, figures.net);
 
       const paid = paymentFigures(booking.payment, booking.collections);
@@ -1007,7 +1013,10 @@ export class ReportsService {
           source: true,
           branch: { select: { name: true } },
           user: { select: { name: true, phone: true } },
-          trip: { select: { id: true, tripCode: true, origin: true, destination: true, departureTime: true } },
+          boardingCity: true,
+          dropOffCity: true,
+          boardingPointName: true,
+          trip: { select: { id: true, tripCode: true, origin: true, destination: true, departureTime: true, boardingPoints: POINT_AREA_SELECT } },
           _count: { select: { passengers: { where: { cancelled: false } } } },
         },
       }),
@@ -1021,7 +1030,8 @@ export class ReportsService {
         customer: row.user.name ?? row.user.phone,
         tripId: row.trip.id,
         tripCode: row.trip.tripCode,
-        route: routeLabel(row.trip.origin, row.trip.destination),
+        // The booking's own stretch of a multi-city route, the trip's own ends otherwise.
+        route: routeLabel(bookingRoute(row.trip, row).boardingCity, bookingRoute(row.trip, row).dropOffCity),
         createdAt: row.createdAt,
         departureTime: row.trip.departureTime,
         status: row.status,

@@ -4,7 +4,7 @@ import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
 import { ArrayMaxSize, IsArray, IsBoolean, IsIn, IsInt, IsOptional, IsString, Max, MaxLength, Min } from 'class-validator';
 import { Type } from 'class-transformer';
 import { MAX_PUBLIC_IMAGE_BYTES, MAX_PUBLIC_IMAGES_PER_UPLOAD, TripsService, UploadedImage } from './trips.service';
-import { AdminOccupancyQuery, AdminTripsQuery, CreateTripDto, DuplicateTripDto, OpenReverseTripDto, ReverseTripsQuery, SeriesMonthDto, StopSeriesDto, UpdateTripDto } from './trips.dto';
+import { AdminOccupancyQuery, AdminTripsQuery, CreateTripDto, DuplicateTripDto, OpenReverseTripDto, ReverseTripsQuery, RouteTemplateDto, SeriesMonthDto, StopSeriesDto, UpdateTripDto } from './trips.dto';
 import { Public, RequirePermission } from '../../common/decorators/auth.decorators';
 import { OperationsBoardService } from './operations-board.service';
 import { OperationsBoardQuery, TripAvailabilityQuery } from './operations-board.dto';
@@ -26,6 +26,12 @@ class AppTripSearchQuery extends TripSearchQuery {
 class NextAvailableQuery extends AppTripSearchQuery {
   @IsOptional() @IsString() @MaxLength(20) after?: string;
   /** How many travel together, so the day offered has seats for all of them. */
+  @IsOptional() @Type(() => Number) @IsInt() @Min(1) @Max(50) passengers?: number;
+}
+
+class NearbyTripsQuery extends AppTripSearchQuery {
+  /** The day searched: the days around it are listed, it is left out. */
+  @IsOptional() @IsString() @MaxLength(20) around?: string;
   @IsOptional() @Type(() => Number) @IsInt() @Min(1) @Max(50) passengers?: number;
 }
 
@@ -89,6 +95,13 @@ export class TripsController {
   @ApiOperation({ summary: 'Next departure that still has seats for a route' })
   async getNextAvailable(@Query() query: NextAvailableQuery) {
     return this.tripsService.getNextAvailableDate({ ...query, pairedReturn: query.pairedReturn === 'true' });
+  }
+
+  @Public()
+  @Get('nearby')
+  @ApiOperation({ summary: 'Bookable trips on the days around the one searched, for more choices in the app' })
+  async getNearby(@Query() query: NearbyTripsQuery) {
+    return this.tripsService.getNearbyTrips({ ...query, pairedReturn: query.pairedReturn === 'true' });
   }
 
   @Get('admin/all')
@@ -196,6 +209,30 @@ export class TripsController {
     return this.tripsService.busRentQuote(query);
   }
 
+  @Get('admin/route-templates')
+  @RequirePermission('trips.manage')
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Saved multi-city routes for the trip form' })
+  routeTemplates() {
+    return this.tripsService.routeTemplates();
+  }
+
+  @Post('admin/route-templates')
+  @RequirePermission('trips.manage')
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Save a multi-city route as a template (a name already saved is replaced)' })
+  saveRouteTemplate(@Req() req, @Body() dto: RouteTemplateDto) {
+    return this.tripsService.saveRouteTemplate(dto, req.user?.name);
+  }
+
+  @Delete('admin/route-templates/:templateId')
+  @RequirePermission('trips.manage')
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Delete a saved route' })
+  deleteRouteTemplate(@Param('templateId') templateId: string) {
+    return this.tripsService.deleteRouteTemplate(templateId);
+  }
+
   @Get('admin/:id')
   @RequirePermission('trips.view', 'trips.manage')
   @ApiBearerAuth()
@@ -227,10 +264,10 @@ export class TripsController {
   @Public()
   @Get(':id')
   @ApiOperation({ summary: 'Get published trip details' })
-  async getTripById(@Param('id') id: string, @Query('from') from?: string, @Query('packageId') packageId?: string) {
+  async getTripById(@Param('id') id: string, @Query('from') from?: string, @Query('packageId') packageId?: string, @Query('to') to?: string) {
     // The city the customer searched from: on a bus picking up from several areas, they see their area's points only.
     // From the packages tab, the trip as that package sells it; otherwise as an ordinary trip.
-    return this.tripsService.getTripById(id, typeof from === 'string' ? from.slice(0, 100) : undefined, typeof packageId === 'string' && packageId ? packageId.slice(0, 60) : undefined);
+    return this.tripsService.getTripById(id, typeof from === 'string' ? from.slice(0, 100) : undefined, typeof packageId === 'string' && packageId ? packageId.slice(0, 60) : undefined, typeof to === 'string' && to ? to.slice(0, 100) : undefined);
   }
 
   @Post()

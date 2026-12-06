@@ -2,7 +2,7 @@ import { Injectable, ServiceUnavailableException } from '@nestjs/common';
 import { PrismaService } from './prisma.service';
 import { SinglesRange } from '../utils/singles-seats.util';
 import { BusSeatsRow, SinglesSource, VEHICLE_TYPES_KEY, VehicleType, parseVehicleTypes, resolveBusSingles, typeOfBus } from '../utils/vehicle-types.util';
-import { SoloTravelerPolicy } from '@prisma/client';
+import { Prisma, SoloTravelerPolicy } from '@prisma/client';
 
 /** Numbers the code used to hard-code; the panel can now change them, and these remain the values until it does. */
 export const NUMBER_SETTINGS = {
@@ -127,10 +127,33 @@ export const FLAG_SETTINGS = {
   waitlistEnabled: true,
   /** Once the bus sets off, the app keeps selling from the boarding points ahead of it. Off: the app stops at departure. */
   appBookingAfterDeparture: true,
+  /**
+   * The panel and branches (never the app) may book past what the trip's state allows: after it set off (until its account
+   * is closed), before its booking opening day, after sales were closed by hand. All off by default: the old rules.
+   */
+  panelBookingAfterDeparture: false,
+  panelBookingBeforeOpening: false,
+  panelBookingAfterSalesClosed: false,
 } as const;
 
 export type NumberSetting = keyof typeof NUMBER_SETTINGS;
 export type FlagSetting = keyof typeof FLAG_SETTINGS;
+
+export type PanelSales = { afterDeparture: boolean; beforeOpening: boolean; afterSalesClosed: boolean };
+
+/**
+ * A trip that has set off still takes panel bookings while its account is open: published or arrived, its own account and,
+ * for a way back, its way there's not closed.
+ */
+export const panelDepartedOpenWhere: Prisma.TripWhereInput = {
+  tripStatus: { in: ['PUBLISHED', 'COMPLETED'] },
+  financeClosedAt: null,
+  OR: [{ reverseOfTripId: null }, { reverseOf: { is: { financeClosedAt: null } } }],
+};
+
+export function isPanelDepartedOpen(trip: { tripStatus: string; financeClosedAt: Date | null; reverseOf?: { financeClosedAt: Date | null } | null }) {
+  return (trip.tripStatus === 'PUBLISHED' || trip.tripStatus === 'COMPLETED') && !trip.financeClosedAt && !trip.reverseOf?.financeClosedAt;
+}
 
 /** Arabic duration after the preposition ب, as messages to the crew read it: بساعة، بساعتين، بـ 3 ساعات، بـ 24 ساعة. */
 export function withinHours(hours: number) {
@@ -225,6 +248,17 @@ export class AppSettingsService {
   async flag(key: FlagSetting): Promise<boolean> {
     const row = await this.prisma.setting.findUnique({ where: { key } });
     return row ? row.value === 'true' : FLAG_SETTINGS[key];
+  }
+
+  /** What the panel's booking may pass over in a trip's state; see FLAG_SETTINGS. */
+  async panelSales(): Promise<PanelSales> {
+    const keys = ['panelBookingAfterDeparture', 'panelBookingBeforeOpening', 'panelBookingAfterSalesClosed'] as const;
+    const rows = await this.prisma.setting.findMany({ where: { key: { in: [...keys] } } });
+    const value = (key: (typeof keys)[number]) => {
+      const row = rows.find((candidate) => candidate.key === key);
+      return row ? row.value === 'true' : FLAG_SETTINGS[key];
+    };
+    return { afterDeparture: value('panelBookingAfterDeparture'), beforeOpening: value('panelBookingBeforeOpening'), afterSalesClosed: value('panelBookingAfterSalesClosed') };
   }
 
   /** Enforced here as well as in the app, because versions already on people's phones know nothing of these switches. */

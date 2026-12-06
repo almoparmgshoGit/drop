@@ -9,6 +9,7 @@ import {
   IsIn,
   IsInt,
   IsNumber,
+  IsObject,
   IsOptional,
   IsString,
   Length,
@@ -103,6 +104,60 @@ class DepartureAreaDto {
 
   @IsDateString()
   departureTime: string;
+
+  /** Minutes the bus waits at this city's gathering point. */
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(600)
+  waitMinutes?: number;
+
+  /** Selling from this city stops this many minutes before the bus leaves it. */
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(10080)
+  stopSaleMinutes?: number;
+}
+
+/** A destination of a multi-city route before the last one (trip.destination). */
+export class DestinationStopDto {
+  @IsString()
+  @Length(1, 100)
+  city: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(150)
+  place?: string;
+
+  @IsDateString()
+  arrivalTime: string;
+}
+
+/** One boarding city → destination price of a multi-city route. */
+export class RoutePriceDto {
+  @IsString()
+  @Length(1, 100)
+  fromCity: string;
+
+  @IsString()
+  @Length(1, 100)
+  toCity: string;
+
+  @IsNumber()
+  @Min(0)
+  price: number;
+}
+
+/** A saved route: its stops and prices as the trip form keeps them. */
+export class RouteTemplateDto {
+  @IsString()
+  @Length(1, 120)
+  name: string;
+
+  @IsObject()
+  data: Record<string, unknown>;
 }
 
 class ItineraryStopDto {
@@ -459,6 +514,39 @@ export class CreateTripDto {
   @ValidateNested({ each: true })
   @Type(() => DepartureAreaDto)
   departureAreas?: DepartureAreaDto[];
+
+  /** Multi-city route: the destinations before the last one, in order. An edit replaces the whole list. */
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(10)
+  @ValidateNested({ each: true })
+  @Type(() => DestinationStopDto)
+  destinationStops?: DestinationStopDto[];
+
+  /** Multi-city route: boarding city → destination prices; a missing pair costs the base price. An edit replaces the whole table. */
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(150)
+  @ValidateNested({ each: true })
+  @Type(() => RoutePriceDto)
+  routePrices?: RoutePriceDto[];
+
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(600)
+  originWaitMinutes?: number | null;
+
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(10080)
+  originStopSaleMinutes?: number | null;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(150)
+  arrivalPlace?: string;
 
   @IsOptional()
   @IsArray()

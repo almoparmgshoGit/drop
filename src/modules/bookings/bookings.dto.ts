@@ -40,6 +40,12 @@ export class BookingLegDto {
   @MaxLength(60)
   boardingPointId?: string;
 
+  /** Multi-city route: the destination the customer leaves the bus at; left out is the trip's last destination. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  dropOffCity?: string;
+
   /** The room type the customer picked, from what this trip's hotel offers. */
   @IsOptional()
   @IsEnum(RoomType)

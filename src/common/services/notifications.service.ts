@@ -37,9 +37,11 @@ const BOOKING_CONTEXT = {
   totalPrice: true,
   boardingPointName: true,
   boardingPointTime: true,
+  boardingCity: true,
+  dropOffCity: true,
   user: { select: { id: true, name: true, phone: true } },
   passengers: { where: { cancelled: false }, select: { seatNumber: true } },
-  trip: { select: TRIP_CONTEXT },
+  trip: { select: { ...TRIP_CONTEXT, departureAreas: { select: { city: true, departureTime: true } } } },
 } satisfies Prisma.BookingSelect;
 
 type TripContext = Prisma.TripGetPayload<{ select: typeof TRIP_CONTEXT }>;
@@ -54,8 +56,22 @@ export const tripValues = (trip: TripContext): NotificationValues => ({
   hijriDate: trip.hijriDate,
 });
 
+/**
+ * A booking's own road: on a multi-city route, from the city it boards in (at that city's time) to the destination it
+ * leaves the bus at; otherwise the trip's.
+ */
+const bookingTrip = (booking: BookingContext): TripContext => {
+  const area = booking.boardingCity ? booking.trip.departureAreas.find((row) => row.city.trim() === booking.boardingCity?.trim()) : undefined;
+  return {
+    ...booking.trip,
+    origin: booking.boardingCity ?? booking.trip.origin,
+    destination: booking.dropOffCity ?? booking.trip.destination,
+    departureTime: area?.departureTime ?? booking.trip.departureTime,
+  };
+};
+
 const bookingValues = (booking: BookingContext): NotificationValues => ({
-  ...tripValues(booking.trip),
+  ...tripValues(bookingTrip(booking)),
   bookingReference: booking.bookingReference,
   seats: booking.passengers.map((p) => p.seatNumber).sort(compareSeats).map(seatLabel).join('، '),
   passengerCount: booking.passengers.length,

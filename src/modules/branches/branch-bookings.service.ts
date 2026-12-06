@@ -13,7 +13,7 @@ import { familyRooms } from '../../common/utils/family-room.util';
 import { vatInside } from '../../common/utils/invoice.util';
 import { tripSeatLayout } from '../../common/utils/bus-layout.util';
 import { assertCategoryMatchesGenders, categoryForGenders, isSinglesSeat, singlesOverflow } from '../../common/utils/singles-seats.util';
-import { AppSettingsService } from '../../common/services/app-settings.service';
+import { AppSettingsService, PanelSales, isPanelDepartedOpen, panelDepartedOpenWhere } from '../../common/services/app-settings.service';
 import { lockTripsWithLinked, ridesBack, takeLinkedPlaces, takeLinkedSeats, takeTripCapacity } from '../../common/utils/linked-seats.util';
 import { halalas, netBookingFigures, paymentFigures } from '../../common/utils/payment.util';
 import { normalizeSaudiPhone } from '../../common/utils/phone.util';
@@ -26,6 +26,7 @@ import { identityData, idTypeOfNumber } from '../../common/utils/identity.util';
 import { cityTripWhere, servedCity } from '../../common/utils/branch-city.util';
 import { PACKAGE_MAX_PERSONS, PACKAGE_PRICE_SELECT, SoldTrip, departuresWith, isOnPackage, packageGroupTotal, packagePriceTiers, soldAs } from '../../common/utils/package-price.util';
 import { seatPricing } from '../../common/utils/dynamic-pricing.util';
+import { RouteTrip, boardingCities, boardingCityOfPoint, citySaleStopped, isMultiCity, pricedForRoute, resolveRoutePair, routeDestinations } from '../../common/utils/route.util';
 import { assertBookingOpened, bookingOpenedWhere } from '../../common/utils/booking-opens.util';
 import { compareSeats, seatLabel } from '../../common/utils/seat-label.util';
 import { oneBusPerConvoy } from '../../common/utils/convoy.util';
@@ -56,6 +57,8 @@ const JOURNEY_TRIP = {
   channelBranch: true,
   salesClosedAt: true,
   bookingOpensAt: true,
+  financeClosedAt: true,
+  reverseOf: { select: { financeClosedAt: true } },
   price: true,
   pricingRules: true,
   totalSeats: true,
@@ -74,6 +77,12 @@ const JOURNEY_TRIP = {
   ...departuresWith({ ...PACKAGE_PRICE_SELECT, status: true }),
   hotelBookings: { where: { status: 'CONFIRMED' as const }, select: { hotelId: true } },
   convoyLeadId: true,
+  // Multi-city route: each boarding city → destination pair has its price, and each city stops selling on its own.
+  boardingPoints: { select: { id: true, area: true } },
+  originStopSaleMinutes: true,
+  departureAreas: { select: { city: true, station: true, departureTime: true, stopSaleMinutes: true } },
+  destinationStops: { select: { city: true, place: true, arrivalTime: true, sortOrder: true } },
+  routePrices: { select: { fromCity: true, toCity: true, price: true } },
 } satisfies Prisma.TripSelect;
 
 type FoundTrip = Prisma.TripGetPayload<{ select: typeof JOURNEY_TRIP }>;
@@ -149,18 +158,27 @@ export class BranchBookingsService {
     };
   }
 
-  /** What the counter may sell now: published to branches, not yet left, opened for booking, in the branch's city. */
+  /**
+   * What the counter may sell now: published to branches, not yet left, opened for booking, in the branch's city. The
+   * settings' panel switches widen it: a trip that has set off (while its account is open and the trips page still shows
+   * it), one waiting for its opening day, one whose sales were closed by hand.
+   */
   private async openTripsWhere(now: Date, actor?: { userId: string; permissions: string[] }): Promise<Prisma.TripWhereInput> {
     // A city's branch sells its city's trips: leaving from it or arriving at it.
-    const city = actor ? await servedCity(this.prisma, actor) : null;
+    const [city, rules] = await Promise.all([actor ? servedCity(this.prisma, actor) : null, this.appSettings.panelSales()]);
+    const departed = rules.afterDeparture
+      ? { ...panelDepartedOpenWhere, arrivalTime: { gt: new Date(now.getTime() - (await this.appSettings.number('tripsHideEndedAfterDays')) * DAY_MS) } }
+      : null;
     return {
-      tripStatus: 'PUBLISHED' as const,
       channelBranch: true,
-      salesClosedAt: null,
-      departureTime: { gt: now },
-      // The counter sells only what the app could: a trip waiting for its opening day stays out of the picker.
+      ...(!rules.afterSalesClosed && { salesClosedAt: null }),
       // A trip on a package sells here as an ordinary trip too; the fixed packages list asks for a published package itself.
-      AND: [bookingOpenedWhere(now), ...(city ? [cityTripWhere(city)] : [])],
+      AND: [
+        departed ? { OR: [{ tripStatus: 'PUBLISHED' as const, departureTime: { gt: now } }, { departureTime: { lte: now }, ...departed }] } : { tripStatus: 'PUBLISHED' as const, departureTime: { gt: now } },
+        // The counter sells only what the app could unless the settings say otherwise: a trip waiting for its opening day stays out.
+        ...(rules.beforeOpening ? [] : [bookingOpenedWhere(now)]),
+        ...(city ? [cityTripWhere(city)] : []),
+      ],
     };
   }
 
@@ -185,9 +203,13 @@ export class BranchBookingsService {
           price: true,
           pricingRules: true,
           bookingType: true,
-          boardingPoints: { select: { id: true, name: true, time: true } },
+          boardingPoints: { select: { id: true, name: true, time: true, area: true } },
           hotelBookings: { where: { status: 'CONFIRMED' }, select: { hotelId: true } },
           accommodations: { select: { nights: true }, take: 1 },
+          originStopSaleMinutes: true,
+          departureAreas: { orderBy: { sortOrder: 'asc' }, select: { city: true, station: true, departureTime: true, stopSaleMinutes: true } },
+          destinationStops: { orderBy: { sortOrder: 'asc' }, select: { city: true, place: true, arrivalTime: true, sortOrder: true } },
+          routePrices: { select: { fromCity: true, toCity: true, price: true } },
           reverseOfTripId: true,
           reverseOf: { select: { id: true, convoyLeadId: true } },
           reverseTrip: { select: { id: true, convoyLeadId: true } },
@@ -196,9 +218,26 @@ export class BranchBookingsService {
         },
       });
     // A trip on several buses sells its buses in order, at the counter as in the app.
-    return oneBusPerConvoy(items).map(({ price, pricingRules, hotelBookings, accommodations, reverseOfTripId, reverseOf, reverseTrip, ...trip }) => {
+    return oneBusPerConvoy(items).map(({ price, pricingRules, hotelBookings, accommodations, reverseOfTripId, reverseOf, reverseTrip, routePrices, ...trip }) => {
+      const routed = { ...trip, price, pricingRules, routePrices };
+      // Multi-city route: each boarding city with its time, each destination, and the price of every pair as sold now.
+      const multiCity = isMultiCity(routed);
+      const route = multiCity
+        ? {
+            boardingCities: boardingCities(routed).map((city) => ({
+              city,
+              departureTime: city === trip.origin ? trip.departureTime : trip.departureAreas.find((area) => area.city.trim() === city)?.departureTime ?? trip.departureTime,
+              saleStopped: citySaleStopped(routed, city),
+            })),
+            destinations: routeDestinations(routed).map((city) => ({ city, arrivalTime: trip.destinationStops.find((stop) => stop.city.trim() === city)?.arrivalTime ?? null })),
+            pairPrices: boardingCities(routed).flatMap((from) =>
+              routeDestinations(routed).map((to) => ({ from, to, price: seatPricing(pricedForRoute(routed, from, to)).price / 100 })),
+            ),
+          }
+        : null;
       return {
         ...trip,
+        route,
         // The nights of a stay on this trip alone (one way); a round trip's are the days between its two trips.
         stayNights: Math.max(1, accommodations[0]?.nights ?? 1),
         // The trip it is linked to in the other direction, either way round, so a round trip books the pair together.
@@ -222,17 +261,25 @@ export class BranchBookingsService {
     const day = query.date ? new Date(`${query.date}T00:00:00+03:00`) : null;
     const [items, places] = await Promise.all([
       this.counterTrips({
-        ...open,
-        ...(query.origin && { origin: query.origin }),
-        ...(query.destination && { destination: query.destination }),
-        ...(day && { departureTime: { gte: day > now ? day : now, lt: new Date(day.getTime() + DAY_MS) } }),
+        AND: [
+          open,
+          // A multi-city route is sold from any of its boarding cities, to any of its destinations.
+          ...(query.origin ? [{ OR: [{ origin: query.origin }, { departureAreas: { some: { city: query.origin } } }] }] : []),
+          ...(query.destination ? [{ OR: [{ destination: query.destination }, { destinationStops: { some: { city: query.destination } } }] }] : []),
+          // The open rules already keep departed trips out unless the settings let them in.
+          ...(day ? [{ departureTime: { gte: day, lt: new Date(day.getTime() + DAY_MS) } }] : []),
+        ],
       }),
-      this.prisma.trip.findMany({ where: open, distinct: ['origin', 'destination'], select: { origin: true, destination: true } }),
+      this.prisma.trip.findMany({
+        where: open,
+        select: { origin: true, destination: true, departureAreas: { select: { city: true } }, destinationStops: { select: { city: true } } },
+        take: 2000,
+      }),
     ]);
     return {
       items,
-      origins: [...new Set(places.map((place) => place.origin))].sort(),
-      destinations: [...new Set(places.map((place) => place.destination))].sort(),
+      origins: [...new Set(places.flatMap((place) => [place.origin, ...place.departureAreas.map((area) => area.city.trim())]))].sort(),
+      destinations: [...new Set(places.flatMap((place) => [place.destination, ...place.destinationStops.map((stop) => stop.city.trim())]))].sort(),
     };
   }
 
@@ -285,8 +332,14 @@ export class BranchBookingsService {
   }
 
   async seatMap(tripId: string) {
+    const rules = await this.appSettings.panelSales();
     const trip = await this.prisma.trip.findFirst({
-      where: { id: tripId, tripStatus: 'PUBLISHED', channelBranch: true, salesClosedAt: null },
+      where: {
+        id: tripId,
+        channelBranch: true,
+        ...(!rules.afterSalesClosed && { salesClosedAt: null }),
+        ...(rules.afterDeparture ? { OR: [{ tripStatus: 'PUBLISHED' as const }, panelDepartedOpenWhere] } : { tripStatus: 'PUBLISHED' as const }),
+      },
       select: { totalSeats: true, availableSeats: true, seatLayout: true, busId: true, singlesOverflowPercent: true, seats: { select: { seatNumber: true, isBooked: true, heldUntil: true } } },
     });
     if (!trip) throw new NotFoundException('الرحلة غير موجودة');
@@ -506,14 +559,30 @@ export class BranchBookingsService {
     return this.computeQuote(this.prisma, dto).then((quote) => quote.publicQuote);
   }
 
-  private assertSellable(trip: JourneyTrip | undefined): asserts trip is JourneyTrip {
+  /** The trip's state against the counter's rules, widened by the settings' panel switches (rules). */
+  /**
+   * A leg's boarding city (its gathering point's, or the origin) and destination on a multi-city route. A city past its
+   * «إيقاف البيع قبل الوصول» is refused, unless the settings let the panel sell after departure.
+   */
+  private routePairOf(trip: RouteTrip & { boardingPoints: { id: string; area: string | null }[] }, leg: { boardingPointId?: string; dropOffCity?: string }, rules: PanelSales) {
+    const point = leg.boardingPointId ? trip.boardingPoints.find((row) => row.id === leg.boardingPointId) : undefined;
+    const pair = resolveRoutePair(trip, boardingCityOfPoint(trip, point), leg.dropOffCity);
+    if (!rules.afterDeparture && citySaleStopped(trip, pair.boardingCity)) throw new BadRequestException(`توقف البيع من ${pair.boardingCity} لاقتراب موعد انطلاق الحافلة منها`);
+    return pair;
+  }
+
+  private assertSellable(trip: JourneyTrip | undefined, rules: PanelSales): asserts trip is JourneyTrip {
     if (!trip) throw new NotFoundException('الرحلة غير موجودة');
-    if (trip.tripStatus !== 'PUBLISHED' || !trip.channelBranch) throw new BadRequestException(`الرحلة ${trip.tripCode} غير متاحة للحجز من الفروع`);
-    if (trip.salesClosedAt) throw new BadRequestException(`أُغلق الحجز في الرحلة ${trip.tripCode}`);
+    const departed = trip.departureTime <= new Date();
+    // A trip that has set off may be published still or arrived; the departure check below says why it is refused.
+    const listed = trip.tripStatus === 'PUBLISHED' || (departed && rules.afterDeparture && trip.tripStatus === 'COMPLETED');
+    if (!listed || !trip.channelBranch) throw new BadRequestException(`الرحلة ${trip.tripCode} غير متاحة للحجز من الفروع`);
+    if (trip.salesClosedAt && !rules.afterSalesClosed) throw new BadRequestException(`أُغلق الحجز في الرحلة ${trip.tripCode}`);
     // A package's trips go on sale with it, the same rule as the app.
     if (trip.package && trip.package.status !== 'PUBLISHED') throw new BadRequestException(`باقة الرحلة ${trip.tripCode} غير منشورة`);
-    if (trip.departureTime <= new Date()) throw new BadRequestException(`انتهى موعد الحجز للرحلة ${trip.tripCode}`);
-    assertBookingOpened(trip);
+    if (departed && !rules.afterDeparture) throw new BadRequestException(`انتهى موعد الحجز للرحلة ${trip.tripCode}`);
+    if (departed && !isPanelDepartedOpen(trip)) throw new BadRequestException(`أُقفل حساب الرحلة ${trip.tripCode} ولا يمكن الحجز فيها`);
+    if (!rules.beforeOpening) assertBookingOpened(trip);
   }
 
   /**
@@ -553,22 +622,33 @@ export class BranchBookingsService {
       throw new BadRequestException('رحلة الذهاب ليست من رحلات هذه الباقة');
     }
     const trips = found.map((trip) => soldAs(trip, dto.packageId));
+    const rules = await this.appSettings.panelSales();
     const listed = dto.legs.map((leg) => {
       const trip = trips.find((row) => row.id === leg.tripId);
-      this.assertSellable(trip);
+      this.assertSellable(trip, rules);
       const seats = normalizeSeats(leg.seats);
       // A package charges its total for the group's size, the same rule as the app.
       // The same seat price as the app, flexible pricing included; a listed price when the trip has none.
-      const seatPrice = seatPricing(trip).price;
+      // On a multi-city route, the price of the passengers' boarding city → destination.
+      const route = this.routePairOf(trip, leg, rules);
+      const seatPrice = seatPricing(trip.package ? trip : pricedForRoute(trip, route.boardingCity, route.dropOffCity)).price;
       const transport = trip.package ? packageGroupTotal(trip.package, seats.length) : seatPrice * seats.length;
       const unitPrice = seats.length ? Math.round(transport / seats.length) : seatPrice;
-      return { leg, trip, seats, unitPrice, transport };
+      return { leg, trip, seats, unitPrice, transport, route };
     });
     // Round-trip transport costs the outbound's seat price once, which already covers coming back, the same rule as the
     // app: the two tickets share it instead of adding the return's price. Packages keep a price for each of their trips.
     // Transport with a stay sold from the single booking form on the linked return follows the same rule, as the app does.
     const outboundListed = listed.find((row) => row.leg.leg === 'OUTBOUND');
-    const roundJourney = dto.kind === 'TRANSPORT_ROUND' || (dto.kind === 'PACKAGE_ROUND_STAY' && !!dto.pairedReturn);
+    const returnListed = listed.find((row) => row.leg.leg === 'RETURN');
+    // The counter may also send a customer back on another trip than the linked one (chosen by date and price): that
+    // return is its own ticket, so the two prices add up and only the linked pair shares the outbound's price.
+    const linkedPair = !!outboundListed && !!returnListed && (await this.isLinkedReturn(db, outboundListed.trip, returnListed.trip));
+    // The linked way back of a multi-city route drops the passengers where they boarded, unless staff picked another drop.
+    if (linkedPair && outboundListed && returnListed && !returnListed.leg.dropOffCity) {
+      returnListed.route = this.routePairOf(returnListed.trip, { ...returnListed.leg, dropOffCity: outboundListed.route.boardingCity }, rules);
+    }
+    const roundJourney = linkedPair && (dto.kind === 'TRANSPORT_ROUND' || (dto.kind === 'PACKAGE_ROUND_STAY' && !!dto.pairedReturn));
     const roundShares =
       roundJourney && outboundListed && listed.every((row) => !row.trip.package)
         ? allocate(outboundListed.transport, listed.map((row) => row.transport))
@@ -819,6 +899,7 @@ export class BranchBookingsService {
               boardingPointId: point?.id,
               boardingPointName: point?.name,
               boardingPointTime: point?.time,
+              ...(isMultiCity(leg.trip) && { boardingCity: leg.route.boardingCity, dropOffCity: leg.route.dropOffCity }),
               idempotencyKey: keyOf(index),
               passengers: { create: passengers.map((passenger, position) => ({ ...passenger, position, seatNumber: seats[position] })) },
               // What is owed until the collections below settle it, the same as any booking paid at a counter.

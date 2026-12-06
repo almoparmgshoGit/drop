@@ -183,6 +183,12 @@ export class JourneyLegDto {
   @IsString()
   @MaxLength(60)
   boardingPointId?: string;
+
+  /** Multi-city route: the destination the passengers leave the bus at; left out is the trip's last one. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  dropOffCity?: string;
 }
 
 export class JourneyStayDto {

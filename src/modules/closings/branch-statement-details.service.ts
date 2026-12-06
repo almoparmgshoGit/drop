@@ -3,6 +3,7 @@ import { CashMovementType, Prisma } from '@prisma/client';
 import { PrismaService } from '../../common/services/prisma.service';
 import { halalas, netBookingFigures } from '../../common/utils/payment.util';
 import { CashActor, CashService, custodyCode } from '../cash/cash.service';
+import { POINT_AREA_SELECT, bookingRoute } from '../../common/utils/booking-route.util';
 import { remittanceCode } from './remittances.service';
 
 const sar = (value: number) => Math.round(value) / 100;
@@ -149,7 +150,7 @@ export class BranchStatementDetailsService {
       include: {
         user: { select: { name: true, phone: true } },
         branch: { select: { name: true } },
-        trip: { select: { id: true, tripCode: true, origin: true, destination: true, departureTime: true } },
+        trip: { select: { id: true, tripCode: true, origin: true, destination: true, departureTime: true, boardingPoints: POINT_AREA_SELECT } },
         stayHotel: { select: { name: true } },
         payment: true,
         passengers: { orderBy: { position: 'asc' } },
@@ -163,7 +164,8 @@ export class BranchStatementDetailsService {
     const net = netBookingFigures({ ...row, cashMovements: row.cashMovements.filter((m) => m.type === 'BOOKING_REFUND') });
     return {
       title: `الحجز ${row.bookingReference}`,
-      subtitle: `${row.trip.tripCode} · ${row.trip.origin} ← ${row.trip.destination}`,
+      // The booking's own stretch of a multi-city route, the trip's own ends otherwise.
+      subtitle: `${row.trip.tripCode} · ${bookingRoute(row.trip, row).boardingCity} ← ${bookingRoute(row.trip, row).dropOffCity}`,
       badge: badge(BOOKING_STATUS, row.status),
       fields: [
         { label: 'العميل', value: row.user?.name ?? null },

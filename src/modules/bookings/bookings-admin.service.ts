@@ -24,6 +24,7 @@ import { assertIdsFreeOnTrips } from '../../common/utils/passenger-ids.util';
 import { singlesOverflow } from '../../common/utils/singles-seats.util';
 import { allocate, BookingsService, holdAvailableTo, randomCode, toHalalas, toSar } from './bookings.service';
 import { LIVE_PASSENGER } from '../../common/utils/ticket-cancel.util';
+import { POINT_AREA_SELECT, bookingRoute, withRoute } from '../../common/utils/booking-route.util';
 
 const EDIT_TX_OPTIONS = { maxWait: 10_000, timeout: 30_000 };
 const EXPORT_LIMIT = 5000;
@@ -45,7 +46,16 @@ export interface BookingsActor {
 
 const LIST_INCLUDE = {
   branch: { select: { id: true, name: true } },
-  trip: { select: { id: true, tripCode: true, origin: true, destination: true, departureTime: true, estimatedArrivalAt: true, busType: true, bookingType: true, direction: true } },
+  trip: {
+    select: {
+      id: true, tripCode: true, origin: true, destination: true, departureTime: true, estimatedArrivalAt: true, busType: true, bookingType: true, direction: true,
+      // Enough of a multi-city route to name each booking's own stretch of it (see withRoute).
+      boardingPoints: POINT_AREA_SELECT,
+      departureAreas: { select: { city: true } },
+      destinationStops: { select: { city: true } },
+      _count: { select: { routePrices: true } },
+    },
+  },
   // Lists, searches and exports show who travels: a cancelled ticket stays only on the booking's own page.
   passengers: { where: LIVE_PASSENGER, orderBy: { position: 'asc' }, select: { id: true, fullName: true, phone: true, nationalId: true, gender: true, nationality: true, seatNumber: true, hotelRoom: { select: { number: true, type: true, hotelBooking: { select: { hotel: { select: { id: true, name: true } } } } } }, ticket: TICKET_SELECT } },
   payment: true,
@@ -126,7 +136,7 @@ export class BookingsAdminService {
   async assertVisible(actor: BookingsActor, bookingId: string) {
     if (actor.permissions.includes('bookings.all_branches')) return;
     const [booking, me] = await Promise.all([
-      this.prisma.booking.findUnique({ where: { id: bookingId }, select: { branchId: true, trip: { select: { origin: true, destination: true } } } }),
+      this.prisma.booking.findUnique({ where: { id: bookingId }, select: { branchId: true, trip: { select: { origin: true, destination: true, departureAreas: { select: { city: true } }, destinationStops: { select: { city: true } } } } } }),
       this.prisma.user.findUnique({ where: { id: actor.userId }, select: { branchId: true, branch: { select: { city: true } } } }),
     ]);
     if (!booking) throw new NotFoundException('Booking not found');
@@ -198,7 +208,7 @@ export class BookingsAdminService {
       ]);
       await scoped.done(items.length);
       const { bookingIds: goOnly } = await goOnlyBookings(this.prisma, [...new Set(items.map((item) => item.tripId))]);
-      return { ...empty, items: items.map((item) => ({ ...item, goOnly: goOnly.has(item.id) })), total: items.length, tooMany: total > LOOKUP_RESULT_LIMIT };
+      return { ...empty, items: items.map((item) => ({ ...withRoute(item), goOnly: goOnly.has(item.id) })), total: items.length, tooMany: total > LOOKUP_RESULT_LIMIT };
     }
     const page = query.page ?? 1;
     const limit = query.limit ?? 50;
@@ -232,7 +242,7 @@ export class BookingsAdminService {
     }
     return {
       items: items.map((item) => ({
-        ...item,
+        ...withRoute(item),
         goOnly: goOnly.has(item.id),
         roundJourney: !!item.groupReference && (tripsOfGroup.get(item.groupReference)?.size ?? 0) > 1,
       })),
@@ -365,9 +375,10 @@ export class BookingsAdminService {
       },
     });
 
-    const header = ['رقم الحجز', 'العميل', 'الجوال', 'الرحلة', 'الانطلاق', 'المقاعد', 'المبلغ', 'الدفع', 'الحالة', 'الصعود'];
+    const header = ['رقم الحجز', 'العميل', 'الجوال', 'الرحلة', 'الانطلاق', 'المقاعد', 'المبلغ', 'الدفع', 'الحالة', 'الصعود', 'مدينة الصعود', 'مدينة النزول', 'تم الحجز بواسطة'];
     const lines = bookings.map((b) => {
       const boarded = b.passengers.filter((p) => p.ticket?.isBoarded).length;
+      const route = bookingRoute(b.trip, b);
       return [
         b.bookingReference,
         b.user.name,
@@ -379,6 +390,9 @@ export class BookingsAdminService {
         b.payment?.status,
         b.status,
         `${boarded}/${b.passengers.length}`,
+        route.boardingCity,
+        route.dropOffCity,
+        b.createdByName ?? (b.source === 'BRANCH' ? '' : 'العميل (التطبيق)'),
       ]
         .map(csvCell)
         .join(',');
@@ -395,6 +409,9 @@ export class BookingsAdminService {
           include: {
             bus: { select: { plateNumber: true } },
             boardingPoints: true,
+            departureAreas: { orderBy: { departureTime: 'asc' }, select: { city: true, station: true, departureTime: true } },
+            destinationStops: { orderBy: { sortOrder: 'asc' }, select: { city: true, place: true, arrivalTime: true } },
+            _count: { select: { routePrices: true } },
             supervisors: { where: { isPrimary: true }, select: { user: { select: { name: true } } } },
             drivers: { where: { isPrimary: true }, select: { user: { select: { name: true } } } },
           },
@@ -420,7 +437,7 @@ export class BookingsAdminService {
     // Who decided the cancellation (or rejected the request), shown beside its date and reason.
     const cancelReviewer = booking.cancelReviewedById ? await this.prisma.user.findUnique({ where: { id: booking.cancelReviewedById }, select: { name: true } }) : null;
     return {
-      ...booking,
+      ...withRoute(booking),
       cancelReviewerName: cancelReviewer?.name ?? null,
       passengers: [...booking.passengers].sort((a, b) => compareSeats(a.seatNumber, b.seatNumber)),
       customerBookings,
@@ -600,7 +617,13 @@ export class BookingsAdminService {
 
       await tx.booking.update({
         where: { id: bookingId },
-        data: { boardingPointId: point.id, boardingPointName: point.name, boardingPointTime: point.time },
+        // On a multi-city route the booking moves to the point's city; its price stays what was sold, for staff to adjust.
+        data: {
+          boardingPointId: point.id,
+          boardingPointName: point.name,
+          boardingPointTime: point.time,
+          ...(booking.boardingCity !== null && { boardingCity: point.area?.trim() || booking.trip.origin }),
+        },
       });
       await this.events.record(tx, {
         bookingId,

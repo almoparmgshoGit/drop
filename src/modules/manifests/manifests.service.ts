@@ -11,6 +11,8 @@ import { tripRatingSummaries } from '../../common/utils/trip-ratings.util';
 import { hotelBookingCost, paymentFigures } from '../../common/utils/payment.util';
 import { passengerWeights } from '../../common/utils/housing-price.util';
 import { tripInCity } from '../../common/utils/branch-city.util';
+import { boardingCities, isMultiCity, routeDestinations } from '../../common/utils/route.util';
+import { POINT_AREA_SELECT, bookingRoute, cityRank, returnRideRoute } from '../../common/utils/booking-route.util';
 import { allocate, toHalalas, toSar } from '../bookings/bookings.service';
 import { compareSeats } from '../../common/utils/seat-label.util';
 import { journeyCodeOf } from '../../common/utils/trip-code.util';
@@ -39,6 +41,8 @@ const MANIFEST_BOOKING_SELECT = {
   status: true,
   updatedAt: true,
   boardingPointName: true,
+  boardingCity: true,
+  dropOffCity: true,
   kind: true,
   packageId: true,
   customPackageId: true,
@@ -132,6 +136,11 @@ export class ManifestsService {
         supervisors: { orderBy: { isPrimary: 'desc' }, select: { user: { select: { name: true, phone: true } } } },
         seats: { select: { seatNumber: true, isBooked: true, heldUntil: true } },
         bookings: { where: { status: { in: ON_MANIFEST } }, select: MANIFEST_BOOKING_SELECT },
+        // A multi-city route: where each passenger boards and gets off, and a branch in any of its cities serves it.
+        departureAreas: { select: { city: true, departureTime: true, station: true } },
+        destinationStops: { select: { city: true, place: true, arrivalTime: true, sortOrder: true } },
+        routePrices: { select: { fromCity: true, toCity: true, price: true } },
+        boardingPoints: POINT_AREA_SELECT,
       },
     });
     if (!trip) throw new NotFoundException('Trip not found');
@@ -148,6 +157,15 @@ export class ManifestsService {
     const returning = returningIds.length > 0
       ? await this.prisma.booking.findMany({ where: { id: { in: returningIds } }, select: MANIFEST_BOOKING_SELECT })
       : [];
+    // Riders coming back carry their outbound booking, whose gathering point is one of the way there's points.
+    const outbound = returning.length > 0
+      ? await this.prisma.trip.findUnique({ where: { id: trip.reverseOfTripId! }, select: { origin: true, destination: true, boardingPoints: POINT_AREA_SELECT } })
+      : null;
+    const multiCity = isMultiCity(trip);
+    const isReturn = !!trip.reverseOfTripId;
+    // The way there is read by where people board, the way back by where they get off.
+    const cityOrder = isReturn ? routeDestinations(trip) : boardingCities(trip);
+    const sheetCity = (row: { boardingCity: string; dropOffCity: string }) => cityRank(cityOrder, isReturn ? row.dropOffCity : row.boardingCity);
 
     const everyone = [...trip.bookings.map((booking) => ({ booking, isReturning: false })), ...returning.map((booking) => ({ booking, isReturning: true }))];
     // A seat sold by another branch still shows as taken, but whose it is stays with that branch.
@@ -158,8 +176,12 @@ export class ManifestsService {
       .flatMap(({ booking, isReturning }) => {
         // The owner's account stands in for what their own row lacks, the same as the rooming screen.
         const profiles = passengerProfiles(booking.passengers, booking.user);
+        const route = isReturning && outbound ? returnRideRoute(trip, outbound, booking) : bookingRoute(trip, booking);
         return booking.passengers.map((p, idx) => ({
           isReturning,
+          /** مدينة الصعود / مدينة النزول: on a multi-city route each passenger rides their own stretch of it. */
+          boardingCity: route.boardingCity,
+          dropOffCity: route.dropOffCity,
           passengerId: p.id,
           bookingId: booking.id,
           bookingReference: booking.bookingReference,
@@ -199,8 +221,8 @@ export class ManifestsService {
           isNoShow: isReturning ? !!p.ticket?.returnNoShowAt && !p.ticket?.returnBoardedAt : !!p.ticket?.noShowAt && !p.ticket?.isBoarded,
         }));
       })
-      // Passengers saved without a seat come last, after the seated ones.
-      .sort((a, b) => compareSeats(a.seatNumber, b.seatNumber));
+      // Passengers saved without a seat come last, after the seated ones; a multi-city sheet goes city by city first.
+      .sort((a, b) => (multiCity ? sheetCity(a) - sheetCity(b) : 0) || compareSeats(a.seatNumber, b.seatNumber));
 
     const bySeat = new Map(passengers.filter((p) => p.seatNumber).map((p) => [p.seatNumber, p]));
     const now = new Date();
@@ -260,6 +282,17 @@ export class ManifestsService {
           ...trip.drivers.map((d, idx) => ({ name: d.user.name, phone: d.user.phone, label: idx === 0 ? 'السائق الأول' : 'السائق الثاني' })),
           ...trip.supervisors.map((s) => ({ name: s.user.name, phone: s.user.phone, label: 'مشرف' })),
         ],
+        /** The route's cities in travel order, so the sheet shows its city columns and groups only when they matter. */
+        route: {
+          multiCity,
+          isReturn,
+          boardingCities: boardingCities(trip),
+          destinations: routeDestinations(trip),
+          cities: cityOrder.map((city, index) => {
+            const here = passengers.filter((p) => sheetCity(p) === index);
+            return { city, passengers: here.length, boarded: here.filter((p) => p.isBoarded).length };
+          }),
+        },
       },
       passengers,
       layout: tripSeatLayout(trip),
@@ -424,6 +457,13 @@ export class ManifestsService {
       select: {
         direction: true,
         busRentalPrice: true,
+        origin: true,
+        destination: true,
+        price: true,
+        departureAreas: { select: { city: true, departureTime: true } },
+        destinationStops: { select: { city: true, arrivalTime: true } },
+        routePrices: { select: { fromCity: true, toCity: true, price: true } },
+        boardingPoints: POINT_AREA_SELECT,
         accommodations: { select: { nights: true } },
         hotelBookings: {
           where: { status: 'CONFIRMED' },
@@ -449,6 +489,9 @@ export class ManifestsService {
             serviceType: true,
             housingAmount: true,
             subtotal: true,
+            boardingCity: true,
+            dropOffCity: true,
+            boardingPointName: true,
             passengers: { where: { cancelled: false }, orderBy: { position: 'asc' }, select: { id: true, fullName: true, notes: true, seatNumber: true } },
           },
         },
@@ -467,6 +510,10 @@ export class ManifestsService {
       collectors.set(name, tally);
     };
     const rows: unknown[] = [];
+    // A multi-city route also counts its seats and sales by boarding city; the money itself is counted once, above and below.
+    const multiCity = isMultiCity(trip);
+    const cityOrder = boardingCities(trip);
+    const byCity = new Map<string, { city: string; passengers: number; sales: number }>();
 
     for (const booking of trip.bookings) {
       const { isPaid, received: online, wallet } = paymentFigures(booking.payment, booking.collections);
@@ -501,8 +548,14 @@ export class ManifestsService {
         (['cash', 'network', 'transfer'] as const).forEach((channel) => collect(booker, channel, byChannel[channel]));
       }
       collect(booker, 'wallet', wallet);
+      const route = bookingRoute(trip, booking);
+      const cityKey = route.boardingCity.trim().toLowerCase();
+      const cityTally = byCity.get(cityKey) ?? { city: route.boardingCity, passengers: 0, sales: 0 };
+      byCity.set(cityKey, cityTally);
 
       booking.passengers.forEach((passenger, idx) => {
+        cityTally.passengers += 1;
+        cityTally.sales += prices[idx];
         totals.cash += cashShares[idx];
         totals.network += networkShares[idx];
         totals.transfer += transferShares[idx];
@@ -525,6 +578,8 @@ export class ManifestsService {
           wallet: toSar(walletShares[idx]),
           isPaid,
           place,
+          boardingCity: route.boardingCity,
+          dropOffCity: route.dropOffCity,
           notes: passenger.notes,
         });
       });
@@ -553,6 +608,13 @@ export class ManifestsService {
         wallet: toSar(c.wallet),
         total: toSar(c.cash + c.network + c.transfer + c.wallet),
       })),
+      /** Seats sold and their ticket prices per boarding city, in the bus's order; empty unless the trip is a multi-city route. */
+      cities: multiCity
+        ? [...byCity.values()]
+          .filter((tally) => tally.passengers > 0)
+          .sort((a, b) => cityRank(cityOrder, a.city) - cityRank(cityOrder, b.city))
+          .map((tally) => ({ city: tally.city, passengers: tally.passengers, sales: toSar(tally.sales) }))
+        : [],
       totals: {
         passengers: rows.length,
         cash: toSar(totals.cash),

@@ -1,12 +1,18 @@
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { BookingCategory, CollectionMethod, Gender, Prisma } from '@prisma/client';
+import { AppSettingsService, isPanelDepartedOpen } from '../../common/services/app-settings.service';
 import { BookingEventsService } from '../../common/services/booking-events.service';
 import { InvoiceLedgerService } from '../../common/services/invoice-ledger.service';
 import { NotificationsService } from '../../common/services/notifications.service';
 import { PrismaService } from '../../common/services/prisma.service';
 import { nextBookingNumber } from '../../common/utils/booking-number.util';
 import { seatPricing } from '../../common/utils/dynamic-pricing.util';
+import { pricedForRoute } from '../../common/utils/route.util';
+
+/** A leg's trip priced for the booking's own boarding city → destination on a multi-city route; otherwise the trip as it is. */
+const routedTrip = <T extends { trip: Parameters<typeof pricedForRoute>[0]; boardingCity: string | null; dropOffCity: string | null }>(leg: T): T['trip'] =>
+  pricedForRoute(leg.trip, leg.boardingCity, leg.dropOffCity);
 import { hotelHousingTerms, housingCharge, HousingTerms, privateRoomsNeeded } from '../../common/utils/housing-price.util';
 import { vatInside } from '../../common/utils/invoice.util';
 import { lockTripsWithLinked, ridesBack, takeLinkedPlaces, takeLinkedSeats, takeTripCapacity } from '../../common/utils/linked-seats.util';
@@ -26,7 +32,7 @@ type Db = Prisma.TransactionClient;
 const TX_OPTIONS = { maxWait: 10_000, timeout: 30_000 };
 
 const LEG_INCLUDE = {
-  trip: { include: { hotelBookings: { select: { hotelId: true } }, accommodations: { select: { nights: true } } } },
+  trip: { include: { hotelBookings: { select: { hotelId: true } }, accommodations: { select: { nights: true } }, reverseOf: { select: { financeClosedAt: true } }, routePrices: true } },
   passengers: { select: { id: true, gender: true, position: true, cancelled: true } },
   payment: true,
 } satisfies Prisma.BookingInclude;
@@ -78,6 +84,7 @@ export class BookingAdditionsService {
     private notifications: NotificationsService,
     private bookings: BookingsService,
     private branchBookings: BranchBookingsService,
+    private appSettings: AppSettingsService,
   ) {}
 
   async quote(bookingId: string, dto: AddPassengersQuoteDto) {
@@ -98,7 +105,7 @@ export class BookingAdditionsService {
         tripCode: leg.trip.tripCode,
         maxPerBooking: leg.trip.maxSeatsPerBooking,
         travellers: active(leg).length,
-        unitPrice: toSar(seatPricing(leg.trip).price),
+        unitPrice: toSar(seatPricing(routedTrip(leg)).price),
       })),
       parts: plan.parts.map((part) => ({
         bookingId: part.newBooking === null ? part.leg.id : null,
@@ -314,8 +321,10 @@ export class BookingAdditionsService {
               discountAmount: 0,
               vatAmount: toSar(part.vat),
               totalPrice: toSar(part.total),
-              seatPrice: toSar(seatPricing(leg.trip).price),
-              seatBasePrice: toSar(seatPricing(leg.trip).base),
+              boardingCity: leg.boardingCity,
+              dropOffCity: leg.dropOffCity,
+              seatPrice: toSar(seatPricing(routedTrip(leg)).price),
+              seatBasePrice: toSar(seatPricing(routedTrip(leg)).base),
               ...(adjusted && {
                 priceAdjustment: toSar(part.total - part.listTotal),
                 priceAdjustmentReason: priceReason,
@@ -410,7 +419,8 @@ export class BookingAdditionsService {
       ? await db.booking.findMany({ where: { groupReference: booking.groupReference, id: { not: booking.id }, tripId: { not: booking.tripId }, status: { not: 'CANCELLED' } }, include: LEG_INCLUDE })
       : [];
     const legs = [booking, ...others].sort((a, b) => a.trip.departureTime.getTime() - b.trip.departureTime.getTime());
-    for (const leg of legs) this.assertOpen(leg);
+    const { afterDeparture } = await this.appSettings.panelSales();
+    for (const leg of legs) this.assertOpen(leg, afterDeparture);
 
     const rooms = legs.map((leg) => Math.max(0, leg.trip.maxSeatsPerBooking - active(leg).length));
     const here = Math.min(count, ...rooms);
@@ -419,7 +429,7 @@ export class BookingAdditionsService {
     for (let rest = count - here; rest > 0; rest -= chunk) chunks.push(Math.min(chunk, rest));
 
     // A round journey costs the outbound's seat price once, shared by its two tickets, the same rule as a new sale.
-    const units = legs.map((leg) => seatPricing(leg.trip).price);
+    const units = legs.map((leg) => seatPricing(routedTrip(leg)).price);
     const transportFor = (persons: number) =>
       legs.length === 2 ? allocate(units[0] * persons, units.map((unit) => unit * persons)) : units.map((unit) => unit * persons);
     const housing = await Promise.all(legs.map((leg) => this.housingTerms(db, leg, legs)));
@@ -466,12 +476,18 @@ export class BookingAdditionsService {
     };
   }
 
-  private assertOpen(leg: LegBooking) {
+  /** With the settings' panelBookingAfterDeparture on, a trip that set off still takes travellers while its account is open. */
+  private assertOpen(leg: LegBooking, afterDeparture: boolean) {
     // A package is priced for its group as a whole, so it is not grown traveller by traveller.
     if (leg.packageId || leg.customPackageId) throw new BadRequestException('لا يمكن إضافة مسافرين إلى حجز باقة، سجّل لهم حجزًا جديدًا');
     if (leg.status !== 'CONFIRMED') throw new ConflictException('يمكن إضافة مسافرين إلى الحجوزات المؤكدة فقط');
+    const departed = leg.trip.departureTime <= new Date();
+    if (departed && afterDeparture) {
+      if (!isPanelDepartedOpen(leg.trip)) throw new ConflictException(`الرحلة ${leg.trip.tripCode} ملغاة أو أُقفل حسابها ولا يمكن إضافة مسافرين إليها`);
+      return;
+    }
     if (leg.trip.tripStatus === 'COMPLETED' || leg.trip.tripStatus === 'CANCELLED') throw new ConflictException('لا يمكن تعديل حجز في رحلة منتهية أو ملغاة');
-    if (leg.trip.departureTime <= new Date()) throw new ConflictException(`انطلقت الرحلة ${leg.trip.tripCode} ولا يمكن إضافة مسافرين إليها`);
+    if (departed) throw new ConflictException(`انطلقت الرحلة ${leg.trip.tripCode} ولا يمكن إضافة مسافرين إليها`);
   }
 
   /**

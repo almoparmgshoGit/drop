@@ -5,6 +5,7 @@ import { halalas, netBookingFigures } from '../../common/utils/payment.util';
 import { riyadhDaysRange } from '../../common/utils/time.util';
 import { CashActor, CashService, custodyCode } from '../cash/cash.service';
 import { remittanceCode } from './remittances.service';
+import { POINT_AREA_SELECT, bookingRoute } from '../../common/utils/booking-route.util';
 import { SettlementService } from './settlement.service';
 
 const RIYADH_MS = 3 * 3_600_000;
@@ -157,7 +158,10 @@ export class BranchStatementService {
           collections: { select: { amount: true } },
           cashMovements: { where: { type: 'BOOKING_REFUND' }, select: { amount: true } },
           user: { select: { name: true, phone: true } },
-          trip: { select: { id: true, tripCode: true, origin: true, destination: true, departureTime: true } },
+          boardingCity: true,
+          dropOffCity: true,
+          boardingPointName: true,
+          trip: { select: { id: true, tripCode: true, origin: true, destination: true, departureTime: true, boardingPoints: POINT_AREA_SELECT } },
           _count: { select: { passengers: { where: { cancelled: false } } } },
         },
       }),
@@ -247,6 +251,8 @@ export class BranchStatementService {
     // Each booking the branch sold in the period, with who sold it and what is paid and still owed on it.
     const bookingRows = bookings.map((row) => {
       const net = netBookingFigures(row);
+      // The booking's own stretch of a multi-city route, the trip's own ends otherwise.
+      const own = bookingRoute(row.trip, row);
       return {
         id: row.id,
         reference: row.bookingReference,
@@ -257,7 +263,7 @@ export class BranchStatementService {
         status: row.status,
         tripId: row.trip.id,
         tripCode: row.trip.tripCode,
-        route: `${row.trip.origin} ← ${row.trip.destination}`,
+        route: `${own.boardingCity} ← ${own.dropOffCity}`,
         departureTime: row.trip.departureTime.toISOString(),
         passengers: row._count.passengers,
         total: sar(money(row.totalPrice)),

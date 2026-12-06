@@ -23,8 +23,12 @@ const KINDS: FinanceVoucherKind[] = ['RECEIPT', 'PAYMENT'];
 /** The designer's layers for paper: no guests list (that is the room card's). */
 const TYPES = ['text', 'qr', 'barcode', 'image', 'shape'] as const;
 const COLOR = /^(#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?|transparent)$/;
-/** brand:invoice is the invoice logo of الإعدادات ← إدارة الشعارات, read when printing so a new logo reaches every design. */
-const voucherImage = (value: unknown) => (value === 'brand:invoice' ? value : imageUrl(value));
+/**
+ * brand:<key> is one of the site's logos (الإعدادات ← إدارة الشعارات, or one that ships with the panel), read when printing so
+ * a new logo reaches every design. Keep the keys in step with BRAND_LOGO_SOURCES in durob-admin/lib/brand.ts.
+ */
+const BRAND_LOGO_SRC = /^brand:(invoice|app|sidebar|sidebarExpanded|favicon|navy|white|fullWhite|markWhite|mark)$/;
+const voucherImage = (value: unknown) => (typeof value === 'string' && BRAND_LOGO_SRC.test(value) ? value : imageUrl(value));
 const clean = (raw: unknown) => cleanElements(raw, { types: TYPES, fields: VOUCHER_FIELDS, image: voucherImage }) as Prisma.InputJsonValue;
 
 const trimmed = () => Transform(({ value }) => (typeof value === 'string' ? value.trim() : value));

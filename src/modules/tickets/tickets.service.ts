@@ -22,6 +22,8 @@ import { TICKET_BOARDING_TRIP_SELECT, ticketBoarding } from '../../common/utils/
 import { inTravelOrder } from '../../common/utils/trip-route.util';
 import { paperReferenceOf, signPaperCode, verifyPaperCode, verifyTicketToken } from '../../common/utils/ticket-token.util';
 import { PROFILE_ACCOUNT_SELECT, PROFILE_PASSENGER_SELECT, passengerProfiles } from '../../common/utils/passenger-profile.util';
+import { boardingCities, isMultiCity, routeDestinations } from '../../common/utils/route.util';
+import { POINT_AREA_SELECT, bookingRoute, cityRank, returnRideRoute } from '../../common/utils/booking-route.util';
 
 interface Actor {
   userId: string;
@@ -113,8 +115,9 @@ const describeTicket = (ticket: TicketWithBooking) => ({
   trip: {
     id: ticket.booking.trip.id,
     tripCode: ticket.booking.trip.tripCode,
-    origin: ticket.booking.trip.origin,
-    destination: ticket.booking.trip.destination,
+    // On a multi-city route the ticket reads the passenger's own boarding city and destination.
+    origin: ticket.booking.boardingCity ?? ticket.booking.trip.origin,
+    destination: ticket.booking.dropOffCity ?? ticket.booking.trip.destination,
     departureTime: ticket.booking.trip.departureTime,
   },
 });
@@ -154,7 +157,8 @@ const isExpectedBack = (ticket: { returnBoardedAt: Date | null; booking: { compe
 
 const RETURN_TICKET_INCLUDE = {
   passenger: true,
-  booking: { select: { bookingReference: true, ...RIDE_STATE_SELECT } },
+  // Their stretch of a multi-city route is read from the outbound booking they ride back on.
+  booking: { select: { bookingReference: true, boardingCity: true, dropOffCity: true, boardingPointName: true, ...RIDE_STATE_SELECT } },
 } satisfies Prisma.TicketInclude;
 
 /** What the crew's phone keeps of each ticket for boarding without internet. */
@@ -168,7 +172,7 @@ const OFFLINE_TICKET_SELECT = {
   returnBoardedAt: true,
   returnBoardedOffline: true,
   passenger: { select: { fullName: true, seatNumber: true } },
-  booking: { select: { bookingReference: true, groupReference: true, source: true, boardingPointName: true, boardingPointTime: true, ...RIDE_STATE_SELECT } },
+  booking: { select: { bookingReference: true, groupReference: true, source: true, boardingPointName: true, boardingPointTime: true, boardingCity: true, dropOffCity: true, ...RIDE_STATE_SELECT } },
 } satisfies Prisma.TicketSelect;
 
 @Injectable()
@@ -615,6 +619,37 @@ export class TicketsService {
     });
   }
 
+  /**
+   * A multi-city route for the crew's lists: each passenger boards and gets off in their own city, and the list goes city
+   * by city (boarding cities on the way out, drop cities on a return). A rider coming back on the reverse under their
+   * outbound booking is placed by that booking.
+   */
+  private async crewRoute(tripId: string, trip: { origin: string; destination: string }) {
+    const route = await this.prisma.trip.findUnique({
+      where: { id: tripId },
+      select: {
+        origin: true,
+        destination: true,
+        price: true,
+        reverseOfTripId: true,
+        departureAreas: { select: { city: true, departureTime: true } },
+        destinationStops: { select: { city: true, arrivalTime: true, sortOrder: true } },
+        routePrices: { select: { fromCity: true, toCity: true, price: true } },
+        boardingPoints: POINT_AREA_SELECT,
+        reverseOf: { select: { origin: true, destination: true, boardingPoints: POINT_AREA_SELECT } },
+      },
+    });
+    const multiCity = !!route && isMultiCity(route);
+    const isReturn = !!route?.reverseOfTripId;
+    const cityOrder = !route ? [] : isReturn ? routeDestinations(route) : boardingCities(route);
+    const citiesOf = (booking: { boardingCity: string | null; dropOffCity: string | null; boardingPointName: string | null }, isReturning: boolean) => {
+      if (!route) return { boardingCity: trip.origin, dropOffCity: trip.destination };
+      return isReturning && route.reverseOf ? returnRideRoute(route, route.reverseOf, booking) : bookingRoute(route, booking);
+    };
+    const sheetCity = (row: { boardingCity: string; dropOffCity: string }) => cityRank(cityOrder, isReturn ? row.dropOffCity : row.boardingCity);
+    return { multiCity, isReturn, cityOrder, citiesOf, sheetCity };
+  }
+
   async getManifest(actor: Actor, tripId: string) {
     await this.assertAssigned(actor, tripId);
     const trip = await this.prisma.trip.findUnique({
@@ -635,6 +670,8 @@ export class TicketsService {
             bookingReference: true,
             boardingPointName: true,
             boardingPointTime: true,
+            boardingCity: true,
+            dropOffCity: true,
             kind: true,
             roomChoice: true,
             stayHotelId: true,
@@ -649,8 +686,10 @@ export class TicketsService {
     const returning = await this.returningTickets(tripId);
     const profileOf = (ticket: (typeof tickets)[number]) =>
       passengerProfiles(ticket.booking.passengers, ticket.booking.user).get(ticket.passengerId ?? '') ?? { gender: null, nationality: null };
+    const { multiCity, isReturn, cityOrder, citiesOf, sheetCity } = await this.crewRoute(tripId, trip);
     const passengers = tickets
       .map((ticket) => ({
+        ...citiesOf(ticket.booking, false),
         gender: profileOf(ticket).gender as string | null,
         nationality: profileOf(ticket).nationality,
         ticketNumber: ticket.ticketNumber,
@@ -676,6 +715,7 @@ export class TicketsService {
       }))
       .concat(
         returning.map((ticket) => ({
+          ...citiesOf(ticket.booking, true),
           gender: (ticket.passenger.gender ?? null) as string | null,
           nationality: ticket.passenger.nationality ?? null,
           ticketNumber: ticket.ticketNumber,
@@ -699,7 +739,7 @@ export class TicketsService {
           ...rideHold(ticket.booking),
         })),
       )
-      .sort((a, b) => compareSeats(a.seatNumber, b.seatNumber));
+      .sort((a, b) => (multiCity ? sheetCity(a) - sheetCity(b) : 0) || compareSeats(a.seatNumber, b.seatNumber));
 
     // The office keeps its own manifests; for the crew only the totals outlive the trip.
     const passengersHidden = actor.role !== 'ADMIN' && Date.now() > trip.arrivalTime.getTime() + MANIFEST_CLOSES_AFTER_MS;
@@ -708,6 +748,8 @@ export class TicketsService {
     const riding = passengers.filter((p) => p.hold !== 'COMPENSATED' || p.isBoarded);
     return {
       trip,
+      /** The route's cities in travel order; the city columns matter only on a multi-city route. */
+      route: { multiCity, isReturn, cities: cityOrder },
       total: riding.length,
       boarded: riding.filter((p) => p.isBoarded).length,
       noShow: riding.filter((p) => p.isNoShow).length,
@@ -799,10 +841,13 @@ export class TicketsService {
     const own = await this.prisma.ticket.findMany({ where: { booking: { tripId, status: { in: [...TRAVELING_STATUSES] } } }, select: OFFLINE_TICKET_SELECT });
     const returningIds = await this.returningOn(this.prisma, tripId);
     const returning = returningIds.length ? await this.prisma.ticket.findMany({ where: { bookingId: { in: returningIds } }, select: OFFLINE_TICKET_SELECT }) : [];
+    // The same cities as the passenger list, so the offline copy reads city by city too.
+    const { multiCity, isReturn, cityOrder, citiesOf, sheetCity } = await this.crewRoute(tripId, trip);
 
     const toEntry = (ticket: (typeof own)[number], isReturning: boolean) => {
       const { hold } = rideHold(ticket.booking);
       return {
+        ...citiesOf(ticket.booking, isReturning),
         ticketNumber: ticket.ticketNumber,
         bookingReference: ticket.booking.bookingReference,
         fullName: ticket.passenger.fullName,
@@ -827,13 +872,17 @@ export class TicketsService {
     };
 
     const passengersHidden = actor.role !== 'ADMIN' && Date.now() > trip.arrivalTime.getTime() + MANIFEST_CLOSES_AFTER_MS;
-    const passengers = [...own.map((ticket) => toEntry(ticket, false)), ...returning.map((ticket) => toEntry(ticket, true))].sort((a, b) => compareSeats(a.seatNumber, b.seatNumber));
+    const passengers = [...own.map((ticket) => toEntry(ticket, false)), ...returning.map((ticket) => toEntry(ticket, true))].sort(
+      (a, b) => (multiCity ? sheetCity(a) - sheetCity(b) : 0) || compareSeats(a.seatNumber, b.seatNumber),
+    );
     const { manifestSentAt: _sent, ...tripFacts } = trip;
     return {
       version: 1,
       generatedAt: new Date(),
       hash: { algorithm: 'SHA-256', length: OFFLINE_HASH_LENGTH },
       trip: { ...tripFacts, access: crewWindow(trip) },
+      /** As on the passenger list: the route's cities in travel order, which matter only on a multi-city route. */
+      route: { multiCity, isReturn, cities: cityOrder },
       passengersHidden,
       passengers: passengersHidden ? [] : passengers,
     };

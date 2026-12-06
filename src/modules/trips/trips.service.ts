@@ -50,6 +50,7 @@ import { oneBusPerConvoy } from '../../common/utils/convoy.util';
 import { linkedReturnWhere, returnTwinCode } from '../../common/utils/linked-return.util';
 import { APP_SALES_STATUS_UPDATES, AppSalesTrip, appOpenPoints, appSellingWindowWhere, appStillSells, hasSetOff } from '../../common/utils/app-boarding.util';
 import { inTravelOrder, minutesAfterDeparture } from '../../common/utils/trip-route.util';
+import { citySaleStopped, matchBoardingCity, matchDestination, pricedForRoute, reversedDropStops, reversedRoutePrices, routeDestinations, sameCity, toDestinationStops, toRoutePrices } from '../../common/utils/route.util';
 
 const DEFAULT_TRIP_DURATION_MS = 8 * 60 * 60 * 1000;
 const COMPLETION_SWEEP_MS = 5 * 60 * 1000;
@@ -77,6 +78,8 @@ export interface UploadedImage {
 export const PUBLIC_TRIP_INCLUDE = {
   boardingPoints: true,
   departureAreas: { orderBy: { sortOrder: 'asc' } },
+  destinationStops: { orderBy: { sortOrder: 'asc' } },
+  routePrices: true,
   itineraryStops: { orderBy: { sortOrder: 'asc' } },
   images: true,
   // imageUrl is the gallery's cover, kept for copies of the app from before bus galleries.
@@ -98,6 +101,8 @@ export const PUBLIC_TRIP_INCLUDE = {
     select: { hotel: { select: { name: true, city: true, address: true, description: true, services: SERVICE_SELECT, images: GALLERY_SELECT } } },
   },
   supervisors: { select: { isPrimary: true, user: { select: { name: true } } } },
+  // When the trip comes back: the app shows the customer both days before booking (toPublicTrip's returnDepartureAt).
+  reverseTrip: { select: { departureTime: true, tripStatus: true } },
 } satisfies Prisma.TripInclude;
 
 const STAFF_USER_SELECT = { select: { id: true, name: true, phone: true, role: true } };
@@ -105,6 +110,8 @@ const STAFF_USER_SELECT = { select: { id: true, name: true, phone: true, role: t
 const ADMIN_TRIP_INCLUDE = {
   boardingPoints: true,
   departureAreas: { orderBy: { sortOrder: 'asc' } },
+  destinationStops: { orderBy: { sortOrder: 'asc' } },
+  routePrices: true,
   itineraryStops: { orderBy: { sortOrder: 'asc' } },
   images: true,
   bus: true,
@@ -218,6 +225,15 @@ const INTERNAL_TRIP_FIELDS = [
 /** Costs and planning settings stay out of the customer-facing API. */
 export const toPublicTrip = <T extends object>(trip: T) => {
   const copy = { ...trip } as unknown as Record<string, unknown>;
+  // The day the trip comes back: its trip back once opened (unless cancelled), else the return date staff set for it.
+  if ('reverseTrip' in copy || 'reverseDepartureAt' in copy) {
+    const back = copy.reverseTrip as { departureTime: Date; tripStatus: string } | null | undefined;
+    copy.returnDepartureAt =
+      back && back.tripStatus !== 'CANCELLED' ? back.departureTime
+      : !back && copy.reverseEnabled && copy.reverseDepartureAt ? copy.reverseDepartureAt
+      : null;
+    delete copy.reverseTrip;
+  }
   for (const field of INTERNAL_TRIP_FIELDS) delete copy[field];
   // The hotel's services arrive as join rows; customers get the services themselves.
   if (Array.isArray(copy.hotelBookings)) {
@@ -276,6 +292,30 @@ export function forDepartureArea<T extends { origin: string; departureTime: Date
   const at = sorted?.findIndex((stop) => stop.title.trim() === area) ?? -1;
   const itinerary = sorted && at >= 0 ? { itineraryStops: sorted.slice(at + 1) } : {};
   return { ...trip, origin: area, mainOrigin: trip.origin, departureArea: area, departureStation: card?.station ?? null, departureTime, boardingPoints: points, ...itinerary, ...closed(points) };
+}
+
+type RouteViewTrip = Parameters<typeof pricedForRoute>[0] & { estimatedArrivalAt?: Date | null; arrivalPlace?: string | null };
+
+/** Multi-city route: the trip priced for the pair the customer searched (its boarding city → destination); otherwise as it is. */
+export function forRoutePair<T extends RouteViewTrip>(trip: T, from?: string, to?: string): T {
+  return pricedForRoute(trip, matchBoardingCity(trip, from), matchDestination(trip, to));
+}
+
+/**
+ * Multi-city route seen from the destination the customer searched: a destination before the last one becomes the trip's
+ * destination for them (where and when they arrive), with the whole road kept beside it. The customer's own boarding city
+ * closes to sale on its «إيقاف البيع قبل الوصول».
+ */
+export function forDropOff<T extends RouteViewTrip & { isBookingClosed?: boolean; departureArea?: string }>(trip: T, to?: string, now = Date.now()) {
+  const stops = trip.destinationStops ?? [];
+  const destinations = routeDestinations(trip);
+  const boarding = trip.departureArea ?? trip.origin;
+  const saleStopped = citySaleStopped({ ...trip, origin: (trip as { mainOrigin?: string }).mainOrigin ?? trip.origin }, boarding, now);
+  const base = { ...trip, routeDestinations: destinations, ...(saleStopped && { isBookingClosed: true, saleStopped: true }) };
+  const wanted = matchDestination(trip, to);
+  if (!wanted || sameCity(wanted, trip.destination)) return { ...base, dropOffCity: trip.destination };
+  const stop = stops.find((row) => sameCity(row.city, wanted));
+  return { ...base, destination: wanted, finalDestination: trip.destination, dropOffCity: wanted, estimatedArrivalAt: stop?.arrivalTime ?? trip.estimatedArrivalAt, arrivalPlace: stop?.place ?? null };
 }
 
 type PricedTrip = HousingTerms & {
@@ -405,7 +445,11 @@ export function appTripWhere(filters: Pick<TripSearchFilters, 'origin' | 'destin
         : []),
     ],
   };
-  if (filters.destination) where.destination = { contains: filters.destination, mode: 'insensitive' };
+  // A multi-city route is found from any of its destinations, not only its last one.
+  if (filters.destination) {
+    const to = { contains: filters.destination, mode: 'insensitive' } as const;
+    (where.AND as Prisma.TripWhereInput[]).push({ OR: [{ destination: to }, { destinationStops: { some: { city: to } } }] });
+  }
   let day: Prisma.DateTimeFilter | undefined;
   if (filters.date) {
     const range = riyadhDayRange(filters.date);
@@ -658,10 +702,11 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
     };
     if (draft) {
       await tx.trip.update({ where: { id: draft.id }, data: details });
+      await this.syncReverseRoute(tx, trip.id, draft.id);
       return;
     }
     const route = this.reverseRoute(await this.defaultReverseOpening(id, tx), departure);
-    await tx.trip.create({
+    const created = await tx.trip.create({
       data: {
         ...reverseCodeOf(trip),
         ...details,
@@ -682,6 +727,7 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
         supervisors: { create: trip.supervisors.map(({ userId, isPrimary }) => ({ userId, isPrimary })) },
       },
     });
+    await this.syncReverseRoute(tx, trip.id, created.id);
   }
 
   private async defaultReverseOpening(id: string, db: Prisma.TransactionClient | PrismaService = this.prisma): Promise<OpenReverseTripDto> {
@@ -1124,6 +1170,8 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
         images: true,
         boardingPoints: true,
         departureAreas: true,
+        destinationStops: true,
+        routePrices: true,
         itineraryStops: true,
         services: { where: { fromBus: false } },
         visits: { orderBy: { sortOrder: 'asc' } },
@@ -1162,6 +1210,9 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
         origin: source.origin,
         destination: source.destination,
         departureStation: source.departureStation,
+        originWaitMinutes: source.originWaitMinutes,
+        originStopSaleMinutes: source.originStopSaleMinutes,
+        arrivalPlace: source.arrivalPlace,
         departureTime: departure,
         arrivalTime: shift(source.arrivalTime),
         estimatedArrivalAt: shift(source.estimatedArrivalAt),
@@ -1216,8 +1267,13 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
         boardingPoints: { create: source.boardingPoints.map(({ name, time, address, lat, lng, area }) => ({ name, time: shiftClock(time, source.departureTime, departure), address, lat, lng, area })) },
         // Each extra departure keeps its distance from the trip's own.
         departureAreas: {
-          create: source.departureAreas.map(({ city, station, departureTime, sortOrder }) => ({ city, station, sortOrder, departureTime: new Date(departureTime.getTime() + departure.getTime() - source.departureTime.getTime()) })),
+          create: source.departureAreas.map(({ city, station, departureTime, sortOrder, waitMinutes, stopSaleMinutes }) => ({ city, station, sortOrder, waitMinutes, stopSaleMinutes, departureTime: new Date(departureTime.getTime() + departure.getTime() - source.departureTime.getTime()) })),
         },
+        // So do the destinations before the last one, and the price table comes along as it is.
+        destinationStops: {
+          create: source.destinationStops.map(({ city, place, arrivalTime, sortOrder }) => ({ city, place, sortOrder, arrivalTime: new Date(arrivalTime.getTime() + departure.getTime() - source.departureTime.getTime()) })),
+        },
+        routePrices: { create: source.routePrices.map(({ fromCity, toCity, price }) => ({ fromCity, toCity, price })) },
         itineraryStops: {
           create: source.itineraryStops.map(({ title, time, desc, kind, sortOrder }) => ({ title, time: shiftClock(time, source.departureTime, departure), desc, kind, sortOrder })),
         },
@@ -1334,7 +1390,9 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
     const seatAlone = (trip: { housingPriceMode: string }) =>
       filters.bookingType === 'TRANSPORT_ONLY' || (filters.bookingType === 'WITH_STAY' && trip.housingPriceMode !== 'INCLUDED_IN_BASE');
     const shown = oneBusPerConvoy(trips);
-    if (!filters.pairedReturn) return shown.map((trip) => toPublicTrip(forDepartureArea(withSeatPrice(withAppOpenPoints(trip, now, afterDeparture), seatAlone(trip)), filters.origin)));
+    const view = (trip: (typeof shown)[number], from?: string, to?: string) =>
+      toPublicTrip(forDropOff(forDepartureArea(withSeatPrice(forRoutePair(withAppOpenPoints(trip, now, afterDeparture), from, to), seatAlone(trip)), from), to, now));
+    if (!filters.pairedReturn) return shown.map((trip) => view(trip, filters.origin, filters.destination));
 
     // A round trip on transport comes back on the trip linked to its outbound (D001 → R001), never on a day the customer picks:
     // each outbound carries that trip back, and one without a trip back on sale is left to the one-way search.
@@ -1343,7 +1401,7 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
         const backs = await this.prisma.trip.findMany({
           where: {
             AND: [
-              appTripWhere({ origin: trip.destination, destination: trip.origin }),
+              appTripWhere({ origin: matchDestination(trip, filters.destination) ?? trip.destination, destination: matchBoardingCity(trip, filters.origin) ?? trip.origin }),
               { departureTime: { gt: trip.departureTime } },
               ...(filters.bookingType ? [bookingTypeWhere(filters.bookingType)] : []),
               linkedReturnWhere(trip),
@@ -1360,8 +1418,9 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
     return paired
       .filter((row) => row !== null)
       .map(({ trip, back }) => ({
-        ...toPublicTrip(forDepartureArea(withSeatPrice(withAppOpenPoints(trip, now, afterDeparture), seatAlone(trip)), filters.origin)),
-        pairedReturn: toPublicTrip(withSeatPrice(withAppOpenPoints(back, now, afterDeparture), seatAlone(back))),
+        ...view(trip, filters.origin, filters.destination),
+        // The way back of a multi-city route leaves from where the customer got off and drops them where they boarded.
+        pairedReturn: view(back, matchDestination(trip, filters.destination) ?? undefined, matchBoardingCity(trip, filters.origin) ?? undefined),
       }));
   }
 
@@ -1389,6 +1448,7 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
           ...CREW_WINDOW_SELECT,
           boardingPoints: { select: { id: true, name: true, time: true, lat: true, lng: true, area: true } },
           departureAreas: { select: { city: true } },
+          destinationStops: { select: { city: true } },
           statusUpdates: APP_SALES_STATUS_UPDATES,
         },
         orderBy: { departureTime: 'asc' },
@@ -1426,11 +1486,15 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
           place.points += 1;
         }
         origins.set(start, place);
-        routes.set(`${start}|${trip.destination}|${trip.bookingType}|${isPackage}`, { origin: start, destination: trip.destination, bookingType: trip.bookingType, isPackage });
-        // A trip whose stay is added on top of the seat also sells the seat alone, so its route is on the transport tab too,
-        // as the transport search finds it (bookingTypeWhere). One whose stay is in the price is sold with the stay only.
-        if (trip.bookingType === 'WITH_HOTEL' && !isPackage && trip.housingPriceMode !== 'INCLUDED_IN_BASE') {
-          routes.set(`${start}|${trip.destination}|TRANSPORT_ONLY|false`, { origin: start, destination: trip.destination, bookingType: 'TRANSPORT_ONLY', isPackage: false });
+        // A multi-city route reaches each of its destinations, every one a route of its own.
+        const ends = isPackage ? [trip.destination] : [...new Set([...trip.destinationStops.map((stop) => stop.city.trim()), trip.destination])];
+        for (const end of ends) {
+          routes.set(`${start}|${end}|${trip.bookingType}|${isPackage}`, { origin: start, destination: end, bookingType: trip.bookingType, isPackage });
+          // A trip whose stay is added on top of the seat also sells the seat alone, so its route is on the transport tab too,
+          // as the transport search finds it (bookingTypeWhere). One whose stay is in the price is sold with the stay only.
+          if (trip.bookingType === 'WITH_HOTEL' && !isPackage && trip.housingPriceMode !== 'INCLUDED_IN_BASE') {
+            routes.set(`${start}|${end}|TRANSPORT_ONLY|false`, { origin: start, destination: end, bookingType: 'TRANSPORT_ONLY', isPackage: false });
+          }
         }
       }
       if (trip.bookingType === 'WITH_HOTEL' && !isPackage && trip.housingPriceMode !== 'INCLUDED_IN_BASE') {
@@ -1487,6 +1551,46 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
       if (bookable.length > 0) return { departureTime: (bookable[0] as { departureTime: Date }).departureTime, date };
     }
     return { departureTime: null, date: null };
+  }
+
+  /**
+   * More choices around the day searched: the bookable trips of the days before and after it (the searched day left out),
+   * listed exactly as the search lists them, so a round trip comes with its linked trip back and its dates. Days without a
+   * trip are skipped before the search runs, so a quiet week costs one query.
+   */
+  async getNearbyTrips(filters: TripSearchFilters & { around?: string; passengers?: number }) {
+    const NEARBY_BEFORE = 3;
+    const NEARBY_AFTER = 7;
+    const persons = Math.max(1, filters.passengers ?? 1);
+    const center = filters.around ? riyadhDayRange(filters.around) : null;
+    const now = new Date();
+    const anchor = center?.start ?? now;
+    const from = new Date(Math.max(now.getTime(), anchor.getTime() - NEARBY_BEFORE * DAY_MS));
+    const to = new Date(anchor.getTime() + (NEARBY_AFTER + 1) * DAY_MS);
+    const candidates = await this.prisma.trip.findMany({
+      where: {
+        AND: [
+          appTripWhere({ origin: filters.origin, destination: filters.destination }),
+          { departureTime: { gte: from, lt: to }, availableSeats: { gte: persons } },
+          ...(filters.bookingType ? [bookingTypeWhere(filters.bookingType)] : []),
+        ],
+      },
+      orderBy: { departureTime: 'asc' },
+      select: { departureTime: true },
+      take: 300,
+    });
+    const days = [...new Set(candidates.map((trip) => riyadhDate(trip.departureTime)))].filter((day) => day !== filters.around);
+    const sells = (leg?: { availableSeats?: number; isBookingClosed?: boolean }) => !!leg && !leg.isBookingClosed && (leg.availableSeats ?? 0) >= persons;
+    const perDay = await Promise.all(
+      days.map(async (date) => {
+        const listed = await this.searchTrips({ ...filters, packageId: undefined, date });
+        return listed.filter((trip) => {
+          const row = trip as { availableSeats?: number; isBookingClosed?: boolean; pairedReturn?: { availableSeats?: number; isBookingClosed?: boolean } };
+          return sells(row) && (!filters.pairedReturn || sells(row.pairedReturn));
+        });
+      }),
+    );
+    return perDay.flat();
   }
 
   /**
@@ -1620,11 +1724,61 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
   async getAdminTripById(actor: RentActor, id: string) {
     const trip = await this.prisma.trip.findUnique({ where: { id }, include: ADMIN_TRIP_INCLUDE });
     if (!trip) throw new NotFoundException('Trip not found');
-    return withoutRentFor(actor, withSeatPrice(trip));
+    return { ...withoutRentFor(actor, withSeatPrice(trip)), seatsByCity: await this.seatsByCity(trip) };
+  }
+
+  /**
+   * Multi-city route: how many seats each boarding city has booked (المقاعد حسب مدينة الصعود), and how many each destination
+   * drops. A booking from before bookings kept their city counts in its gathering point's city.
+   */
+  async seatsByCity(trip: { id: string; origin: string; destination: string; boardingPoints: { name: string; area: string | null }[]; departureAreas: { city: string }[]; destinationStops?: { city: string }[] }) {
+    if (!trip.departureAreas.length && !trip.destinationStops?.length) return null;
+    const bookings = await this.prisma.booking.findMany({
+      where: { tripId: trip.id, status: { in: ['PENDING', 'CONFIRMED', 'BOARDED', 'PENDING_CANCELLATION_REVIEW'] } },
+      select: { boardingCity: true, boardingPointName: true, dropOffCity: true, _count: { select: { passengers: true } } },
+    });
+    const boarding = new Map<string, number>([[trip.origin, 0], ...trip.departureAreas.map((area) => [area.city, 0] as [string, number])]);
+    const dropping = new Map<string, number>([...(trip.destinationStops ?? []).map((stop) => [stop.city, 0] as [string, number]), [trip.destination, 0]]);
+    const add = (map: Map<string, number>, city: string, seats: number) => {
+      const key = [...map.keys()].find((name) => sameCity(name, city)) ?? city;
+      map.set(key, (map.get(key) ?? 0) + seats);
+    };
+    for (const booking of bookings) {
+      const seats = booking._count.passengers || 1;
+      const area = trip.boardingPoints.find((point) => point.name === booking.boardingPointName)?.area?.trim();
+      add(boarding, booking.boardingCity ?? (area || trip.origin), seats);
+      add(dropping, booking.dropOffCity ?? trip.destination, seats);
+    }
+    return {
+      boarding: [...boarding.entries()].map(([city, seats]) => ({ city, seats })),
+      dropOff: [...dropping.entries()].map(([city, seats]) => ({ city, seats })),
+    };
+  }
+
+  /** Saved multi-city routes (قوالب المسارات), newest first. */
+  routeTemplates() {
+    return this.prisma.routeTemplate.findMany({ orderBy: { updatedAt: 'desc' }, take: 200 });
+  }
+
+  /** Saves a route under a name; saving again under the same name replaces it. */
+  async saveRouteTemplate(dto: { name: string; data: Record<string, unknown> }, byName?: string) {
+    const name = dto.name.trim();
+    if (!name) throw new BadRequestException('اكتب اسم القالب');
+    if (JSON.stringify(dto.data).length > 50_000) throw new BadRequestException('القالب كبير جداً');
+    const data = dto.data as Prisma.InputJsonValue;
+    const same = await this.prisma.routeTemplate.findFirst({ where: { name }, select: { id: true } });
+    return same
+      ? this.prisma.routeTemplate.update({ where: { id: same.id }, data: { data, createdByName: byName ?? null } })
+      : this.prisma.routeTemplate.create({ data: { name, data, createdByName: byName ?? null } });
+  }
+
+  async deleteRouteTemplate(id: string) {
+    await this.prisma.routeTemplate.deleteMany({ where: { id } });
+    return { deleted: true };
   }
 
   /** A trip's page; with packageId, as that fixed package sells it, otherwise as an ordinary trip even when it is on a package. */
-  async getTripById(id: string, from?: string, packageId?: string) {
+  async getTripById(id: string, from?: string, packageId?: string, to?: string) {
     const found = await this.prisma.trip.findFirst({
       where: { id, tripStatus: 'PUBLISHED', channelApp: true, liveStatus: { in: ['NOT_STARTED', 'ON_ROAD', 'AT_POINT', 'STOPPED'] }, ...(packageId && onSalePackage(packageId)) },
       include: { ...PUBLIC_TRIP_INCLUDE, statusUpdates: APP_SALES_STATUS_UPDATES },
@@ -1632,8 +1786,20 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
     // Under way, the trip is shown with the points ahead of the bus, or marked closed once it has left them all; as a package only before it sets off.
     if (!found || (packageId && found.liveStatus !== 'NOT_STARTED')) throw new NotFoundException('Trip not found');
     const trip = soldAs(found, packageId);
-    const afterDeparture = await this.appSettings.flag('appBookingAfterDeparture');
-    return toPublicTrip(forDepartureArea(withSeatPrice(withAppOpenPoints(trip, Date.now(), afterDeparture)), from));
+    const [afterDeparture, linkedBack] = await Promise.all([
+      this.appSettings.flag('appBookingAfterDeparture'),
+      // The trip back as a round trip books it (D007 → R007, or a reverse link), so the page shows the same return day.
+      found.reverseOfTripId
+        ? null
+        : this.prisma.trip.findFirst({
+            where: { AND: [linkedReturnWhere(found), { tripStatus: { in: ['PUBLISHED', 'DRAFT', 'COMPLETED'] }, departureTime: { gt: found.departureTime } }] },
+            orderBy: [{ departureTime: 'asc' }, { convoyOrder: 'asc' }],
+            select: { departureTime: true },
+          }),
+    ]);
+    const shown = toPublicTrip(forDropOff(forDepartureArea(withSeatPrice(forRoutePair(withAppOpenPoints(trip, Date.now(), afterDeparture), from, to)), from), to));
+    const ownReturn = (shown as { returnDepartureAt?: Date | null }).returnDepartureAt ?? null;
+    return { ...shown, returnDepartureAt: linkedBack?.departureTime ?? ownReturn };
   }
 
   private async assertAssignableStaff(db: Prisma.TransactionClient, userIds: string[] = []) {
@@ -1938,6 +2104,9 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
           origin: dto.origin,
           destination: dto.destination,
           departureStation: dto.departureStation?.trim() || null,
+          originWaitMinutes: dto.originWaitMinutes ?? null,
+          originStopSaleMinutes: dto.originStopSaleMinutes ?? null,
+          arrivalPlace: dto.arrivalPlace?.trim() || null,
           departureTime: departure,
           arrivalTime: arrival,
           estimatedArrivalAt,
@@ -1985,6 +2154,8 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
             ? { create: dto.boardingPoints.map((bp) => this.toBoardingPoint(bp)) }
             : undefined,
           departureAreas: dto.departureAreas?.length ? { create: this.toDepartureAreas(dto.departureAreas) } : undefined,
+          destinationStops: dto.destinationStops?.length ? { create: toDestinationStops(dto.destinationStops, dto.destination) } : undefined,
+          routePrices: dto.routePrices?.length ? { create: toRoutePrices(dto.routePrices) } : undefined,
           itineraryStops: dto.itineraryStops?.length
             ? { create: dto.itineraryStops.map((st, idx) => this.toItineraryStop(st, idx)) }
             : undefined,
@@ -2182,11 +2353,98 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
     return { name: bp.name, time: bp.time, address: bp.address || '', lat: bp.lat ?? null, lng: bp.lng ?? null, area: bp.area?.trim() || null };
   }
 
+  /**
+   * The live bookings that board in one city of a multi-city route: those that name it, and older ones (from before bookings
+   * kept their city) whose gathering point is in it. Read before the points are replaced on an edit.
+   */
+  private async cityBookingIds(tx: Prisma.TransactionClient, trip: { id: string; origin: string }, city: string) {
+    const own = sameCity(city, trip.origin);
+    const points = await tx.boardingPoint.findMany({ where: { tripId: trip.id, ...(own ? { OR: [{ area: null }, { area: '' }] } : { area: { equals: city, mode: 'insensitive' } }) }, select: { name: true } });
+    const rows = await tx.booking.findMany({
+      where: {
+        tripId: trip.id,
+        status: { in: ['PENDING', 'CONFIRMED', 'BOARDED', 'PENDING_CANCELLATION_REVIEW'] },
+        OR: [
+          { boardingCity: { equals: city, mode: 'insensitive' } },
+          ...(points.length ? [{ boardingCity: null, boardingPointName: { in: points.map((point) => point.name) } }] : []),
+          // A booking from before the route with no point at all boarded at the origin.
+          ...(own ? [{ boardingCity: null, boardingPointName: null }] : []),
+        ],
+      },
+      select: { id: true },
+    });
+    return rows.map((row) => row.id);
+  }
+
+  /**
+   * Multi-city route on an edit (مسار الرحلة): the boarding cities, the destinations before the last one and the price table,
+   * each replaced only when sent. A stop that has bookings cannot be removed, and a boarding city whose time moves tells its
+   * own customers only.
+   */
+  private async saveRoute(tx: Prisma.TransactionClient, existing: { id: string; tripStatus: string; origin: string; destination: string }, dto: UpdateTripDto) {
+    const id = existing.id;
+    const origin = dto.origin ?? existing.origin;
+    const destination = dto.destination ?? existing.destination;
+    if (dto.departureAreas) {
+      const before = await tx.tripDepartureArea.findMany({ where: { tripId: id } });
+      const next = this.toDepartureAreas(dto.departureAreas);
+      for (const gone of before.filter((area) => !next.some((row) => sameCity(row.city, area.city)) && !sameCity(area.city, origin))) {
+        if ((await this.cityBookingIds(tx, existing, gone.city)).length) throw new ConflictException(`لا يمكن حذف محطة ${gone.city}: عليها حجوزات. انقل حجوزاتها أو ألغها أولاً`);
+      }
+      const moved =
+        existing.tripStatus === 'PUBLISHED'
+          ? next.flatMap((row) => {
+              const old = before.find((area) => sameCity(area.city, row.city));
+              return old && old.departureTime.getTime() !== row.departureTime.getTime() ? [{ city: row.city, from: old.departureTime, to: row.departureTime }] : [];
+            })
+          : [];
+      // Read before the points change, while the older bookings' points still name their city.
+      const told = await Promise.all(moved.map(async (row) => ({ ...row, ids: await this.cityBookingIds(tx, existing, row.city) })));
+      await tx.tripDepartureArea.deleteMany({ where: { tripId: id } });
+      if (next.length) await tx.tripDepartureArea.createMany({ data: next.map((area) => ({ tripId: id, ...area })) });
+      for (const row of told) {
+        await this.notifications.toBookingOwners(tx, 'TRIP_TIME_CHANGED', row.ids, {
+          origin: row.city,
+          departureDate: formatRiyadhDate(row.to),
+          departureTime: formatRiyadhTime(row.to),
+          oldDepartureDate: formatRiyadhDate(row.from),
+          oldDepartureTime: formatRiyadhTime(row.from),
+        });
+      }
+    }
+    if (dto.destinationStops) {
+      const next = toDestinationStops(dto.destinationStops, destination);
+      const before = await tx.tripDestinationStop.findMany({ where: { tripId: id }, select: { city: true } });
+      const gone = before.filter((stop) => !next.some((row) => sameCity(row.city, stop.city)) && !sameCity(stop.city, destination));
+      if (gone.length) {
+        const held = await tx.booking.findFirst({
+          where: { tripId: id, status: { in: ['PENDING', 'CONFIRMED', 'BOARDED', 'PENDING_CANCELLATION_REVIEW'] }, OR: gone.map((stop) => ({ dropOffCity: { equals: stop.city, mode: 'insensitive' as const } })) },
+          select: { dropOffCity: true },
+        });
+        if (held) throw new ConflictException(`لا يمكن حذف وجهة ${held.dropOffCity}: عليها حجوزات`);
+      }
+      await tx.tripDestinationStop.deleteMany({ where: { tripId: id } });
+      if (next.length) await tx.tripDestinationStop.createMany({ data: next.map((stop) => ({ tripId: id, ...stop })) });
+    }
+    if (dto.routePrices) {
+      await tx.tripRoutePrice.deleteMany({ where: { tripId: id } });
+      const rows = toRoutePrices(dto.routePrices);
+      if (rows.length) await tx.tripRoutePrice.createMany({ data: rows.map((row) => ({ tripId: id, ...row })) });
+    }
+  }
+
   private toDepartureAreas(areas: NonNullable<CreateTripDto['departureAreas']>) {
     const cities = areas.map((area) => area.city.trim());
     if (new Set(cities).size !== cities.length) throw new BadRequestException('منطقة الانطلاق مكررة، لكل مدينة كرت واحد');
     if (areas.some((area) => Number.isNaN(new Date(area.departureTime).getTime()))) throw new BadRequestException('موعد انطلاق إحدى المناطق غير صحيح');
-    return areas.map((area, sortOrder) => ({ city: area.city.trim(), station: area.station?.trim() || null, departureTime: new Date(area.departureTime), sortOrder }));
+    return areas.map((area, sortOrder) => ({
+      city: area.city.trim(),
+      station: area.station?.trim() || null,
+      departureTime: new Date(area.departureTime),
+      sortOrder,
+      waitMinutes: area.waitMinutes ?? null,
+      stopSaleMinutes: area.stopSaleMinutes ?? null,
+    }));
   }
 
   private toItineraryStop(st: CreateTripDto['itineraryStops'][number], sortOrder: number) {
@@ -2501,6 +2759,9 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
           origin: dto.origin,
           destination: dto.destination,
           departureStation: dto.departureStation === undefined ? undefined : dto.departureStation?.trim() || null,
+          originWaitMinutes: dto.originWaitMinutes,
+          originStopSaleMinutes: dto.originStopSaleMinutes,
+          arrivalPlace: dto.arrivalPlace === undefined ? undefined : dto.arrivalPlace?.trim() || null,
           departureTime: departure,
           arrivalTime: arrival,
           estimatedArrivalAt,
@@ -2552,10 +2813,7 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
         await tx.hotelRoom.updateMany({ where: { type: 'SHARED', hotelBooking: { tripId: id } }, data: { capacity: dto.sharedRoomCapacity } });
       }
 
-      if (dto.departureAreas) {
-        await tx.tripDepartureArea.deleteMany({ where: { tripId: id } });
-        if (dto.departureAreas.length) await tx.tripDepartureArea.createMany({ data: this.toDepartureAreas(dto.departureAreas).map((area) => ({ tripId: id, ...area })) });
-      }
+      await this.saveRoute(tx, existing, dto);
 
       if (dto.boardingPoints) {
         // Recreating the points must not make the crew lose where the bus is standing, or every ticket would start warning.
@@ -2619,6 +2877,10 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
 
       if (openReverse?.tripStatus === 'PUBLISHED' && existing.tripStatus === 'PUBLISHED' && openReverse.departureTime > now) {
         await this.carryOverToReverse(tx, existing, openReverse, { outboundAfter, moved, busId, driverIds, supervisorIds }, actor);
+      }
+      // The way back of a multi-city route follows the outbound's cities and prices while it has not left.
+      if (existing.reverseTrip && existing.reverseTrip.tripStatus !== 'CANCELLED' && (dto.departureAreas || dto.routePrices) && existing.reverseTrip.departureTime > now) {
+        await this.syncReverseRoute(tx, id, existing.reverseTrip.id);
       }
 
       const updated = await tx.trip.findUniqueOrThrow({ where: { id }, include: ADMIN_TRIP_INCLUDE });
@@ -2762,10 +3024,14 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
     if (!wasLive || !isLive || departureTime.getTime() === before.departureTime.getTime()) return;
 
     const previous = { oldDepartureDate: formatRiyadhDate(before.departureTime), oldDepartureTime: formatRiyadhTime(before.departureTime) };
-    const bookings = await tx.booking.findMany({
-      where: { tripId: before.id, status: { in: ['CONFIRMED', 'BOARDED', 'PENDING_CANCELLATION_REVIEW'] } },
-      select: { id: true },
-    });
+    // On a multi-city route the trip's own time is its first city's: only the customers boarding there are told.
+    const multiCity = await tx.tripDepartureArea.count({ where: { tripId: before.id } });
+    const bookings = multiCity
+      ? (await this.cityBookingIds(tx, { id: before.id, origin: current.origin }, current.origin)).map((bookingId) => ({ id: bookingId }))
+      : await tx.booking.findMany({
+          where: { tripId: before.id, status: { in: ['CONFIRMED', 'BOARDED', 'PENDING_CANCELLATION_REVIEW'] } },
+          select: { id: true },
+        });
     await this.notifications.toBookingOwners(tx, 'TRIP_TIME_CHANGED', bookings.map((booking) => booking.id), previous);
     // Passengers riding back hold outbound bookings, so they read this trip's route and time, not their booking's.
     if (before.reverseOfTripId) {
@@ -3057,6 +3323,7 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
       if (await syncTripRent(tx, { id: reverse.id })) reverse.busRentalPrice = (await tx.trip.findUniqueOrThrow({ where: { id: reverse.id }, select: { busRentalPrice: true } })).busRentalPrice;
       await this.notifications.toTripCrew(tx, 'CREW_TRIP_ASSIGNED', reverse.id);
       await this.linkConvoyReverses(tx, trip.convoyLeadId ?? trip.id);
+      if (await this.syncReverseRoute(tx, trip.id, reverse.id)) Object.assign(reverse, await tx.trip.findUniqueOrThrow({ where: { id: reverse.id }, select: { destinationStops: { orderBy: { sortOrder: 'asc' } }, routePrices: true } }));
       return withSeatPrice(reverse);
     }, TRIP_TX_OPTIONS);
   }
@@ -3091,6 +3358,29 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
   }
 
   /** The gathering points and route of a reverse being opened. A bare point name gathers at the departure time. */
+  /**
+   * The way back of a multi-city route (R): it leaves from the last destination and drops its passengers in the outbound's
+   * boarding cities, last first, each where it boarded; its prices are the outbound's pairs turned around. A drop city that
+   * already has bookings is kept. Returns whether anything was written.
+   */
+  private async syncReverseRoute(tx: Prisma.TransactionClient, outboundId: string, reverseId: string, departure?: Date) {
+    const outbound = await tx.trip.findUniqueOrThrow({
+      where: { id: outboundId },
+      select: { origin: true, destination: true, price: true, departureTime: true, arrivalTime: true, estimatedArrivalAt: true, departureAreas: true, routePrices: true },
+    });
+    const reverse = await tx.trip.findUniqueOrThrow({ where: { id: reverseId }, select: { departureTime: true, _count: { select: { destinationStops: true, routePrices: true } } } });
+    if (!outbound.departureAreas.length && !outbound.routePrices.length && !reverse._count.destinationStops && !reverse._count.routePrices) return false;
+    const drops = reversedDropStops(outbound, departure ?? reverse.departureTime);
+    const held = await tx.booking.findMany({ where: { tripId: reverseId, dropOffCity: { not: null }, status: { not: 'CANCELLED' } }, select: { dropOffCity: true }, distinct: ['dropOffCity'] });
+    const kept = held.map((row) => row.dropOffCity!).filter((city) => !drops.some((stop) => sameCity(stop.city, city)));
+    await tx.tripDestinationStop.deleteMany({ where: { tripId: reverseId, city: { notIn: kept } } });
+    if (drops.length) await tx.tripDestinationStop.createMany({ data: drops.map((stop) => ({ tripId: reverseId, ...stop })) });
+    await tx.tripRoutePrice.deleteMany({ where: { tripId: reverseId } });
+    const prices = reversedRoutePrices(outbound);
+    if (prices.length) await tx.tripRoutePrice.createMany({ data: prices.map((row) => ({ tripId: reverseId, ...row })), skipDuplicates: true });
+    return true;
+  }
+
   private reverseRoute(dto: OpenReverseTripDto, departure: Date) {
     const boardingPoints = dto.boardingPoints?.length
       ? dto.boardingPoints.map((point) => this.toBoardingPoint({ ...point, name: point.name.trim() }))
@@ -3114,6 +3404,7 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
     actor?: CrewActor,
   ) {
     const { departure, arrival, seatNumbers, available, dto, route } = opening;
+    await this.syncReverseRoute(tx, (await tx.trip.findUniqueOrThrow({ where: { id: cancelled.id }, select: { reverseOfTripId: true } })).reverseOfTripId!, cancelled.id, departure);
     const previous = await tx.trip.findUniqueOrThrow({ where: { id: cancelled.id }, select: { drivers: { select: { userId: true } }, supervisors: { select: { userId: true } } } });
     await tx.seat.deleteMany({ where: { tripId: cancelled.id } });
     await tx.seat.createMany({ data: seatNumbers.map((seatNumber) => ({ tripId: cancelled.id, seatNumber })) });
@@ -3236,10 +3527,25 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
         const stops = await tx.itineraryStop.findMany({ where: { tripId: row.id }, select: { id: true, time: true } });
         for (const stop of stops) await tx.itineraryStop.update({ where: { id: stop.id }, data: { time: clock(stop.time) } });
         // The extra departure cities move with the bus.
-        const areas = await tx.tripDepartureArea.findMany({ where: { tripId: row.id }, select: { id: true, departureTime: true } });
+        const areas = await tx.tripDepartureArea.findMany({ where: { tripId: row.id }, select: { id: true, city: true, departureTime: true } });
+        const shift = row.departureTime.getTime() - before.getTime();
+        const self = await tx.trip.findUniqueOrThrow({ where: { id: row.id }, select: { origin: true, tripStatus: true } });
         for (const area of areas) {
-          await tx.tripDepartureArea.update({ where: { id: area.id }, data: { departureTime: new Date(area.departureTime.getTime() + row.departureTime.getTime() - before.getTime()) } });
+          const moved = new Date(area.departureTime.getTime() + shift);
+          await tx.tripDepartureArea.update({ where: { id: area.id }, data: { departureTime: moved } });
+          // The edit told the first city's customers; each other city's are told their own new time.
+          if (self.tripStatus !== 'PUBLISHED') continue;
+          await this.notifications.toBookingOwners(tx, 'TRIP_TIME_CHANGED', await this.cityBookingIds(tx, { id: row.id, origin: self.origin }, area.city), {
+            origin: area.city,
+            departureDate: formatRiyadhDate(moved),
+            departureTime: formatRiyadhTime(moved),
+            oldDepartureDate: formatRiyadhDate(area.departureTime),
+            oldDepartureTime: formatRiyadhTime(area.departureTime),
+          });
         }
+        // So do the destinations before the last one.
+        const ends = await tx.tripDestinationStop.findMany({ where: { tripId: row.id }, select: { id: true, arrivalTime: true } });
+        for (const end of ends) await tx.tripDestinationStop.update({ where: { id: end.id }, data: { arrivalTime: new Date(end.arrivalTime.getTime() + shift) } });
         // Each booking keeps a copy of its gathering time for its ticket and reminders.
         const bookings = await tx.booking.findMany({ where: { tripId: row.id, boardingPointTime: { not: null } }, select: { id: true, boardingPointTime: true } });
         for (const booking of bookings) await tx.booking.update({ where: { id: booking.id }, data: { boardingPointTime: clock(booking.boardingPointTime!) } });

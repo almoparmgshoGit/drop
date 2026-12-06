@@ -13,8 +13,12 @@ export const APP_SALES_STATUS_UPDATES = {
 
 /** What a trip query adds to tell which points the app still sells (the trip's own fields come with it). */
 export const APP_SALES_INCLUDE = {
-  boardingPoints: { select: { id: true, name: true, time: true } },
+  boardingPoints: { select: { id: true, name: true, time: true, area: true } },
   statusUpdates: APP_SALES_STATUS_UPDATES,
+  // A multi-city route prices and closes each boarding city on its own.
+  departureAreas: { select: { city: true, station: true, departureTime: true, stopSaleMinutes: true } },
+  destinationStops: { select: { city: true, place: true, arrivalTime: true, sortOrder: true } },
+  routePrices: { select: { fromCity: true, toCity: true, price: true } },
 } satisfies Prisma.TripInclude;
 
 /**

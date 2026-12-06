@@ -36,7 +36,7 @@ const PUBLIC_DEFAULTS: Record<string, string> = {
 };
 
 /** Flags the app has no use for, kept out of the public app config. */
-const INTERNAL_FLAGS = ['ticketCompensationAutomatic'] as const;
+const INTERNAL_FLAGS = ['ticketCompensationAutomatic', 'panelBookingAfterDeparture', 'panelBookingBeforeOpening', 'panelBookingAfterSalesClosed'] as const;
 
 const APP_TEXT_DEFAULTS: Record<string, string> = {
   maintenanceMessage: 'نعمل على تحسين الخدمة، وسنعود قريبًا بإذن الله.',
@@ -310,6 +310,18 @@ class UpdateSettingsDto {
   @IsOptional()
   @IsBoolean()
   appBookingAfterDeparture?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  panelBookingAfterDeparture?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  panelBookingBeforeOpening?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  panelBookingAfterSalesClosed?: boolean;
 
   /** The panel's copies, with the same limits as the app's. */
   @IsOptional()
@@ -724,15 +736,18 @@ class SettingsService {
   }
 
   async getPanelConfig() {
-    const [panel, numbers, map, logos, invoice] = await Promise.all([
+    const [panel, numbers, map, logos, invoice, panelSales] = await Promise.all([
       this.textValues(PANEL_DEFAULTS),
       this.numberValues(),
       this.integrations.mapConfig(),
       this.logoValues(),
       this.textValues({ vatNumber: INVOICE_SETTING_DEFAULTS.vatNumber }),
+      this.appSettings.panelSales(),
     ]);
     return {
       ...panel,
+      // What the panel's booking may pass over in a trip's state; the booking page offers its buttons by it.
+      panelSales,
       // The invoices page shows it, and warns while it is empty.
       vatNumber: invoice.vatNumber,
       logoSidebarCollapsed: logos.logoSidebarCollapsed,

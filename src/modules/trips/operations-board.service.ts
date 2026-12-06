@@ -36,6 +36,9 @@ const BOARD_TRIP_SELECT = {
   bus: { select: { id: true, plateNumber: true, model: true } },
   drivers: { select: PERSON_SELECT },
   supervisors: { select: PERSON_SELECT },
+  // A multi-city route also belongs to the branches of its other boarding cities and destinations.
+  departureAreas: { select: { city: true } },
+  destinationStops: { select: { city: true } },
 } as const;
 
 type TripRef = { id: string; tripCode: string; origin: string; destination: string; departureTime: Date; arrivalTime: Date; tripStatus: TripStatus };

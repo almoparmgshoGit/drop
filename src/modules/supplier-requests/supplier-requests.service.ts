@@ -155,6 +155,7 @@ export class SupplierRequestsService {
             totalSeats: true,
             bus: { select: { kind: true, seatCount: true, vehicleTypeId: true } },
             departureAreas: { orderBy: [{ departureTime: 'asc' }, { sortOrder: 'asc' }], select: { city: true, departureTime: true } },
+            destinationStops: { orderBy: [{ sortOrder: 'asc' }, { arrivalTime: 'asc' }], select: { city: true } },
           },
         }),
         this.settings.vehicleTypes(),
@@ -164,8 +165,10 @@ export class SupplierRequestsService {
         const returning = trip.tripCode.startsWith('R');
         const stops = [{ city: trip.origin, at: trip.departureTime }, ...trip.departureAreas.map((area) => ({ city: area.city, at: area.departureTime }))].sort((a, b) => a.at.getTime() - b.at.getTime());
         const cities = [...new Set(stops.map((stop) => stop.city))];
-        const route = [...cities, trip.destination].join(' ← ');
-        const service = `${returning ? 'عودة' : 'ذهاب'}${cities.length > 1 ? ' متعدد المدن' : ''}`;
+        // The bus calls at every destination of a multi-city route in turn, so the supplier sees each one before the last.
+        const drops = [...new Set(trip.destinationStops.map((stop) => stop.city.trim()))].filter((city) => city !== trip.destination.trim());
+        const route = [...cities, ...drops, trip.destination].join(' ← ');
+        const service = `${returning ? 'عودة' : 'ذهاب'}${cities.length > 1 || drops.length > 0 ? ' متعدد المدن' : ''}`;
         const type = trip.bus?.vehicleTypeId ? types.find((item) => item.id === trip.bus!.vehicleTypeId) : null;
         const busType = type?.name ?? (trip.bus ? `${VEHICLE_NAMES[trip.bus.kind]} ${trip.bus.seatCount} راكب` : `${/vip/i.test(trip.busType) ? 'VIP' : 'باص'} ${trip.totalSeats} راكب`);
         const line: BusLine = { date: riyadhDate(trip.departureTime), service, route, tripCode: journeyOf(trip.tripCode), busType, qty: 1, reportTime: formatRiyadhTime(stops[0].at) };

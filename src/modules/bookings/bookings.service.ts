@@ -42,6 +42,7 @@ import { PublicService, SERVICE_SELECT, withHotelServices } from '../../common/u
 import { customPackageStay, isHotelPackageId, loadCustomPackage } from '../../common/utils/custom-package.util';
 import { assertBookingOpened } from '../../common/utils/booking-opens.util';
 import { seatPricing } from '../../common/utils/dynamic-pricing.util';
+import { RouteTrip, boardingCityOfPoint, citySaleStopped, isMultiCity, matchBoardingCity, matchDestination, pricedForRoute, resolveRoutePair } from '../../common/utils/route.util';
 import { WaitlistService } from '../../common/services/waitlist.service';
 import { BannerBookingTrip, BannerRewardsService } from '../../common/services/banner-rewards.service';
 import { RoomCardsService } from '../room-cards/room-cards.module';
@@ -320,7 +321,7 @@ export class BookingsService {
   }
 
   /** The seats of a trip; with packageId, as that fixed package sells it (its price and group size), otherwise as an ordinary trip. */
-  async getSeatMap(userId: string, tripId: string, packageId?: string) {
+  async getSeatMap(userId: string, tripId: string, packageId?: string, pair: { from?: string; to?: string } = {}) {
     const now = new Date();
     const found = await this.prisma.trip.findFirst({
       where: { id: tripId, tripStatus: 'PUBLISHED', channelApp: true, salesClosedAt: null, liveStatus: { in: ['NOT_STARTED', 'ON_ROAD', 'AT_POINT'] } },
@@ -362,8 +363,8 @@ export class BookingsService {
       singlesOverflowPercent: overflow.percent,
       singlesOverflowReached: overflow.reached,
       // The same seat price the quote charges: flexible pricing when the trip has it on, the listed price otherwise.
-      pricePerSeat: trip.package ? Number(trip.package.price) : seatPricing(trip).price / 100,
-      basePricePerSeat: Number(trip.package?.price ?? trip.price),
+      pricePerSeat: trip.package ? Number(trip.package.price) : seatPricing(this.pairPriced(trip, pair)).price / 100,
+      basePricePerSeat: Number(trip.package?.price ?? this.pairPriced(trip, pair).price),
       seats,
     };
   }
@@ -494,7 +495,9 @@ export class BookingsService {
     const listedLegs = seated.map(({ leg, trip, seats }, index) => {
       // A package charges its total for the group's size; an ordinary trip charges each seat.
       // One seat price for the quote and the booking alike; without flexible pricing it is the listed price.
-      const pricing = seatPricing(trip);
+      // Multi-city route: the seat is priced for its boarding city → destination pair, and each city stops selling on its own.
+      const route = this.routePairOf(trip, leg);
+      const pricing = seatPricing(trip.package ? trip : pricedForRoute(trip, route.boardingCity, route.dropOffCity));
       const seatsSubtotal = trip.package ? packageGroupTotal(trip.package, seats.length) : pricing.price * seats.length;
       const unitPrice = seats.length ? Math.round(seatsSubtotal / seats.length) : pricing.price;
       // A package's price takes its stay with it, so only an ordinary trip can be booked as transport alone.
@@ -511,7 +514,7 @@ export class BookingsService {
             ? null
             : this.priceStay(trip, leg, seats.length, family);
       const housingAmount = stay?.amount ?? 0;
-      return { leg, trip, seats, unitPrice, pricing, stay, seatsSubtotal, housingAmount, subtotal: seatsSubtotal + housingAmount, roundShare: false };
+      return { leg, trip, seats, unitPrice, pricing, stay, seatsSubtotal, housingAmount, subtotal: seatsSubtotal + housingAmount, roundShare: false, route };
     });
     // A round journey on ordinary trips costs the outbound's seat price once, which already covers coming back: the two
     // tickets share that price instead of adding the return's on top. Packages keep a price for each of their trips.
@@ -528,6 +531,9 @@ export class BookingsService {
       if (!(await isLinkedReturn(db, outboundTrip, listedLegs[1 - outboundIndex].trip))) {
         throw new BadRequestException(`رحلة العودة في الذهاب والعودة هي الرحلة المرتبطة برحلة ${outboundTrip.tripCode} فقط`);
       }
+      // On a multi-city route the way back drops the customer where they boarded, unless they picked another drop.
+      const back = listedLegs[1 - outboundIndex];
+      if (!back.leg.dropOffCity) back.route = this.routePairOf(back.trip, { ...back.leg, dropOffCity: listedLegs[outboundIndex].route.boardingCity });
     }
     // A package with its trip back costs the package total once, shared by its two tickets like a round journey's.
     const roundShares = roundJourney
@@ -671,8 +677,8 @@ export class BookingsService {
           housing: housing[idx],
           tripId: leg.trip.id,
           tripCode: leg.trip.tripCode,
-          origin: leg.trip.origin,
-          destination: leg.trip.destination,
+          origin: leg.route.boardingCity,
+          destination: leg.route.dropOffCity,
           seats: leg.seats,
           pricePerSeat: toSar(leg.unitPrice),
           // The listed seat price before flexible pricing, so the app can show what moved it; equal to pricePerSeat when it is off.
@@ -1126,6 +1132,7 @@ export class BookingsService {
                 boardingPointId: boardingPoint?.id,
                 boardingPointName: boardingPoint?.name,
                 boardingPointTime: boardingPoint?.time,
+                ...this.routeFields(leg.trip, leg.route),
                 idempotencyKey: idempotencyKey ? `${userId}:${idempotencyKey}:${legIndex}` : undefined,
                 passengers: {
                   create: passengers.map((p, idx) => ({ ...p, position: idx, seatNumber: leg.seats[idx] })),
@@ -1230,6 +1237,27 @@ export class BookingsService {
       (await this.bannerRewards.eligibility(db, userId, banner)) ??
       (this.bannerRewards.matchesTarget(banner, { trips, customPackageId: dto.customPackageId, transportOnly: dto.transportOnly }) ? null : 'هذا العرض لا يشمل هذا الحجز');
     return reason ? { banner: null, reason, title: banner.title } : { banner, reason: null, title: banner.title };
+  }
+
+  /**
+   * A leg's boarding city (its gathering point's city, or the trip's origin) and destination on a multi-city route, checked
+   * against the route; a city past its «إيقاف البيع قبل الوصول» is refused.
+   */
+  private routePairOf(trip: RouteTrip & { boardingPoints?: { id: string; area?: string | null }[] }, leg: Pick<BookingLegDto, 'boardingPointId' | 'dropOffCity'>) {
+    const point = leg.boardingPointId ? trip.boardingPoints?.find((row) => row.id === leg.boardingPointId) : undefined;
+    const pair = resolveRoutePair(trip, boardingCityOfPoint(trip, point), leg.dropOffCity);
+    if (citySaleStopped(trip, pair.boardingCity)) throw new BadRequestException(`توقف البيع من ${pair.boardingCity} لاقتراب موعد انطلاق الحافلة منها`);
+    return pair;
+  }
+
+  /** The trip priced for a searched pair, by city names; a city the route does not serve leaves the base price. */
+  private pairPriced<T extends RouteTrip>(trip: T, pair: { from?: string; to?: string }) {
+    return pricedForRoute(trip, matchBoardingCity(trip, pair.from), matchDestination(trip, pair.to));
+  }
+
+  /** What a booking keeps of its pair: only on a multi-city route, where it decides the price, the drop and the reports. */
+  private routeFields(trip: RouteTrip, route: { boardingCity: string; dropOffCity: string }) {
+    return isMultiCity(trip) ? { boardingCity: route.boardingCity, dropOffCity: route.dropOffCity } : {};
   }
 
   private async resolveBoardingPoint(tx: Prisma.TransactionClient, leg: BookingLegDto, tripId: string) {

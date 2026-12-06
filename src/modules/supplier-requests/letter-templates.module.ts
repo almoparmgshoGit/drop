@@ -22,8 +22,12 @@ export const LETTER_FIELDS = [
 export const LETTER_BLOCKS = ['header', 'info', 'parties', 'lines', 'terms', 'totals', 'confirmation', 'barcode', 'signatures', 'footer'] as const;
 
 const TYPES = ['text', 'qr', 'barcode', 'image', 'shape'] as const;
-/** brand:invoice is the invoice logo of الإعدادات ← إدارة الشعارات, read when printing so a new logo reaches every letter. */
-const letterImage = (value: unknown) => (value === 'brand:invoice' ? value : imageUrl(value));
+/**
+ * brand:<key> is one of the site's logos (الإعدادات ← إدارة الشعارات, or one that ships with the panel), read when printing so a
+ * new logo reaches every letter and statement. Keep the keys in step with BRAND_LOGO_SOURCES in durob-admin/lib/brand.ts.
+ */
+export const BRAND_LOGO_SRC = /^brand:(invoice|app|sidebar|sidebarExpanded|favicon|navy|white|fullWhite|markWhite|mark)$/;
+const letterImage = (value: unknown) => (typeof value === 'string' && BRAND_LOGO_SRC.test(value) ? value : imageUrl(value));
 const COLOR = /^(#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?|transparent)$/;
 const MAX_ELEMENTS = 80;
 

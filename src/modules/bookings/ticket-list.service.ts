@@ -2,6 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../common/services/prisma.service';
 import { riyadhDayRange } from '../../common/utils/time.util';
+import { POINT_AREA_SELECT, withRoute } from '../../common/utils/booking-route.util';
 import { AdminTicketsQuery } from './ticket-list.dto';
 
 /**
@@ -65,7 +66,15 @@ export class TicketListService {
               source: true,
               branch: { select: { name: true } },
               user: { select: { name: true, phone: true } },
-              trip: { select: { id: true, tripCode: true, origin: true, destination: true, departureTime: true } },
+              boardingCity: true,
+              dropOffCity: true,
+              boardingPointName: true,
+              trip: {
+                select: {
+                  id: true, tripCode: true, origin: true, destination: true, departureTime: true,
+                  boardingPoints: POINT_AREA_SELECT, departureAreas: { select: { city: true } }, destinationStops: { select: { city: true } }, _count: { select: { routePrices: true } },
+                },
+              },
             },
           },
         },
@@ -82,6 +91,7 @@ export class TicketListService {
       counts: { confirmed, cancelled },
       items: rows.map(({ passenger, ...ticket }) => ({
         ...ticket,
+        booking: withRoute(ticket.booking),
         refundAmount: Number(ticket.refundAmount),
         keptAmount: Number(ticket.keptAmount),
         // Cancelled on its own (the booking still runs) or together with its whole booking.

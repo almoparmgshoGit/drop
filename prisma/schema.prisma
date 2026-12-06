@@ -733,6 +733,16 @@ model Trip {
   itineraryStops             ItineraryStop[]
   /// Extra cities the same bus leaves from, each with its own departure; empty for a trip leaving from its origin only.
   departureAreas             TripDepartureArea[]
+  /// Multi-city route: the destinations the bus reaches before its last one (trip.destination), in order. On a return (R)
+  /// these are the cities it drops passengers in on the way back.
+  destinationStops           TripDestinationStop[]
+  /// Seat price from a boarding city to a destination; a pair with no row costs the trip's base price.
+  routePrices                TripRoutePrice[]
+  /// The first boarding city's (origin's) wait at its gathering point, and how long before it leaves the app and the branches stop selling from it.
+  originWaitMinutes          Int?
+  originStopSaleMinutes      Int?
+  /// Where the bus arrives in the last destination (a hotel, a station).
+  arrivalPlace               String?
   images                     TripImage[]
   customerComplaints         CustomerComplaint[]
   services                   TripService[]
@@ -1057,9 +1067,49 @@ model TripDepartureArea {
   station       String?
   departureTime DateTime
   sortOrder     Int      @default(0)
+  /// Minutes the bus waits at this city's gathering point.
+  waitMinutes     Int?
+  /// Selling from this city stops this many minutes before the bus leaves it. Null follows the trip's own rules.
+  stopSaleMinutes Int?
 
   @@index([tripId])
   @@index([city, departureTime])
+}
+
+/// A destination of a multi-city route before the last one (on a return, a city where passengers are dropped).
+model TripDestinationStop {
+  id          String   @id @default(uuid())
+  tripId      String
+  trip        Trip     @relation(fields: [tripId], references: [id], onDelete: Cascade)
+  city        String
+  place       String?
+  arrivalTime DateTime
+  sortOrder   Int      @default(0)
+
+  @@index([tripId])
+  @@index([city])
+}
+
+/// The seat price of one boarding city → destination pair on a multi-city route.
+model TripRoutePrice {
+  id       String  @id @default(uuid())
+  tripId   String
+  trip     Trip    @relation(fields: [tripId], references: [id], onDelete: Cascade)
+  fromCity String
+  toCity   String
+  price    Decimal @db.Decimal(10, 2)
+
+  @@unique([tripId, fromCity, toCity])
+}
+
+/// A saved multi-city route the office can load into a new trip: its stops (offsets from the first departure) and prices.
+model RouteTemplate {
+  id            String   @id @default(uuid())
+  name          String
+  data          Json
+  createdByName String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
 }
 
 model ItineraryStop {
@@ -1296,6 +1346,9 @@ model Booking {
   boardingPointId       String?
   boardingPointName     String?
   boardingPointTime     String?
+  /// Multi-city route: the city the passenger boards in and the destination they leave the bus at. Null is the trip's origin / last destination.
+  boardingCity          String?
+  dropOffCity           String?
   cancelReason          String?
   cancelRequestedAt     DateTime?
   cancelReviewNote      String?

@@ -8,6 +8,7 @@ import { addDays, riyadhDate, riyadhMonth, riyadhMonthRange, startOfRiyadhDay } 
 import { CashActor, CashService } from '../cash/cash.service';
 import { SaveBranchDto, UpdateBranchDto } from '../cash/cash.dto';
 import { UsersService } from '../users/users.service';
+import { POINT_AREA_SELECT, bookingRoute } from '../../common/utils/booking-route.util';
 import { CreateBranchEmployeeDto, UpdateAccessDto } from './branches.dto';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -171,7 +172,11 @@ export class BranchesService {
           createdAt: true,
           totalPrice: true,
           createdByName: true,
-          trip: { select: { origin: true, destination: true } },
+          // A booking on a multi-city route sells its own stretch of it.
+          boardingCity: true,
+          dropOffCity: true,
+          boardingPointName: true,
+          trip: { select: { origin: true, destination: true, boardingPoints: POINT_AREA_SELECT } },
           _count: { select: { passengers: { where: { cancelled: false } } } },
         },
       }),
@@ -197,7 +202,8 @@ export class BranchesService {
       const day = riyadhDate(booking.createdAt);
       buckets.set(day, (buckets.get(day) ?? 0) + amount);
       add(employees, booking.createdByName ?? 'غير محدد', count, amount);
-      add(routes, `${booking.trip.origin} ← ${booking.trip.destination}`, count, amount);
+      const own = bookingRoute(booking.trip, booking);
+      add(routes, `${own.boardingCity} ← ${own.dropOffCity}`, count, amount);
     }
     const ranked = <K extends string>(map: ReturnType<typeof group>, key: K) =>
       [...map]
