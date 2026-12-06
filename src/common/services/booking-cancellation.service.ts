@@ -41,6 +41,12 @@ interface CancelOptions {
   ip?: string;
   /** A whole trip being cancelled reads differently to the customer than one booking being cancelled. */
   notifyAs?: 'BOOKING_CANCELLED' | 'TRIP_CANCELLED';
+  /**
+   * The booking is being replaced by its edited version in the same transaction: the customer is not told it was cancelled
+   * (the new booking's confirmation reaches them), and its freed seats are not offered to the waitlist, since the new
+   * booking may take the same seats.
+   */
+  rebook?: boolean;
 }
 
 @Injectable()
@@ -113,7 +119,7 @@ export class BookingCancellationService {
     if (ridesBack(booking.kind) && !(await hasOtherLeg(tx, booking))) await releaseLinkedPlaces(tx, booking.tripId, live.length - seatNumbers.length);
     await this.returnHomeOnOwnTrip(tx, booking);
     // The freed seats go first to whoever is waiting for this trip; a whole trip being cancelled has nothing to offer.
-    if (options.notifyAs !== 'TRIP_CANCELLED') await this.waitlist.offerFreedSeats(tx, booking.tripId);
+    if (options.notifyAs !== 'TRIP_CANCELLED' && !options.rebook) await this.waitlist.offerFreedSeats(tx, booking.tripId);
 
     if (walletRefund > 0) {
       // What the booking spent of transport-only credit goes back as transport-only, so a cancellation never turns
@@ -164,7 +170,9 @@ export class BookingCancellationService {
       after: { status: 'CANCELLED', refundAmount: walletRefund, originalRefund: (split.external + split.cash) / 100, seats: seatNumbers },
       ip: options.ip,
     });
-    if (pendingRefunds.length > 0) {
+    if (options.rebook) {
+      // Told by the new booking's confirmation instead.
+    } else if (pendingRefunds.length > 0) {
       const amount = formatSar((split.external + split.cash) / 100);
       await this.notifications.toBookingOwners(tx, 'BOOKING_CANCELLED_REFUND_PENDING', [booking.id], { amount, refundAmount: formatSar(walletRefund), reviewNote: options.customerNote });
       await this.notifications.toStaffAboutBooking(tx, 'STAFF_REFUND_PENDING', ['refunds.execute'], booking.id, {

@@ -27,6 +27,7 @@ export const PERMISSION_GROUPS = [
       { key: 'bookings.create', label: 'تسجيل الحجوزات والباقات من الفرع' },
       { key: 'bookings.price_override', label: 'تعديل سعر الحجز عند تسجيله' },
       { key: 'bookings.edit', label: 'تعديل الركاب والمقاعد ونقاط الصعود والملاحظات' },
+      { key: 'bookings.rebook', label: 'تعديل الحجز كاملًا (الرحلة والنوع وعدد المسافرين والسعر) بدل إلغائه وحجزه من جديد' },
       { key: 'bookings.unboard', label: 'إلغاء تسجيل صعود راكب' },
       { key: 'bookings.cancel', label: 'إلغاء الحجز إداريًا' },
       { key: 'bookings.manage_records', label: 'إخفاء الحجوزات من تطبيق العميل وإظهارها' },
@@ -181,6 +182,14 @@ export const PERMISSION_GROUPS = [
     ],
   },
   {
+    title: 'المسوّقون',
+    items: [
+      { key: 'marketers.view', label: 'عرض المسوّقين وحجوزاتهم وعمولاتهم، والرد على طلبات الحجز المؤقت (تثبيت المقاعد 15 دقيقة أو الاعتذار)' },
+      { key: 'marketers.manage', label: 'إضافة المسوّقين وتعديلهم وإيقافهم وإنشاء حساباتهم، وتعديل شرائح العمولة' },
+      { key: 'marketers.request', label: 'المسوّق: طلب حجز مؤقت للمقاعد من برنامج الكاشير وعرض حجوزاته وعمولته' },
+    ],
+  },
+  {
     title: 'المحادثات',
     items: [
       { key: 'chat.view', label: 'عرض محادثات العملاء ومن يستخدم التطبيق الآن' },
@@ -258,13 +267,20 @@ export const PERMISSION_GROUPS = [
       { key: 'crew.housing', label: 'تسكين مسافري رحلاته في الغرف من التطبيق' },
     ],
   },
+  {
+    title: 'اللاسلكي',
+    items: [
+      { key: 'radio.use', label: 'استخدام اللاسلكي في تطبيق الفريق (قنوات الطوارئ والقنوات المتاحة لجميع مستخدميه)' },
+      { key: 'radio.manage', label: 'إدارة قنوات اللاسلكي وأعضائها ودعواتها، وسماع كل القنوات وسجلها والتحدث فيها' },
+    ],
+  },
 ] as const;
 
 export type Permission = (typeof PERMISSION_GROUPS)[number]['items'][number]['key'];
 
 /** What the default supervisor and driver ranks hold in the crew app, given to any employee marked as one. */
-export const SUPERVISOR_CREW_PERMISSIONS: Permission[] = ['crew.trips', 'crew.manifest', 'crew.board', 'crew.track', 'crew.status', 'crew.notify', 'crew.custody', 'crew.housing'];
-export const DRIVER_CREW_PERMISSIONS: Permission[] = ['crew.trips', 'crew.manifest', 'crew.board', 'crew.track', 'crew.status', 'crew.custody'];
+export const SUPERVISOR_CREW_PERMISSIONS: Permission[] = ['crew.trips', 'crew.manifest', 'crew.board', 'crew.track', 'crew.status', 'crew.notify', 'crew.custody', 'crew.housing', 'radio.use'];
+export const DRIVER_CREW_PERMISSIONS: Permission[] = ['crew.trips', 'crew.manifest', 'crew.board', 'crew.track', 'crew.status', 'crew.custody', 'radio.use'];
 
 export const ALL_PERMISSIONS =PERMISSION_GROUPS.flatMap((group) => group.items.map((item) => item.key)) as Permission[];
 

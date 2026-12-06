@@ -23,7 +23,11 @@ export type BookingEventAction =
   | 'TICKET_CANCELLED'
   | 'REFUND_EXECUTED'
   | 'REFUND_MOVED_TO_WALLET'
-  | 'COMPENSATED';
+  | 'COMPENSATED'
+  /** On an edited booking's new version: what it replaced. */
+  | 'BOOKING_EDITED'
+  /** On the old version of an edited booking: the booking that replaced it. */
+  | 'REBOOKED';
 
 export interface BookingEventEntry {
   bookingId: string;

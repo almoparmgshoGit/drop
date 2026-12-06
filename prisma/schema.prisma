@@ -406,6 +406,13 @@ model User {
   rank                   Rank?                 @relation(fields: [rankId], references: [id], onDelete: Restrict)
   branchId               String?
   branch                 Branch?               @relation("BranchEmployees", fields: [branchId], references: [id], onDelete: Restrict)
+  radioMemberships       RadioChannelMember[]  @relation("RadioMember")
+  /// The marketer who brought this customer: set by their first counter booking made with a marketer's code, never changed after.
+  attributedMarketerId   String?
+  attributedMarketer     Marketer?             @relation("MarketerCustomers", fields: [attributedMarketerId], references: [id], onDelete: SetNull)
+  /// The marketer this sign-in belongs to, for a marketer's own account in the cashier program.
+  marketerProfile        Marketer?             @relation("MarketerAccount")
+  marketerHoldRequests   MarketerHoldRequest[] @relation("MarketerHoldRequester")
   managedBranches        Branch[]              @relation("BranchManager")
   /// Permissions this employee holds beyond their rank.
   extraPermissions       String[]              @default([])
@@ -510,6 +517,7 @@ model User {
   @@index([phone])
   @@index([rankId])
   @@index([branchId])
+  @@index([attributedMarketerId])
 }
 
 model JobType {
@@ -756,6 +764,7 @@ model Trip {
   staffPenalties             StaffPenalty[]
   waitlistEntries            WaitlistEntry[]
   ratings                    TripRating[]
+  marketerHoldRequests       MarketerHoldRequest[]
 
   @@index([origin, destination, departureTime])
   @@index([seriesId])
@@ -1333,6 +1342,10 @@ model Booking {
   /// The employee who registered it at a branch.
   createdById           String?
   createdByName         String?
+  /// The marketer whose code was typed at the counter, and the code as printed on the invoice.
+  marketerId            String?
+  marketer              Marketer?            @relation(fields: [marketerId], references: [id], onDelete: SetNull)
+  marketerCode          String?
   subtotal              Decimal              @default(0) @db.Decimal(10, 2)
   discountAmount        Decimal              @default(0) @db.Decimal(10, 2)
   walletAmount          Decimal              @default(0) @db.Decimal(10, 2)
@@ -1414,6 +1427,7 @@ model Booking {
   @@index([stayHotelId])
   @@index([createdById])
   @@index([cancelReviewedById])
+  @@index([marketerId])
   @@index([customPackageId])
   @@index([packageId])
   @@index([bannerId])
@@ -2168,6 +2182,7 @@ model Branch {
   createdAt            DateTime              @default(now())
   updatedAt            DateTime              @updatedAt
   users                User[]                @relation("BranchEmployees")
+  radioChannels        RadioChannel[]
   sessions             CashSession[]
   custodies            Custody[]
   bookings             Booking[]
@@ -2181,6 +2196,7 @@ model Branch {
   fixedExpensePayments FixedExpensePayment[]
   financeVouchers      FinanceVoucher[]
   companyInvoices      CompanyInvoice[]
+  marketers            Marketer[]
 
   @@index([managerId])
 }
@@ -2263,6 +2279,8 @@ model CashMovement {
   employeeId       String?
   /// The fixed-expense payment (rent, bills) this cash paid or put back.
   fixedPaymentId   String?
+  /// The general (office or trip) expense this cash was paid out for, or put back on its voiding.
+  generalExpenseId String?
   /// The remittance this cash left with or came back from.
   remittanceId     String?
   /// The cashier box a float went out to, or whose closing cash came back in.
@@ -2279,6 +2297,7 @@ model CashMovement {
   @@index([stayBookingId])
   @@index([advanceId])
   @@index([voucherId])
+  @@index([generalExpenseId])
 }
 
 /// Cash handed to an employee from a drawer. Names are copied in, so the record survives later account edits.
@@ -4577,4 +4596,157 @@ model StatementIssue {
   issuedByName String?
 
   @@unique([kind, partyId, from, to, scope])
+}
+
+/// A walkie-talkie channel of the team app (push-to-talk, live over LiveKit). Trips need no row: the crew of a running
+/// trip share a channel of its own (room trip-<tripId>).
+model RadioChannel {
+  id          String           @id @default(uuid())
+  name        String
+  description String?
+  /// GENERAL, or EMERGENCY: heard and talked on by every employee who uses the radio.
+  kind        RadioChannelKind @default(GENERAL)
+  /// Only those who manage the radio, plus the employees added or invited to it.
+  adminOnly   Boolean          @default(false)
+  /// Who hears it: any employee holding one of these permissions. Empty: every employee holding radio.use.
+  permissions String[]         @default([])
+  /// Limits the channel to the employees of one branch (members added by name hear it wherever they work).
+  branchId    String?
+  branch      Branch?          @relation(fields: [branchId], references: [id], onDelete: SetNull)
+  /// Listen only: only those who manage the radio, and members allowed to talk, may talk.
+  listenOnly  Boolean          @default(false)
+  isActive    Boolean          @default(true)
+  sortOrder   Int              @default(0)
+  createdById String?
+  createdAt   DateTime         @default(now())
+  updatedAt   DateTime         @updatedAt
+
+  members RadioChannelMember[]
+
+  @@index([isActive, sortOrder])
+}
+
+enum RadioChannelKind {
+  GENERAL
+  EMERGENCY
+}
+
+/// An employee given a channel by name, even without its permissions: added (ACTIVE at once) or invited (INVITED until they accept).
+model RadioChannelMember {
+  id          String            @id @default(uuid())
+  channelId   String
+  channel     RadioChannel      @relation(fields: [channelId], references: [id], onDelete: Cascade)
+  userId      String
+  user        User              @relation("RadioMember", fields: [userId], references: [id], onDelete: Cascade)
+  status      RadioMemberStatus @default(ACTIVE)
+  canTalk     Boolean           @default(true)
+  addedById   String?
+  createdAt   DateTime          @default(now())
+  respondedAt DateTime?
+
+  @@unique([channelId, userId])
+  @@index([userId, status])
+}
+
+enum RadioMemberStatus {
+  INVITED
+  ACTIVE
+}
+
+/// One push-to-talk transmission, recorded by the server's listener for the channel's log (kept for a number of days).
+model RadioTransmission {
+  id          String   @id @default(uuid())
+  /// The LiveKit room: ch-<channelId> or trip-<tripId>.
+  room        String
+  channelId   String?
+  tripId      String?
+  speakerId   String
+  speakerName String
+  startedAt   DateTime
+  durationMs  Int
+  createdAt   DateTime @default(now())
+
+  audio RadioTransmissionAudio?
+
+  @@index([room, startedAt])
+  @@index([createdAt])
+}
+
+/// The recording itself (16 kHz mono WAV), apart so that listing the log never reads it.
+model RadioTransmissionAudio {
+  transmissionId String            @id
+  transmission   RadioTransmission @relation(fields: [transmissionId], references: [id], onDelete: Cascade)
+  mimeType       String
+  size           Int
+  data           Bytes
+}
+
+enum MarketerStatus {
+  ACTIVE
+  SUSPENDED
+}
+
+/// An outside person who brings customers to the counter and earns a fixed commission per transport seat; not an employee.
+model Marketer {
+  id           String                @id @default(uuid())
+  /// Typed at the counter and printed on the invoice, e.g. DRB-NAS. Always upper case.
+  code         String                @unique
+  name         String
+  phone        String
+  branchId     String?
+  branch       Branch?               @relation(fields: [branchId], references: [id], onDelete: SetNull)
+  status       MarketerStatus        @default(ACTIVE)
+  notes        String?
+  /// Their own sign-in to the cashier program, holding only marketers.request.
+  userId       String?               @unique
+  user         User?                 @relation("MarketerAccount", fields: [userId], references: [id], onDelete: SetNull)
+  createdById  String?
+  createdAt    DateTime              @default(now())
+  updatedAt    DateTime              @updatedAt
+  bookings     Booking[]
+  customers    User[]                @relation("MarketerCustomers")
+  holdRequests MarketerHoldRequest[]
+
+  @@index([branchId])
+  @@index([phone])
+}
+
+enum MarketerHoldStatus {
+  PENDING
+  HELD
+  DECLINED
+  BOOKED
+  CANCELLED
+}
+
+/// A marketer asking the counter to keep seats for their customer. Approving holds real seats (Seat.heldUntil) for 15 minutes.
+model MarketerHoldRequest {
+  id             String             @id @default(uuid())
+  marketerId     String
+  marketer       Marketer           @relation(fields: [marketerId], references: [id], onDelete: Cascade)
+  requestedById  String
+  requestedBy    User               @relation("MarketerHoldRequester", fields: [requestedById], references: [id], onDelete: Cascade)
+  tripId         String
+  trip           Trip               @relation(fields: [tripId], references: [id], onDelete: Cascade)
+  seatCount      Int
+  category       BookingCategory    @default(FAMILY)
+  customerName   String?
+  customerPhone  String?
+  note           String?
+  status         MarketerHoldStatus @default(PENDING)
+  /// The seats held on approval; may be fewer than asked when the trip had fewer free.
+  seats          String[]           @default([])
+  heldUntil      DateTime?
+  decidedById    String?
+  decidedByName  String?
+  decidedAt      DateTime?
+  declineReason  String?
+  /// The first leg of the booking that completed the hold.
+  bookingId      String?
+  createdAt      DateTime           @default(now())
+  updatedAt      DateTime           @updatedAt
+
+  @@index([status, createdAt])
+  @@index([marketerId, createdAt])
+  @@index([tripId])
 }

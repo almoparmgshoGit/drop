@@ -30,7 +30,7 @@ export const MOVEMENT_LABELS: Record<CashMovementType, string> = {
   ADVANCE_ISSUE: 'سلفة موظف',
   ADVANCE_REPAYMENT: 'سداد سلفة',
   SALARY_PAYMENT: 'صرف راتب أو مستحقات',
-  EXPENSE_PAYMENT: 'سداد مصروف ثابت',
+  EXPENSE_PAYMENT: 'صرف مصروف (ثابت أو تشغيلي)',
   EXPENSE_REVERSAL: 'إلغاء سداد مصروف',
   REMITTANCE_OUT: 'توريد للمالك أو البنك',
   REMITTANCE_RETURN: 'إرجاع توريد ملغى',

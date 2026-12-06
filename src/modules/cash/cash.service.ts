@@ -811,6 +811,29 @@ export class CashService {
     return drawer;
   }
 
+  /**
+   * The box a cash general expense leaves, under the branch lock: the recorder's own cashier box, else the main box when
+   * they run it. Null when they hold no box (an accountant recording it after the fact): nothing moves then.
+   */
+  async generalExpenseDrawer(tx: Db, actor: CashActor, branchId: string) {
+    const branch = await this.lockBranch(tx, branchId);
+    const own = await tx.cashSession.findFirst({ where: { holderId: actor.userId, kind: 'CASHIER', status: 'OPEN' } });
+    if (!own && !this.managesBranch(actor, branch)) return null;
+    if (!own && !(await tx.cashSession.findFirst({ where: { branchId, kind: 'MAIN', status: 'OPEN' }, select: { id: true } }))) return null;
+    const drawer = await this.drawerFor(tx, actor, branch);
+    return { branch, drawer };
+  }
+
+  /** Cash out of (or back into) a box for a general expense. Cash out cannot exceed what the box should hold. */
+  async generalExpenseMovement(tx: Db, actor: CashActor, drawer: CashSession, branchName: string, type: 'EXPENSE_PAYMENT' | 'EXPENSE_REVERSAL', amount: number, generalExpenseId: string) {
+    if (type === 'EXPENSE_PAYMENT') {
+      const { expected } = await this.balanceOf(tx, drawer);
+      if (toHalalas(amount) > expected) throw new ConflictException(`المبلغ أكبر من الرصيد المتوقع في الصندوق (${formatSar(toSar(expected))})`);
+    }
+    await tx.cashMovement.create({ data: { sessionId: drawer.id, type, amount, generalExpenseId, createdById: actor.userId, createdByName: actor.name ?? null } });
+    return { id: drawer.id, name: drawer.kind === 'CASHIER' ? `صندوق ${drawer.holderName ?? 'الكاشير'}` : `الصندوق الأساسي — ${branchName}` };
+  }
+
   /** Takes the branch's money lock inside a transaction, for writes that change what its drawers hold. */
   async lockBranchFor(tx: Db, branchId: string) {
     return this.lockBranch(tx, branchId);

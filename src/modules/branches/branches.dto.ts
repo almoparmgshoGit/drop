@@ -380,3 +380,25 @@ export class CreateJourneyDto extends JourneyQuoteDto {
   @MaxLength(80)
   idempotencyKey?: string;
 }
+
+/** An existing booking replaced by its edited version: the whole counter form again, with why and where any extra money goes. */
+export class RebookDto extends CreateJourneyDto {
+  @trimmed()
+  @IsString()
+  @IsNotEmpty({ message: 'اكتب سبب تعديل الحجز' })
+  @MaxLength(300, { message: 'سبب التعديل 300 حرف على الأكثر' })
+  reason: string;
+
+  /** When the edited booking costs less than was paid: the difference stays in the customer's wallet, or is handed back in cash now. */
+  @IsOptional()
+  @IsIn(['WALLET', 'CASH'])
+  excess?: 'WALLET' | 'CASH';
+}
+
+export class SeatMapQuery {
+  /** The booking being edited: its own seats show as free, since the edit gives them back. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(60)
+  freeFor?: string;
+}

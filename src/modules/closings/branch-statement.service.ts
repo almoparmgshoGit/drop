@@ -23,7 +23,7 @@ const MOVEMENTS: Partial<Record<CashMovementType, { label: string; sign: 1 | -1;
   ADVANCE_ISSUE: { label: 'سلفة موظف', sign: -1, group: 'advances' },
   ADVANCE_REPAYMENT: { label: 'سداد سلفة', sign: 1, group: 'advances' },
   SALARY_PAYMENT: { label: 'صرف راتب أو مستحقات', sign: -1, group: 'salaries' },
-  EXPENSE_PAYMENT: { label: 'سداد مصروف ثابت', sign: -1, group: 'expenses' },
+  EXPENSE_PAYMENT: { label: 'صرف مصروف (ثابت أو تشغيلي)', sign: -1, group: 'expenses' },
   EXPENSE_REVERSAL: { label: 'إلغاء سداد مصروف', sign: 1, group: 'expenses' },
   REMITTANCE_OUT: { label: 'توريد للمالك أو البنك', sign: -1, group: 'remitted' },
   REMITTANCE_RETURN: { label: 'إرجاع توريد ملغى', sign: 1, group: 'remitted' },

@@ -10,7 +10,8 @@ import { goOnlyBookings, returningBookingIds, reverseSeatsSummary } from '../../
 import { tripRatingSummaries } from '../../common/utils/trip-ratings.util';
 import { hotelBookingCost, paymentFigures } from '../../common/utils/payment.util';
 import { passengerWeights } from '../../common/utils/housing-price.util';
-import { tripInCity } from '../../common/utils/branch-city.util';
+import { cityTripWhere, servedCity, tripInCity } from '../../common/utils/branch-city.util';
+import { riyadhDate, riyadhDayRange } from '../../common/utils/time.util';
 import { boardingCities, isMultiCity, routeDestinations } from '../../common/utils/route.util';
 import { POINT_AREA_SELECT, bookingRoute, cityRank, returnRideRoute } from '../../common/utils/booking-route.util';
 import { allocate, toHalalas, toSar } from '../bookings/bookings.service';
@@ -54,6 +55,9 @@ const MANIFEST_BOOKING_SELECT = {
   stayHotel: { select: { name: true } },
   branchId: true,
   branch: { select: { name: true } },
+  // What is still owed on the booking, for the cashier's sheet; only shown to staff who may see collections.
+  payment: { select: { amount: true, walletAmount: true, status: true } },
+  collections: { select: { amount: true } },
   user: { select: { phone: true, ...PROFILE_ACCOUNT_SELECT } },
   passengers: {
     // A cancelled ticket's passenger is off the bus: no row, no seat, no count.
@@ -634,5 +638,60 @@ export class ManifestsService {
         net: toSar(income - busRental - hotelCost),
       },
     };
+  }
+
+  /**
+   * One Riyadh day's trips for the cashier's «جرد الرحلة» picker, limited to the employee's city as the trips list is: each
+   * with its seats, whether its journey's account is closed (a way back closes with its way there), and the custodies its
+   * crew took for it with what they spent and handed back.
+   */
+  async inventoryTrips(actor: ManifestActor, date?: string) {
+    const day = riyadhDayRange(date ?? riyadhDate(new Date()));
+    if (!day) throw new BadRequestException('التاريخ غير صحيح');
+    const city = await servedCity(this.prisma, actor);
+    const trips = await this.prisma.trip.findMany({
+      where: { AND: [city ? cityTripWhere(city) : {}, { departureTime: { gte: day.start, lt: day.end }, tripStatus: { not: 'DRAFT' } }] },
+      orderBy: { departureTime: 'asc' },
+      select: {
+        id: true,
+        tripCode: true,
+        origin: true,
+        destination: true,
+        departureTime: true,
+        tripStatus: true,
+        totalSeats: true,
+        financeClosedAt: true,
+        reverseOf: { select: { id: true, financeClosedAt: true } },
+        custodies: {
+          orderBy: { issuedAt: 'asc' },
+          select: {
+            number: true,
+            recipientName: true,
+            purpose: true,
+            amount: true,
+            status: true,
+            spentAmount: true,
+            returnedAmount: true,
+            expenses: { where: { voidedAt: null }, select: { amount: true } },
+          },
+        },
+      },
+    });
+    return trips.map(({ reverseOf, custodies, financeClosedAt, ...trip }) => ({
+      ...trip,
+      closedAt: reverseOf ? reverseOf.financeClosedAt : financeClosedAt,
+      /** The journey's account is kept, and closed, on its way there. */
+      accountTripId: reverseOf?.id ?? trip.id,
+      custodies: custodies.map((row) => ({
+        number: row.number,
+        recipientName: row.recipientName,
+        purpose: row.purpose,
+        status: row.status,
+        amount: Number(row.amount),
+        // An open custody has spent what its recorded expenses add up to so far.
+        spent: row.status === 'SETTLED' ? Number(row.spentAmount ?? 0) : toSar(row.expenses.reduce((sum, expense) => sum + toHalalas(expense.amount), 0)),
+        returned: row.status === 'SETTLED' ? Number(row.returnedAmount ?? 0) : null,
+      })),
+    }));
   }
 }

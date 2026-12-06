@@ -461,6 +461,104 @@ sudo systemctl daemon-reload
 
 الملف `.github/workflows/ci.yml` بيشغّل مع كل push وpull request: تثبيت المكتبات، الـ migrations على PostgreSQL مؤقت، فحص الأنواع، البناء، واختبارات e2e. مش محتاج أي secrets: القاعدة بتتعمل جوه GitHub وبتتمسح بعدها، والأسرار التجريبية موجودة في `test/setup-env.ts`. النتيجة بتظهر في تبويب **Actions** في الريبو. لو حابب تمنع الدمج لو فشلت: Settings ← Branches ← Branch protection ← Require status checks ← اختار `test`.
 
+## 16. اللاسلكي (خادم الصوت LiveKit)
+
+اللاسلكي في تطبيق الفريق بيبث الصوت مباشر عن طريق LiveKit: برنامج واحد مفتوح المصدر بيتثبت على نفس السيرفر من غير Docker. الباك إند هو اللي بيقرر مين يسمع ومين يتكلم في كل قناة، وبيدي التطبيق تصريح مؤقت للقناة دي بس. ومن غير الخطوات دي القنوات بتتدار من اللوحة عادي، لكن محدش يقدر يتصل بيها.
+
+1. **دومين فرعي:** اعمل سجل A باسم `radio` (مثلًا `radio.durobalhijrah.tech`) بيشاور على IP السيرفر.
+
+2. **التثبيت والمفاتيح:**
+
+```bash
+curl -sSL https://get.livekit.io | bash
+livekit-server generate-keys
+```
+
+الأمر التاني بيطبع `API Key` و`API Secret`. احفظهم، هتحتاجهم في الخطوتين 3 و6.
+
+3. **ملف الإعدادات** (حط المفتاح والسر مكان `KEY_HERE` و`SECRET_HERE`):
+
+```bash
+sudo mkdir -p /etc/livekit
+sudo tee /etc/livekit/livekit.yaml >/dev/null <<'EOF'
+port: 7880
+rtc:
+  tcp_port: 7881
+  port_range_start: 50000
+  port_range_end: 60000
+  use_external_ip: true
+turn:
+  enabled: true
+  udp_port: 3478
+keys:
+  KEY_HERE: SECRET_HERE
+logging:
+  level: info
+EOF
+sudo chmod 600 /etc/livekit/livekit.yaml
+```
+
+4. **تشغيله كخدمة:**
+
+```bash
+sudo tee /etc/systemd/system/livekit.service >/dev/null <<'EOF'
+[Unit]
+Description=LiveKit (radio)
+After=network.target
+
+[Service]
+ExecStart=/usr/local/bin/livekit-server --config /etc/livekit/livekit.yaml
+Restart=on-failure
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
+EOF
+sudo systemctl daemon-reload && sudo systemctl enable --now livekit
+```
+
+5. **الجدار الناري و Nginx.** المنفذ 7880 بيفضل مقفول من بره، وNginx بيوصله بـ HTTPS. المنافذ دي هي اللي الصوت نفسه بيعدي منها:
+
+```bash
+sudo ufw allow 7881/tcp
+sudo ufw allow 3478/udp
+sudo ufw allow 50000:60000/udp
+
+sudo tee /etc/nginx/sites-available/durob-radio >/dev/null <<'EOF'
+server {
+    listen 80;
+    server_name RADIO_DOMAIN_HERE;
+
+    location / {
+        proxy_pass http://127.0.0.1:7880;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_set_header Host $host;
+        proxy_read_timeout 3600s;
+    }
+}
+EOF
+RADIO_DOMAIN=radio.durobalhijrah.tech
+sudo sed -i "s/RADIO_DOMAIN_HERE/$RADIO_DOMAIN/" /etc/nginx/sites-available/durob-radio
+sudo ln -sf /etc/nginx/sites-available/durob-radio /etc/nginx/sites-enabled/durob-radio
+sudo nginx -t && sudo systemctl reload nginx
+sudo certbot --nginx -d "$RADIO_DOMAIN" --redirect -m "$CERT_EMAIL" --agree-tos -n
+```
+
+6. **ربط الباك إند:** زوّد السطور دي في `.env` بتاع الباك إند وبعدين `sudo systemctl restart durob-api`:
+
+```
+LIVEKIT_URL=wss://radio.durobalhijrah.tech
+LIVEKIT_HOST=http://127.0.0.1:7880
+LIVEKIT_API_KEY=KEY_HERE
+LIVEKIT_API_SECRET=SECRET_HERE
+```
+
+**السجل:** الباك إند بيدخل كل قناة شغالة كمستمع مخفي، وبيسجل كل رسالة (مين اتكلم وإمتى وقد إيه) ومعاها الصوت عشان يتسمع تاني. التسجيلات بتتمسح بعد 14 يوم (`RADIO_RETENTION_DAYS`). ولو عايز تحفظ مين اتكلم وإمتى بس من غير الصوت، حط `RADIO_RECORDING=false`. المستمع ده بيشتغل جوه الباك إند نفسه، فلازم يفضل الباك إند **نسخة واحدة** زي ما هو في الخدمة فوق.
+
+**التأكد:** `sudo systemctl status livekit`، وبعدها افتح اللاسلكي من التطبيق أو من صفحة «اللاسلكي» في اللوحة واتكلم في أي قناة.
+
 ## تحديث السيرفر بعد أي تعديل
 
 ```bash

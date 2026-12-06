@@ -59,7 +59,7 @@ const LIST_INCLUDE = {
   // Lists, searches and exports show who travels: a cancelled ticket stays only on the booking's own page.
   passengers: { where: LIVE_PASSENGER, orderBy: { position: 'asc' }, select: { id: true, fullName: true, phone: true, nationalId: true, gender: true, nationality: true, seatNumber: true, hotelRoom: { select: { number: true, type: true, hotelBooking: { select: { hotel: { select: { id: true, name: true } } } } } }, ticket: TICKET_SELECT } },
   payment: true,
-  collections: { select: { amount: true } },
+  collections: { orderBy: { createdAt: 'asc' }, select: { amount: true, createdByName: true } },
   user: { select: { id: true, name: true, phone: true } },
 } satisfies Prisma.BookingInclude;
 
@@ -416,7 +416,7 @@ export class BookingsAdminService {
             drivers: { where: { isPrimary: true }, select: { user: { select: { name: true } } } },
           },
         },
-        passengers: { select: { id: true, fullName: true, phone: true, nationalId: true, notes: true, roomNote: true, seatNumber: true, cancelled: true, hotelRoom: { select: { number: true, type: true, hotelBooking: { select: { hotel: { select: { id: true, name: true } } } } } }, ticket: TICKET_SELECT } },
+        passengers: { select: { id: true, fullName: true, phone: true, nationalId: true, gender: true, nationality: true, notes: true, roomNote: true, seatNumber: true, cancelled: true, hotelRoom: { select: { number: true, type: true, hotelBooking: { select: { hotel: { select: { id: true, name: true } } } } } }, ticket: TICKET_SELECT } },
         payment: true,
         paymentTransactions: { where: { type: 'REFUND' }, orderBy: { number: 'asc' } },
         collections: { orderBy: { createdAt: 'asc' }, select: { id: true, method: true, amount: true, reference: true, createdByName: true, createdAt: true } },
@@ -425,6 +425,8 @@ export class BookingsAdminService {
         events: { orderBy: { createdAt: 'asc' } },
         branch: { select: { id: true, name: true } },
         stayHotel: { select: { id: true, name: true, city: true } },
+        // The invoice number the cashier's payments card shows beside each payment.
+        invoice: { select: { number: true, tripCode: true } },
       },
     });
     if (!booking) throw new NotFoundException('Booking not found');
@@ -439,6 +441,7 @@ export class BookingsAdminService {
     return {
       ...withRoute(booking),
       cancelReviewerName: cancelReviewer?.name ?? null,
+      invoiceNumber: booking.invoice ? invoiceNumber(booking.invoice.tripCode, booking.invoice.number) : null,
       passengers: [...booking.passengers].sort((a, b) => compareSeats(a.seatNumber, b.seatNumber)),
       customerBookings,
     };

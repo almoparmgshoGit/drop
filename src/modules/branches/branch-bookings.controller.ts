@@ -2,7 +2,7 @@ import { Body, Controller, Get, Param, Post, Query, Req } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { RequirePermission } from '../../common/decorators/auth.decorators';
 import { BranchBookingsService } from './branch-bookings.service';
-import { BranchQuery, CreateJourneyDto, CustomerLookupQuery, JourneyQuoteDto, TripSearchQuery } from './branches.dto';
+import { BranchQuery, CreateJourneyDto, CustomerLookupQuery, JourneyQuoteDto, RebookDto, SeatMapQuery, TripSearchQuery } from './branches.dto';
 
 @ApiTags('Branch bookings')
 @Controller('branch-bookings')
@@ -34,8 +34,8 @@ export class BranchBookingsController {
   @Get('trips/:id/seats')
   @RequirePermission('bookings.create')
   @ApiOperation({ summary: 'Seat map of a trip open for sale at branches' })
-  seats(@Param('id') id: string) {
-    return this.bookings.seatMap(id);
+  seats(@Param('id') id: string, @Query() query: SeatMapQuery) {
+    return this.bookings.seatMap(id, query.freeFor);
   }
 
   @Get('hotels')
@@ -64,6 +64,20 @@ export class BranchBookingsController {
   @ApiOperation({ summary: 'Price a journey; the screen only shows this result' })
   quote(@Body() dto: JourneyQuoteDto) {
     return this.bookings.quote(dto);
+  }
+
+  @Get('edit/:bookingId')
+  @RequirePermission('bookings.rebook')
+  @ApiOperation({ summary: 'An existing booking as the counter form opens it for editing, with what was paid on it' })
+  editSource(@Req() req, @Param('bookingId') bookingId: string) {
+    return this.bookings.editSource(req.user, bookingId);
+  }
+
+  @Post('edit/:bookingId')
+  @RequirePermission('bookings.rebook')
+  @ApiOperation({ summary: 'Replace a booking with its edited version: the old one is cancelled and what was paid carries over' })
+  rebook(@Req() req, @Param('bookingId') bookingId: string, @Body() dto: RebookDto) {
+    return this.bookings.rebook(req.user, bookingId, dto);
   }
 
   @Post()

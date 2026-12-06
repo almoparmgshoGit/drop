@@ -5,11 +5,12 @@ import { PrismaService } from '../../common/services/prisma.service';
 import { vatInside } from '../../common/utils/invoice.util';
 import { halalas } from '../../common/utils/payment.util';
 import { riyadhDate, riyadhDayRange } from '../../common/utils/time.util';
-import { readInvoiceFiles, UploadedInvoice } from '../cash/cash.service';
+import { CashActor, CashService, readInvoiceFiles, UploadedInvoice } from '../cash/cash.service';
 import { CreateGeneralExpenseDto, GeneralExpensesQuery } from './closings.dto';
 import { assertPeriodOpen } from './period-lock';
 
 const PAGE_SIZE = 50;
+const TX_OPTIONS = { maxWait: 10_000, timeout: 30_000 };
 const sar = (value: number) => Math.round(value) / 100;
 
 export const EXPENSE_CATEGORY_LABELS: Record<GeneralExpenseCategory, string> = {
@@ -31,6 +32,7 @@ export class GeneralExpensesService {
   constructor(
     private prisma: PrismaService,
     private ledger: InvoiceLedgerService,
+    private cash: CashService,
   ) {}
 
   async list(query: GeneralExpensesQuery) {
@@ -58,6 +60,12 @@ export class GeneralExpensesService {
       this.prisma.branch.findMany({ select: { id: true, name: true, isActive: true }, orderBy: { name: 'asc' } }),
       this.tripOptions(),
     ]);
+    // The box each cash expense left, as its drawer log names it.
+    const paidFrom = await this.prisma.cashMovement.findMany({
+      where: { generalExpenseId: { in: rows.map((row) => row.id) }, type: 'EXPENSE_PAYMENT' },
+      select: { generalExpenseId: true, session: { select: { kind: true, holderName: true } } },
+    });
+    const drawerOf = new Map(paidFrom.map((m) => [m.generalExpenseId, m.session.kind === 'CASHIER' ? `صندوق ${m.session.holderName ?? 'الكاشير'}` : 'الصندوق الأساسي']));
     const totalOf = (match: (category: GeneralExpenseCategory) => boolean) =>
       sar(groups.filter((group) => match(group.category)).reduce((sum, group) => sum + halalas(group._sum.amount ?? 0), 0));
     return {
@@ -96,6 +104,7 @@ export class GeneralExpensesService {
         notes: row.notes,
         spentOn: row.spentOn.toISOString().slice(0, 10),
         createdByName: row.createdByName,
+        drawer: drawerOf.get(row.id) ?? null,
         createdAt: row.createdAt,
         voidedAt: row.voidedAt,
         voidedByName: row.voidedByName,
@@ -105,7 +114,7 @@ export class GeneralExpensesService {
     };
   }
 
-  async create(actor: { userId: string; name?: string | null }, dto: CreateGeneralExpenseDto, files: UploadedInvoice[] = []) {
+  async create(actor: CashActor, dto: CreateGeneralExpenseDto, files: UploadedInvoice[] = []) {
     const idempotencyKey = `${actor.userId}:${dto.idempotencyKey}`;
     const repeated = await this.prisma.generalExpense.findUnique({ where: { idempotencyKey } });
     if (repeated) return repeated;
@@ -129,26 +138,40 @@ export class GeneralExpensesService {
     const vatRate = await this.ledger.vatRate(this.prisma);
     const vat = dto.hasTaxInvoice ? vatInside(halalas(dto.amount), vatRate) : 0;
 
+    // Cash paid by someone holding a box leaves that box, so the drawer's count follows the money.
+    // A cashier's open box names the branch when none was chosen.
+    let branchId = dto.branchId ?? null;
+    if (dto.method === 'CASH' && !branchId) {
+      const own = await this.prisma.cashSession.findFirst({ where: { holderId: actor.userId, kind: 'CASHIER', status: 'OPEN' }, select: { branchId: true } });
+      branchId = own?.branchId ?? null;
+    }
+
     try {
-      return await this.prisma.generalExpense.create({
-        data: {
-          category: dto.category,
-          branchId: dto.branchId ?? null,
-          tripId: dto.tripId ?? null,
-          amount: dto.amount,
-          vat: vat / 100,
-          hasTaxInvoice: dto.hasTaxInvoice,
-          method: dto.method,
-          supplierName: dto.supplierName || null,
-          description: dto.description,
-          notes: dto.notes || null,
-          spentOn: new Date(`${dto.spentOn}T00:00:00Z`),
-          idempotencyKey,
-          createdById: actor.userId,
-          createdByName: actor.name ?? null,
-          ...(invoices.length && { attachments: { create: invoices } }),
-        },
-      });
+      return await this.prisma.$transaction(async (tx) => {
+        const box = dto.method === 'CASH' && branchId ? await this.cash.generalExpenseDrawer(tx, actor, branchId) : null;
+        if (box && dto.spentOn !== riyadhDate(new Date())) throw new BadRequestException('المصروف النقدي من الصندوق يُسجَّل بتاريخ اليوم');
+        const expense = await tx.generalExpense.create({
+          data: {
+            category: dto.category,
+            branchId,
+            tripId: dto.tripId ?? null,
+            amount: dto.amount,
+            vat: vat / 100,
+            hasTaxInvoice: dto.hasTaxInvoice,
+            method: dto.method,
+            supplierName: dto.supplierName || null,
+            description: dto.description,
+            notes: dto.notes || null,
+            spentOn: new Date(`${dto.spentOn}T00:00:00Z`),
+            idempotencyKey,
+            createdById: actor.userId,
+            createdByName: actor.name ?? null,
+            ...(invoices.length && { attachments: { create: invoices } }),
+          },
+          });
+        const drawer = box ? await this.cash.generalExpenseMovement(tx, actor, box.drawer, box.branch.name, 'EXPENSE_PAYMENT', dto.amount, expense.id) : null;
+        return { ...expense, drawer: drawer?.name ?? null };
+      }, TX_OPTIONS);
     } catch (err) {
       // Two identical submits raced; the winner's expense is the answer to both.
       if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
@@ -159,17 +182,34 @@ export class GeneralExpensesService {
     }
   }
 
-  async void(actor: { name?: string | null }, id: string, reason: string) {
-    const expense = await this.prisma.generalExpense.findUnique({ where: { id }, select: { spentOn: true, voidedAt: true } });
+  async void(actor: CashActor, id: string, reason: string) {
+    const expense = await this.prisma.generalExpense.findUnique({ where: { id }, select: { spentOn: true, voidedAt: true, amount: true } });
     if (!expense) throw new NotFoundException('هذا المصروف غير موجود');
     if (expense.voidedAt) throw new ConflictException('هذا المصروف ملغى مسبقًا');
     await this.assertPeriodOpen(expense.spentOn.toISOString().slice(0, 10));
-    const voided = await this.prisma.generalExpense.updateMany({
-      where: { id, voidedAt: null },
-      data: { voidedAt: new Date(), voidedByName: actor.name ?? null, voidReason: reason },
-    });
-    if (voided.count === 0) throw new ConflictException('هذا المصروف ملغى مسبقًا');
-    return { success: true };
+    return this.prisma.$transaction(async (tx) => {
+      const voided = await tx.generalExpense.updateMany({
+        where: { id, voidedAt: null },
+        data: { voidedAt: new Date(), voidedByName: actor.name ?? null, voidReason: reason },
+      });
+      if (voided.count === 0) throw new ConflictException('هذا المصروف ملغى مسبقًا');
+      // Cash that left a box goes back by a reversing entry: into the same box while it is still open today, else the voider's own box.
+      const paid = await tx.cashMovement.findFirst({ where: { generalExpenseId: id, type: 'EXPENSE_PAYMENT' }, include: { session: true } });
+      if (!paid) return { success: true, drawer: null };
+      const today = riyadhDate(new Date());
+      const same = paid.session.status === 'OPEN' && paid.session.businessDate.toISOString().slice(0, 10) === today;
+      let box: { drawer: typeof paid.session; branchName: string } | null = null;
+      if (same) {
+        const branch = await this.cash.lockBranchFor(tx, paid.session.branchId);
+        box = { drawer: paid.session, branchName: branch.name };
+      } else {
+        const mine = await this.cash.generalExpenseDrawer(tx, actor, paid.session.branchId);
+        if (mine) box = { drawer: mine.drawer, branchName: mine.branch.name };
+      }
+      if (!box) throw new ConflictException('المبلغ خرج من صندوق مغلق الآن، افتح صندوقك اليوم في نفس الفرع ليرجع المبلغ إليه ثم ألغِ المصروف');
+      const drawer = await this.cash.generalExpenseMovement(tx, actor, box.drawer, box.branchName, 'EXPENSE_REVERSAL', Number(expense.amount), id);
+      return { success: true, drawer: drawer.name };
+    }, TX_OPTIONS);
   }
 
   /** The trips an expense can be spent on: the recent ones, newest first. */

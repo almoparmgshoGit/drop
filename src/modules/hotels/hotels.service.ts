@@ -1654,6 +1654,52 @@ export class HotelsService {
     }, TX_OPTIONS);
   }
 
+  /**
+   * Customer bookings that bought a stay (نقل + سكن) on a trip still open, with travellers not yet in a room: the cashier's
+   * «تنتظر غرفة» list, across trips. Each is housed with assignBookingRoom.
+   */
+  async waitingRooms() {
+    const rows = await this.prisma.booking.findMany({
+      where: {
+        status: { in: HOUSED_STATUSES },
+        OR: [{ stayHotelId: { not: null } }, { serviceType: { in: ['WITH_HOTEL', 'WITH_HOTEL_VISITS'] } }],
+        trip: { tripStatus: { notIn: ['COMPLETED', 'CANCELLED'] }, departureTime: { gte: new Date(Date.now() - 14 * DAY_MS) } },
+        passengers: { some: { cancelled: false, hotelRoomId: null } },
+      },
+      orderBy: [{ trip: { departureTime: 'asc' } }, { createdAt: 'asc' }],
+      take: 200,
+      select: {
+        id: true,
+        bookingReference: true,
+        roomChoice: true,
+        stayNights: true,
+        stayCheckIn: true,
+        stayCheckOut: true,
+        stayHotel: { select: { id: true, name: true, city: true } },
+        user: { select: { name: true, phone: true } },
+        trip: { select: { id: true, tripCode: true, origin: true, destination: true, departureTime: true } },
+        passengers: {
+          where: { cancelled: false },
+          orderBy: { position: 'asc' },
+          select: { id: true, fullName: true, seatNumber: true, gender: true, hotelRoom: { select: { number: true, type: true } } },
+        },
+      },
+    });
+    return rows.map((row) => ({
+      id: row.id,
+      bookingReference: row.bookingReference,
+      roomChoice: row.roomChoice,
+      stayNights: row.stayNights,
+      stayCheckIn: row.stayCheckIn,
+      stayCheckOut: row.stayCheckOut,
+      stayHotel: row.stayHotel,
+      customer: row.user,
+      trip: row.trip,
+      waiting: row.passengers.filter((p) => !p.hotelRoom).length,
+      passengers: row.passengers.map((p) => ({ id: p.id, fullName: p.fullName, seatNumber: p.seatNumber, gender: p.gender, room: p.hotelRoom })),
+    }));
+  }
+
   /** Booking-table shortcut: works out the trip and passengers, and opens the hotel booking if needed. */
   async assignBookingRoom(actor: HotelActor, dto: AssignBookingRoomDto, ip?: string) {
     await this.prisma.$transaction(async (tx) => {

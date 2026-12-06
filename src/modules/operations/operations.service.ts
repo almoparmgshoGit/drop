@@ -67,7 +67,7 @@ const TRIP_SELECT = {
   executedAt: true,
   bus: { select: { id: true, plateNumber: true, model: true } },
   drivers: { orderBy: { isPrimary: 'desc' }, select: { isPrimary: true, user: { select: { id: true, name: true, phone: true } } } },
-  supervisors: { orderBy: { isPrimary: 'desc' }, select: { isPrimary: true, user: { select: { id: true, name: true, phone: true } } } },
+  supervisors: { orderBy: { isPrimary: 'desc' }, select: { isPrimary: true, readyConfirmedAt: true, user: { select: { id: true, name: true, phone: true } } } },
   currentBoardingPointId: true,
   boardingPoints: { select: { id: true, name: true, time: true, lat: true, lng: true } },
   location: { select: { lat: true, lng: true, speed: true, recordedAt: true, source: true } },
@@ -244,6 +244,8 @@ export class OperationsService {
       note,
       missing,
       readiness,
+      /** When the supervisor confirmed the crew ready in the team app: it informs the office and never blocks the trip. */
+      crewReadyAt: trip.supervisors.find((row) => row.readyConfirmedAt)?.readyConfirmedAt ?? null,
       delayMinutes: view.delayMinutes,
       /** Halalas still owed on the trip's own bookings. */
       unpaid: toSar(owed),

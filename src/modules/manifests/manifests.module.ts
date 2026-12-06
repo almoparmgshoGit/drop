@@ -1,6 +1,6 @@
-import { Body, Controller, Get, Module, Param, Post, Put, Req } from '@nestjs/common';
+import { Body, Controller, Get, Module, Param, Post, Put, Query, Req } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
-import { ArrayMaxSize, IsArray, IsObject, IsOptional, IsString, MaxLength } from 'class-validator';
+import { ArrayMaxSize, IsArray, IsObject, IsOptional, IsString, Matches, MaxLength } from 'class-validator';
 import { RequirePermission } from '../../common/decorators/auth.decorators';
 import { ManifestsService } from './manifests.service';
 
@@ -20,11 +20,26 @@ class SaveHousingSheetDto {
   passengerNotes?: Record<string, unknown>;
 }
 
+class InventoryTripsQuery {
+  /** A Riyadh day, YYYY-MM-DD; today when left out. */
+  @IsOptional()
+  @Matches(/^\d{4}-\d{2}-\d{2}$/, { message: 'التاريخ غير صحيح' })
+  date?: string;
+}
+
 @ApiTags('Manifests')
 @Controller('manifests')
 @ApiBearerAuth()
 class ManifestsController {
   constructor(private manifests: ManifestsService) {}
+
+  /** The cashier program's «جرد الرحلة» picker. Declared before ':tripId' so the word is not read as a trip id. */
+  @Get('inventory-trips')
+  @RequirePermission('manifests.inventory', 'trip_accounts.view')
+  @ApiOperation({ summary: "One day's trips for the trip inventory, with seats, account closing and crew custodies" })
+  inventoryTrips(@Req() req, @Query() query: InventoryTripsQuery) {
+    return this.manifests.inventoryTrips(req.user, query.date);
+  }
 
   @Get(':tripId')
   @RequirePermission('manifests.view')

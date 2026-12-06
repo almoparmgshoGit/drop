@@ -56,6 +56,7 @@ const VARIABLES = {
   boardingOpensTime: { label: 'وقت فتح الصعود', example: '19:30' },
   boardingClosesTime: { label: 'وقت إغلاق الصعود', example: '22:30' },
   senderName: { label: 'اسم المرسل', example: 'سالم المشرف' },
+  channelName: { label: 'اسم قناة اللاسلكي', example: 'غرفة العمليات' },
   remainingAmount: { label: 'المتبقي بعد الدفعة', example: '40 ر.س' },
   custodyNumber: { label: 'رقم العهدة', example: 'CU-031' },
   stopReason: { label: 'سبب توقف الرحلة', example: 'عطل في الحافلة' },
@@ -1131,6 +1132,32 @@ export const NOTIFICATION_CATALOG = {
     translations: {
       en: { title: 'Crew ready for trip {{tripCode}}', body: '{{senderName}} confirmed the crew of trip {{tripCode}} ({{origin}} → {{destination}}) is ready for its {{departureTime}} departure.' },
       ur: { title: 'سفر {{tripCode}} کا عملہ تیار ہے', body: '{{senderName}} نے سفر {{tripCode}} ({{origin}} ← {{destination}}) کے عملے کی تیاری کی تصدیق کر دی، روانگی {{departureTime}}۔' },
+    },
+  },
+  STAFF_RADIO_INVITE: {
+    audience: 'STAFF',
+    group: 'اللاسلكي',
+    label: 'دعوة لقناة لاسلكي',
+    trigger: 'عند دعوة موظف لقناة لاسلكي من لوحة التحكم (للموظف المدعو)',
+    title: 'دعوة لقناة {{channelName}}',
+    body: 'دعاك {{senderName}} للانضمام لقناة اللاسلكي «{{channelName}}». افتح اللاسلكي في تطبيق الفريق لقبول الدعوة.',
+    variables: ['channelName', 'senderName'],
+    translations: {
+      en: { title: 'Invitation to {{channelName}}', body: '{{senderName}} invited you to the radio channel "{{channelName}}". Open the radio in the team app to accept.' },
+      ur: { title: '{{channelName}} کی دعوت', body: '{{senderName}} نے آپ کو وائرلیس چینل «{{channelName}}» میں شامل ہونے کی دعوت دی۔ قبول کرنے کے لیے ٹیم ایپ میں وائرلیس کھولیں۔' },
+    },
+  },
+  STAFF_RADIO_ADDED: {
+    audience: 'STAFF',
+    group: 'اللاسلكي',
+    label: 'إضافة لقناة لاسلكي',
+    trigger: 'عند إضافة موظف لقناة لاسلكي من لوحة التحكم (للموظف المضاف)',
+    title: 'أُضفت لقناة {{channelName}}',
+    body: 'أضافك {{senderName}} لقناة اللاسلكي «{{channelName}}»، وتجدها الآن في اللاسلكي بتطبيق الفريق.',
+    variables: ['channelName', 'senderName'],
+    translations: {
+      en: { title: 'Added to {{channelName}}', body: '{{senderName}} added you to the radio channel "{{channelName}}". You will find it in the team app radio.' },
+      ur: { title: 'آپ کو {{channelName}} میں شامل کیا گیا', body: '{{senderName}} نے آپ کو وائرلیس چینل «{{channelName}}» میں شامل کیا، یہ اب ٹیم ایپ کے وائرلیس میں ہے۔' },
     },
   },
   CREW_SOS_ACKNOWLEDGED: {

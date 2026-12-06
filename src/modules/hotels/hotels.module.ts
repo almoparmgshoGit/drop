@@ -97,6 +97,13 @@ class HotelsController {
     return this.hotels.tripRooming(req.user, tripId);
   }
 
+  @Get('waiting-rooms')
+  @RequirePermission('hotels.book')
+  @ApiOperation({ summary: 'Customer bookings with a stay whose travellers have no room yet, on trips still open (cashier list)' })
+  waitingRooms() {
+    return this.hotels.waitingRooms();
+  }
+
   @Post('bookings')
   @RequirePermission('hotels.book')
   @ApiOperation({ summary: 'Book a hotel for a trip' })
