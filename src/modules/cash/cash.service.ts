@@ -240,11 +240,12 @@ export class CashService {
   }
 
   /** Who can receive a custody and which trips it can be charged to. */
-  async custodyOptions() {
+  /** With a branch, only that branch's employees are offered (the cashier program's issue form). */
+  async custodyOptions(branchId?: string) {
     const since = new Date(Date.now() - 60 * 24 * 60 * 60 * 1000);
     const [recipients, trips] = await Promise.all([
       this.prisma.user.findMany({
-        where: { role: { not: 'PASSENGER' }, NOT: { driverProfile: { is: { isActive: false } } } },
+        where: { role: { not: 'PASSENGER' }, NOT: { driverProfile: { is: { isActive: false } } }, ...(branchId && { branchId }) },
         select: { id: true, name: true, phone: true, rank: { select: { job: { select: { name: true } } } } },
         orderBy: { name: 'asc' },
         take: 500,
@@ -939,12 +940,21 @@ export class CashService {
   }
 
   /** Cash out of (or back into) a box for a general expense. Cash out cannot exceed what the box should hold. */
-  async generalExpenseMovement(tx: Db, actor: CashActor, drawer: CashSession, branchName: string, type: 'EXPENSE_PAYMENT' | 'EXPENSE_REVERSAL', amount: number, generalExpenseId: string) {
+  async generalExpenseMovement(
+    tx: Db,
+    actor: CashActor,
+    drawer: CashSession,
+    branchName: string,
+    type: 'EXPENSE_PAYMENT' | 'EXPENSE_REVERSAL',
+    amount: number,
+    link: string | { generalExpenseId?: string; tripAccountEntryId?: string },
+  ) {
     if (type === 'EXPENSE_PAYMENT') {
       const { expected } = await this.balanceOf(tx, drawer);
       if (toHalalas(amount) > expected) throw new ConflictException(`المبلغ أكبر من الرصيد المتوقع في الصندوق (${formatSar(toSar(expected))})`);
     }
-    await tx.cashMovement.create({ data: { sessionId: drawer.id, type, amount, generalExpenseId, createdById: actor.userId, createdByName: actor.name ?? null } });
+    const linked = typeof link === 'string' ? { generalExpenseId: link } : link;
+    await tx.cashMovement.create({ data: { sessionId: drawer.id, type, amount, ...linked, createdById: actor.userId, createdByName: actor.name ?? null } });
     return { id: drawer.id, name: drawer.kind === 'CASHIER' ? `صندوق ${drawer.holderName ?? 'الكاشير'}` : `الصندوق الأساسي — ${branchName}` };
   }
 

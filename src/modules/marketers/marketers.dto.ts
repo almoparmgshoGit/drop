@@ -1,6 +1,6 @@
 import { BookingCategory, CollectionMethod, MarketerCommissionType, MarketerKind, MarketerStatus } from '@prisma/client';
 import { Transform, Type } from 'class-transformer';
-import { ArrayMaxSize, ArrayMinSize, IsArray, IsIn, IsInt, IsNumber, IsOptional, IsString, Matches, Max, MaxLength, Min, MinLength, ValidateNested } from 'class-validator';
+import { ArrayMaxSize, ArrayMinSize, IsArray, IsBoolean, IsIn, IsInt, IsNumber, IsOptional, IsString, Matches, Max, MaxLength, Min, MinLength, ValidateNested } from 'class-validator';
 
 const trimmed = () => Transform(({ value }) => (typeof value === 'string' ? value.trim() : value));
 
@@ -23,11 +23,6 @@ export class MarketerDto {
   phone: string;
 
   @IsOptional()
-  @IsString()
-  @MaxLength(60)
-  branchId?: string | null;
-
-  @IsOptional()
   @trimmed()
   @IsString()
   @MaxLength(300)
@@ -46,12 +41,16 @@ export class MarketerDto {
   /** SAR per seat, or percent; empty uses the tiers (their own, else the global per-seat tiers). */
   @IsOptional() @Type(() => Number) @IsNumber({ maxDecimalPlaces: 2 }) @Min(0) @Max(10000) commissionValue?: number | null;
   @IsOptional() @IsArray() @ArrayMaxSize(12) @ValidateNested({ each: true }) @Type(() => CommissionTierDto) commissionTiers?: CommissionTierDto[] | null;
+  /** What the marketer may book themselves from the cashier program (unpaid; the branches collect). */
+  @IsOptional() @IsBoolean() bookTrips?: boolean;
+  @IsOptional() @IsBoolean() bookPackages?: boolean;
+  @IsOptional() @IsBoolean() bookVisits?: boolean;
+  @IsOptional() @IsBoolean() bookStays?: boolean;
 }
 
 export class UpdateMarketerDto {
   @IsOptional() @trimmed() @IsString() @MinLength(2) @MaxLength(100) name?: string;
   @IsOptional() @trimmed() @IsString() @MinLength(9) @MaxLength(20) phone?: string;
-  @IsOptional() @IsString() @MaxLength(60) branchId?: string | null;
   @IsOptional() @trimmed() @IsString() @MaxLength(300) notes?: string | null;
   @IsOptional() @IsIn(['ACTIVE', 'SUSPENDED']) status?: MarketerStatus;
   @IsOptional() @IsString() @MinLength(8, { message: 'كلمة المرور 8 خانات على الأقل' }) @MaxLength(100) password?: string;
@@ -59,6 +58,11 @@ export class UpdateMarketerDto {
   @IsOptional() @IsIn(['PER_SEAT', 'PERCENT']) commissionType?: MarketerCommissionType;
   @IsOptional() @Type(() => Number) @IsNumber({ maxDecimalPlaces: 2 }) @Min(0) @Max(10000) commissionValue?: number | null;
   @IsOptional() @IsArray() @ArrayMaxSize(12) @ValidateNested({ each: true }) @Type(() => CommissionTierDto) commissionTiers?: CommissionTierDto[] | null;
+  /** What the marketer may book themselves from the cashier program (unpaid; the branches collect). */
+  @IsOptional() @IsBoolean() bookTrips?: boolean;
+  @IsOptional() @IsBoolean() bookPackages?: boolean;
+  @IsOptional() @IsBoolean() bookVisits?: boolean;
+  @IsOptional() @IsBoolean() bookStays?: boolean;
 }
 
 export class CommissionTierDto {

@@ -6,7 +6,7 @@ import { vatInside } from '../../common/utils/invoice.util';
 import { halalas, hotelBookingCost, hotelCostByType, netBookingFigures } from '../../common/utils/payment.util';
 import { riyadhDate, riyadhDayRange, riyadhDaysRange, riyadhMonthRange } from '../../common/utils/time.util';
 import { journeyCodeOf } from '../../common/utils/trip-code.util';
-import { readInvoiceFiles, UploadedInvoice } from '../cash/cash.service';
+import { CashActor, CashService, readInvoiceFiles, UploadedInvoice } from '../cash/cash.service';
 import { incomeView } from '../cash/crew-money.service';
 import { EXPENSE_CATEGORY_LABELS } from '../closings/general-expenses.service';
 import { AccountView, CreateCategoryDto, CreateEntryDto, TripAccountsQuery, UpdateCategoryDto, UpdateTaxFlagsDto } from './trip-accounts.dto';
@@ -350,7 +350,18 @@ export class TripAccountsService {
   constructor(
     private prisma: PrismaService,
     private ledger: InvoiceLedgerService,
+    private cash: CashService,
   ) {}
+
+  /**
+   * The box an office trip expense paid in cash leaves: the recorder's own open cashier box, else the main box of their
+   * branch when they run it. Null when they hold no box (an accountant recording it after the fact): nothing moves then.
+   */
+  private async entryDrawer(tx: Prisma.TransactionClient, actor: CashActor) {
+    const own = await tx.cashSession.findFirst({ where: { holderId: actor.userId, kind: 'CASHIER', status: 'OPEN' }, select: { branchId: true } });
+    const branchId = own?.branchId ?? (await tx.user.findUnique({ where: { id: actor.userId }, select: { branchId: true } }))?.branchId;
+    return branchId ? this.cash.generalExpenseDrawer(tx, actor, branchId) : null;
+  }
 
   async list(query: TripAccountsQuery) {
     const view = query.view ?? 'trip';
@@ -632,6 +643,7 @@ export class TripAccountsService {
         voidReason: entry.voidReason,
         chargedTo: entry.chargedTo,
         settlement: entry.settlement,
+        method: entry.method,
         settledAt: entry.settledAt,
         settledByName: entry.settledByName,
         /** Already inside the rent or a hotel bill, so not added to the expenses again. */
@@ -640,7 +652,7 @@ export class TripAccountsService {
     };
   }
 
-  async addEntry(actor: { userId: string; name?: string | null }, tripId: string, dto: CreateEntryDto, files: UploadedInvoice[] = []) {
+  async addEntry(actor: CashActor, tripId: string, dto: CreateEntryDto, files: UploadedInvoice[] = []) {
     const idempotencyKey = `${actor.userId}:${dto.idempotencyKey}`;
     const repeated = await this.prisma.tripAccountEntry.findUnique({ where: { idempotencyKey } });
     if (repeated) return repeated;
@@ -669,10 +681,16 @@ export class TripAccountsService {
     if (taxInvoice && files.length === 0) throw new BadRequestException('ارفع الفاتورة الضريبية');
     const invoices = readInvoiceFiles(files, actor.userId);
     const vat = taxInvoice ? vatInside(halalas(dto.amount), vatRate) : 0;
+    // How the office paid its own expense; a cash one paid now leaves the recorder's box (مصاريف الرحلة تنقص من الصندوق).
+    const officeExpense = category.group !== 'INCOME' && chargedTo === 'OFFICE';
+    const method = officeExpense ? (dto.method ?? null) : null;
+    const cashNow = method === 'CASH' && settlement === 'PAID';
 
     try {
-      return await this.prisma.tripAccountEntry.create({
+      return await this.prisma.$transaction(async (tx) => {
+      const entry = await tx.tripAccountEntry.create({
         data: {
+          method,
           tripId,
           categoryId: category.id,
           amount: dto.amount,
@@ -691,6 +709,12 @@ export class TripAccountsService {
           ...(invoices.length && { attachments: { create: invoices } }),
         },
       });
+      const box = cashNow ? await this.entryDrawer(tx, actor) : null;
+      if (!box) return { ...entry, drawer: null };
+      if (dto.spentOn !== riyadhDate(new Date())) throw new BadRequestException('المصروف النقدي من الصندوق يُسجَّل بتاريخ اليوم');
+      const drawer = await this.cash.generalExpenseMovement(tx, actor, box.drawer, box.branch.name, 'EXPENSE_PAYMENT', dto.amount, { tripAccountEntryId: entry.id });
+      return { ...entry, drawer: drawer.name };
+      }, { maxWait: 10_000, timeout: 30_000 });
     } catch (err) {
       // Two identical submits raced; the winner's entry is the answer to both.
       if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
@@ -707,19 +731,33 @@ export class TripAccountsService {
     return file;
   }
 
-  async voidEntry(actor: { name?: string | null }, id: string, reason: string) {
-    const entry = await this.prisma.tripAccountEntry.findUnique({ where: { id }, select: { tripId: true } });
-    if (entry) await this.assertAccountOpen(entry.tripId);
-    const voided = await this.prisma.tripAccountEntry.updateMany({
-      where: { id, voidedAt: null },
-      data: { voidedAt: new Date(), voidedByName: actor.name ?? null, voidReason: reason },
-    });
-    if (voided.count === 0) {
-      const exists = await this.prisma.tripAccountEntry.count({ where: { id } });
-      if (!exists) throw new NotFoundException('هذا القيد غير موجود');
-      throw new ConflictException('هذا القيد ملغى مسبقًا');
-    }
-    return { success: true };
+  async voidEntry(actor: CashActor, id: string, reason: string) {
+    const entry = await this.prisma.tripAccountEntry.findUnique({ where: { id }, select: { tripId: true, amount: true } });
+    if (!entry) throw new NotFoundException('هذا القيد غير موجود');
+    await this.assertAccountOpen(entry.tripId);
+    return this.prisma.$transaction(async (tx) => {
+      const voided = await tx.tripAccountEntry.updateMany({
+        where: { id, voidedAt: null },
+        data: { voidedAt: new Date(), voidedByName: actor.name ?? null, voidReason: reason },
+      });
+      if (voided.count === 0) throw new ConflictException('هذا القيد ملغى مسبقًا');
+      // Cash that left a box goes back by a reversing entry: into the same box while it is still open today, else the voider's own box.
+      const paid = await tx.cashMovement.findFirst({ where: { tripAccountEntryId: id, type: 'EXPENSE_PAYMENT' }, include: { session: true } });
+      if (!paid) return { success: true, drawer: null };
+      const today = riyadhDate(new Date());
+      const same = paid.session.status === 'OPEN' && paid.session.businessDate.toISOString().slice(0, 10) === today;
+      let box: { drawer: typeof paid.session; branchName: string } | null = null;
+      if (same) {
+        const branch = await this.cash.lockBranchFor(tx, paid.session.branchId);
+        box = { drawer: paid.session, branchName: branch.name };
+      } else {
+        const mine = await this.cash.generalExpenseDrawer(tx, actor, paid.session.branchId);
+        if (mine) box = { drawer: mine.drawer, branchName: mine.branch.name };
+      }
+      if (!box) throw new ConflictException('المبلغ خرج من صندوق مغلق الآن، افتح صندوقك اليوم في نفس الفرع ليرجع المبلغ إليه ثم ألغِ القيد');
+      const drawer = await this.cash.generalExpenseMovement(tx, actor, box.drawer, box.branchName, 'EXPENSE_REVERSAL', Number(entry.amount), { tripAccountEntryId: id });
+      return { success: true, drawer: drawer.name };
+    }, { maxWait: 10_000, timeout: 30_000 });
   }
 
   /** A closed account is final: reopen it before changing its lines. */
@@ -864,18 +902,25 @@ export class TripAccountsService {
   }
 
   /** A line left for the month's end has now been paid. */
-  async settleEntry(actor: { name?: string | null }, id: string) {
-    const settled = await this.prisma.tripAccountEntry.updateMany({
-      where: { id, voidedAt: null, settlement: 'DUE_MONTH_END' },
-      data: { settlement: 'PAID', settledAt: new Date(), settledByName: actor.name ?? null },
-    });
-    if (settled.count === 0) {
-      const entry = await this.prisma.tripAccountEntry.findUnique({ where: { id }, select: { voidedAt: true } });
-      if (!entry) throw new NotFoundException('هذا القيد غير موجود');
-      if (entry.voidedAt) throw new ConflictException('هذا القيد ملغى');
-      throw new ConflictException('هذا القيد ليس مستحقًا آخر الشهر');
-    }
-    return { success: true };
+  async settleEntry(actor: CashActor, id: string) {
+    return this.prisma.$transaction(async (tx) => {
+      const settled = await tx.tripAccountEntry.updateMany({
+        where: { id, voidedAt: null, settlement: 'DUE_MONTH_END' },
+        data: { settlement: 'PAID', settledAt: new Date(), settledByName: actor.name ?? null },
+      });
+      if (settled.count === 0) {
+        const entry = await tx.tripAccountEntry.findUnique({ where: { id }, select: { voidedAt: true } });
+        if (!entry) throw new NotFoundException('هذا القيد غير موجود');
+        if (entry.voidedAt) throw new ConflictException('هذا القيد ملغى');
+        throw new ConflictException('هذا القيد ليس مستحقًا آخر الشهر');
+      }
+      // A cash line left for the month's end is paid now, so its cash leaves the payer's box today.
+      const entry = await tx.tripAccountEntry.findUniqueOrThrow({ where: { id }, select: { amount: true, method: true, chargedTo: true } });
+      const box = entry.method === 'CASH' && entry.chargedTo === 'OFFICE' ? await this.entryDrawer(tx, actor) : null;
+      if (!box) return { success: true, drawer: null };
+      const drawer = await this.cash.generalExpenseMovement(tx, actor, box.drawer, box.branch.name, 'EXPENSE_PAYMENT', Number(entry.amount), { tripAccountEntryId: id });
+      return { success: true, drawer: drawer.name };
+    }, { maxWait: 10_000, timeout: 30_000 });
   }
 
   async updateTaxFlags(tripId: string, dto: UpdateTaxFlagsDto) {

@@ -125,7 +125,9 @@ export class BookingsAdminService {
     if (!me?.branchId || (requested && requested !== me.branchId)) throw new ForbiddenException('لا يمكنك عرض حجوزات خارج فرعك');
     const city = me.branch?.city?.trim();
     // Under AND, so it never replaces an OR the search itself builds.
-    return city ? { AND: [{ OR: [{ branchId: me.branchId }, { trip: cityTripWhere(city) }] }] } : { branchId: me.branchId };
+    // A marketer's own booking belongs to no branch, so every branch sees it (to collect it and serve the customer).
+    const marketers: Prisma.BookingWhereInput = { branchId: null, marketerId: { not: null } };
+    return { AND: [{ OR: [{ branchId: me.branchId }, marketers, ...(city ? [{ trip: cityTripWhere(city) }] : [])] }] };
   }
 
   /** The same branch limit, for other tables of bookings (the tickets table). */
@@ -137,13 +139,14 @@ export class BookingsAdminService {
   async assertVisible(actor: BookingsActor, bookingId: string) {
     if (actor.permissions.includes('bookings.all_branches')) return;
     const [booking, me] = await Promise.all([
-      this.prisma.booking.findUnique({ where: { id: bookingId }, select: { branchId: true, trip: { select: { origin: true, destination: true, departureAreas: { select: { city: true } }, destinationStops: { select: { city: true } } } } } }),
+      this.prisma.booking.findUnique({ where: { id: bookingId }, select: { branchId: true, marketerId: true, trip: { select: { origin: true, destination: true, departureAreas: { select: { city: true } }, destinationStops: { select: { city: true } } } } } }),
       this.prisma.user.findUnique({ where: { id: actor.userId }, select: { branchId: true, branch: { select: { city: true } } } }),
     ]);
     if (!booking) throw new NotFoundException('Booking not found');
     const city = me?.branch?.city?.trim();
     const inMyCity = !!city && tripInCity(booking.trip, city);
-    if (!me?.branchId || (booking.branchId !== me.branchId && !inMyCity)) throw new ForbiddenException('هذا الحجز خارج نطاق فرعك');
+    const marketersOwn = !booking.branchId && !!booking.marketerId;
+    if (!me?.branchId || (booking.branchId !== me.branchId && !inMyCity && !marketersOwn)) throw new ForbiddenException('هذا الحجز خارج نطاق فرعك');
   }
 
   private buildWhere(query: AdminBookingsQuery): Prisma.BookingWhereInput {

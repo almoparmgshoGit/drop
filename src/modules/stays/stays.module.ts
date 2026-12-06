@@ -111,15 +111,15 @@ class AdminStaysController {
 
   @Post('quote')
   @HttpCode(200)
-  @RequirePermission('bookings.create')
-  @ApiOperation({ summary: 'Price a stay a branch is about to book: private rooms for the guests, by the night' })
-  branchQuote(@Body() dto: BranchStayQuoteDto) {
-    return this.stays.branchQuote(dto);
+  @RequirePermission('bookings.create', 'marketers.request')
+  @ApiOperation({ summary: 'Price a stay a branch (or a marketer) is about to book: private rooms for the guests, by the night' })
+  branchQuote(@Req() req, @Body() dto: BranchStayQuoteDto) {
+    return this.stays.branchQuote(dto, req.user);
   }
 
   @Post()
-  @RequirePermission('bookings.create')
-  @ApiOperation({ summary: 'Book a stay for a customer at the counter, paid in full, in part or not yet' })
+  @RequirePermission('bookings.create', 'marketers.request')
+  @ApiOperation({ summary: 'Book a stay for a customer at the counter (paid in full, in part or not yet), or a marketer own unpaid stay' })
   branchCreate(@Req() req, @Body() dto: CreateBranchStayDto) {
     return this.stays.branchCreate(req.user, dto);
   }

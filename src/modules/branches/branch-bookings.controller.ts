@@ -11,35 +11,35 @@ export class BranchBookingsController {
   constructor(private bookings: BranchBookingsService) {}
 
   @Get('context')
-  @RequirePermission('bookings.create')
+  @RequirePermission('bookings.create', 'marketers.request')
   @ApiOperation({ summary: 'Which branches the caller sells from and what they may do at the counter' })
   context(@Req() req) {
     return this.bookings.context(req.user);
   }
 
   @Get('trips')
-  @RequirePermission('bookings.create')
+  @RequirePermission('bookings.create', 'marketers.request')
   @ApiOperation({ summary: 'Trips open for sale at branches' })
   trips(@Req() req, @Query() query: TripSearchQuery) {
     return this.bookings.searchTrips(query, req.user);
   }
 
   @Get('packages')
-  @RequirePermission('bookings.create')
+  @RequirePermission('bookings.create', 'marketers.request')
   @ApiOperation({ summary: 'Fixed packages on sale at branches, with their departures and the trips back' })
   fixedPackages(@Req() req) {
     return this.bookings.fixedPackages(req.user);
   }
 
   @Get('trips/:id/seats')
-  @RequirePermission('bookings.create')
+  @RequirePermission('bookings.create', 'marketers.request')
   @ApiOperation({ summary: 'Seat map of a trip open for sale at branches' })
   seats(@Param('id') id: string, @Query() query: SeatMapQuery) {
     return this.bookings.seatMap(id, query.freeFor);
   }
 
   @Get('hotels')
-  @RequirePermission('bookings.create')
+  @RequirePermission('bookings.create', 'marketers.request')
   @ApiOperation({ summary: 'Hotels with their customer prices; contract rates stay out' })
   hotels() {
     return this.bookings.hotels();
@@ -60,10 +60,10 @@ export class BranchBookingsController {
   }
 
   @Post('quote')
-  @RequirePermission('bookings.create')
+  @RequirePermission('bookings.create', 'marketers.request')
   @ApiOperation({ summary: 'Price a journey; the screen only shows this result' })
-  quote(@Body() dto: JourneyQuoteDto) {
-    return this.bookings.quote(dto);
+  quote(@Req() req, @Body() dto: JourneyQuoteDto) {
+    return this.bookings.quote(dto, req.user);
   }
 
   @Get('edit/:bookingId')
@@ -81,7 +81,7 @@ export class BranchBookingsController {
   }
 
   @Post()
-  @RequirePermission('bookings.create')
+  @RequirePermission('bookings.create', 'marketers.request')
   @ApiOperation({ summary: 'Register a booking or package at a branch, with any payments taken' })
   create(@Req() req, @Body() dto: CreateJourneyDto) {
     return this.bookings.create(req.user, dto);

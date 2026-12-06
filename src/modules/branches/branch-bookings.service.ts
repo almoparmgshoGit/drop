@@ -34,7 +34,7 @@ import { assertBookingOpened, bookingOpenedWhere } from '../../common/utils/book
 import { compareSeats, seatLabel } from '../../common/utils/seat-label.util';
 import { oneBusPerConvoy } from '../../common/utils/convoy.util';
 import { assertIdsFreeOnTrips } from '../../common/utils/passenger-ids.util';
-import { marketerForBooking, recordMarketerBooking, seatsAvailableWithHold } from '../marketers/marketer-booking.util';
+import { assertMarketerMayBook, marketerBookingKind, marketerForBooking, recordMarketerBooking, seatsAvailableWithHold, sellingMarketer } from '../marketers/marketer-booking.util';
 
 type Db = Prisma.TransactionClient;
 
@@ -155,6 +155,21 @@ export class BranchBookingsService {
   // ---------------------------------------------------------------- what the screen needs
 
   async context(actor: CashActor) {
+    // A marketer books for themselves: no branch, no drawer, no payment taken; the branches collect later.
+    const seller = await sellingMarketer(this.prisma, actor);
+    if (seller) {
+      const me = await this.prisma.user.findUnique({ where: { id: actor.userId }, select: { name: true } });
+      return {
+        employeeName: me?.name ?? null,
+        ownBranchId: null,
+        canChooseBranch: false,
+        canOverridePrice: false,
+        canTakePayment: false,
+        vatRate: await this.invoices.vatRate(this.prisma),
+        branches: [],
+        marketer: { code: seller.code, name: seller.name, employeeName: seller.employeeName, rights: seller.rights },
+      };
+    }
     const me = await this.prisma.user.findUnique({ where: { id: actor.userId }, select: { name: true, branchId: true } });
     const anyBranch = actor.permissions.includes('bookings.all_branches');
     const branches = await this.prisma.branch.findMany({
@@ -586,8 +601,12 @@ export class BranchBookingsService {
 
   // ---------------------------------------------------------------- price
 
-  quote(dto: JourneyQuoteDto) {
-    return this.computeQuote(this.prisma, dto).then((quote) => quote.publicQuote);
+  async quote(dto: JourneyQuoteDto, actor?: CashActor) {
+    const quote = await this.computeQuote(this.prisma, dto);
+    // A marketer learns before saving that this kind of booking is not switched on for them.
+    const seller = actor ? await sellingMarketer(this.prisma, actor) : null;
+    if (seller) assertMarketerMayBook(seller, marketerBookingKind(dto.packageId, quote.serviceType));
+    return quote.publicQuote;
   }
 
   /** The trip's state against the counter's rules, widened by the settings' panel switches (rules). */
@@ -934,10 +953,13 @@ export class BranchBookingsService {
     if (new Set(payments.map((payment) => payment.method)).size !== payments.length) throw new BadRequestException('طريقة الدفع مكررة');
     if (dto.passengers.length !== dto.legs[0]?.seats.length) throw new BadRequestException('عدد الركاب يجب أن يساوي عدد المقاعد');
 
-    const branchId = await this.sellingBranch(actor, dto.branchId);
+    // A marketer's own booking: unpaid, from no branch, credited to them; the branches collect it.
+    const seller = edit ? null : await sellingMarketer(this.prisma, actor);
+    if (seller && payments.length > 0) throw new ForbiddenException('المسوّق لا يستلم دفعات، يُسجَّل الحجز غير مدفوع ويدفع العميل في الفرع');
+    const branchId = seller ? null : await this.sellingBranch(actor, dto.branchId);
     // A cheaper edit handed back in cash leaves the employee's box too.
     const takesCash = payments.some((payment) => payment.method === 'CASH') || edit?.excess === 'CASH';
-    if (takesCash) await this.cash.assertBranchAccess(actor, branchId);
+    if (takesCash) await this.cash.assertBranchAccess(actor, branchId!);
 
     const keyOf = (index: number) => (dto.idempotencyKey ? `${actor.userId}:${dto.idempotencyKey}:${index}` : undefined);
     if (dto.idempotencyKey) {
@@ -963,15 +985,18 @@ export class BranchBookingsService {
     try {
       const group = await this.prisma.$transaction(async (tx) => {
         // Branch first, the same order as every other drawer write, so these cannot deadlock.
-        if (takesCash) await this.cash.openDrawer(tx, branchId, actor);
+        if (takesCash) await this.cash.openDrawer(tx, branchId!, actor);
         await lockTripsWithLinked(tx, dto.legs.map((leg) => leg.tripId));
         // The marketer who brought the customer, checked here so a suspended code never reaches a saved booking.
-        const credit = await marketerForBooking(tx, { code: dto.marketerCode, employeeId: dto.marketerEmployeeId, holdId: dto.marketerHoldId, editedBookingId: edit?.bookingIds[0] });
+        const credit = seller
+          ? { marketer: { id: seller.id, code: seller.code, employeeId: seller.employeeId }, hold: null }
+          : await marketerForBooking(tx, { code: dto.marketerCode, employeeId: dto.marketerEmployeeId, holdId: dto.marketerHoldId, editedBookingId: edit?.bookingIds[0] });
 
         const quote = await this.computeQuote(tx, dto);
+        if (seller) assertMarketerMayBook(seller, marketerBookingKind(dto.packageId, quote.serviceType));
         // An edit gives back the old booking first, so its seats, places and travellers' IDs are free for the new one,
         // and carries what was paid over to it.
-        const carried = edit ? await this.releaseEdited(tx, actor, branchId, edit, quote.total) : 0;
+        const carried = edit ? await this.releaseEdited(tx, actor, branchId!, edit, quote.total) : 0;
         // After the trips are locked, so two counters typing the same ID at once cannot both get through.
         await assertIdsFreeOnTrips(tx, dto.legs.map((leg) => leg.tripId), passengers.map((passenger) => passenger.nationalId));
         const changed = quote.total !== quote.listTotal;
@@ -1117,9 +1142,9 @@ export class BranchBookingsService {
 
         if (created[0]) await recordMarketerBooking(tx, { ...credit, customerId: customer.id, bookingId: created[0].id });
         if (edit) await this.carryOver(tx, actor, edit, created.map((row) => row.id), carried, walletShares, quote.legs.map((leg) => leg.total - leg.housing));
-        await this.takePayments(tx, actor, branchId, created, payments);
+        if (payments.length > 0) await this.takePayments(tx, actor, branchId!, created, payments);
         await this.notifications.toBookingOwners(tx, 'BOOKING_CONFIRMED', created.map((booking) => booking.id));
-        if (!edit) for (const booking of created) await this.notifications.toBranchStaffAboutBooking(tx, 'STAFF_NEW_BOOKING', branchId, booking.id, { exceptUserId: actor.userId });
+        if (!edit && branchId) for (const booking of created) await this.notifications.toBranchStaffAboutBooking(tx, 'STAFF_NEW_BOOKING', branchId, booking.id, { exceptUserId: actor.userId });
         // Last, so a failure earlier in the booking does not burn an invoice number.
         for (const booking of created) await this.invoices.ensure(tx, booking.id);
         return groupReference;

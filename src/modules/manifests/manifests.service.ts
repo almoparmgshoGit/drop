@@ -430,10 +430,51 @@ export class ManifestsService {
       (['cash', 'network', 'transfer', 'wallet', 'total'] as const).forEach((key) => { tally[key] += toHalalas(row[key]); });
       collectors.set(row.name, tally);
     }
+    // One line per traveller on the journey sheet: a round booking's way there and way back (same group, same position)
+    // become one line with both legs' amounts added, so the sheet is not printed twice over.
+    type LegRow = (typeof inventories)[number]['rows'][number] & {
+      passengerId: string; fullName: string; bookingReference: string; nights: number | null; price: number; cash: number; network: number; transfer: number; wallet: number;
+      isPaid: boolean; collectedBy: string[]; notes: string | null; groupReference: string | null; position: number;
+    };
+    const travellers = new Map<string, { row: LegRow; roles: string[]; seats: (string | null)[]; references: string[]; halalas: Record<'price' | 'cash' | 'network' | 'transfer' | 'wallet', number> }>();
+    const MONEY = ['price', 'cash', 'network', 'transfer', 'wallet'] as const;
+    inventories.forEach((inv, index) => {
+      const role = index === 0 ? 'OUTBOUND' : 'RETURN';
+      for (const row of inv.rows as LegRow[]) {
+        const key = row.groupReference ? `${row.groupReference}#${row.position}` : row.passengerId;
+        const found = travellers.get(key);
+        if (!found) {
+          travellers.set(key, { row, roles: [role], seats: [row.seatNumber], references: [row.bookingReference], halalas: Object.fromEntries(MONEY.map((k) => [k, toHalalas(row[k])])) as Record<(typeof MONEY)[number], number> });
+          continue;
+        }
+        found.roles.push(role);
+        found.seats.push(row.seatNumber);
+        if (!found.references.includes(row.bookingReference)) found.references.push(row.bookingReference);
+        MONEY.forEach((k) => { found.halalas[k] += toHalalas(row[k]); });
+        found.row = {
+          ...found.row,
+          isPaid: found.row.isPaid && row.isPaid,
+          nights: found.row.nights ?? row.nights,
+          notes: found.row.notes ?? row.notes,
+          collectedBy: [...new Set([...(found.row.collectedBy ?? []), ...(row.collectedBy ?? [])])],
+        };
+      }
+    });
+    const rows = [...travellers.values()].map(({ row, roles, seats, references, halalas }) => ({
+      ...row,
+      ...Object.fromEntries(MONEY.map((k) => [k, toSar(halalas[k])])),
+      /** OUTBOUND, RETURN, or both for a round booking. */
+      legs: roles,
+      seatNumber: seats.some(Boolean) ? seats.map((seat) => seat ?? '—').join(' / ') : null,
+      bookingReference: references.join(' / '),
+    }));
+
     return {
       journeyCode: journeyCodeOf(outbound),
       origin: outbound.origin,
       destination: outbound.destination,
+      /** The travellers once each, both legs of a round booking on one line. */
+      rows,
       legs: legs.map((leg, index) => ({
         id: leg.id,
         tripCode: leg.tripCode,
@@ -488,6 +529,7 @@ export class ManifestsService {
             totalPrice: true,
             refundAmount: true,
             externalRefunded: true,
+            groupReference: true,
             payment: { select: { amount: true, walletAmount: true, status: true, method: true } },
             collections: { select: { amount: true, method: true, createdByName: true } },
             cashMovements: { where: { type: 'BOOKING_REFUND' }, select: { amount: true } },
@@ -597,6 +639,9 @@ export class ManifestsService {
           boardingCity: route.boardingCity,
           dropOffCity: route.dropOffCity,
           notes: passenger.notes,
+          /** A round journey's two bookings share it; with the position it pairs a traveller's two legs on the journey sheet. */
+          groupReference: booking.groupReference,
+          position: idx,
         });
       });
       places.set(place, tally);

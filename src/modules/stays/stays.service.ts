@@ -21,6 +21,7 @@ import { amountInWords, zatcaQr } from '../../common/utils/invoice.util';
 import { BranchBookingsService } from '../branches/branch-bookings.service';
 import { CashActor, CashService } from '../cash/cash.service';
 import { MAX_STAY_NIGHTS } from './stays.dto';
+import { assertMarketerMayBook, sellingMarketer } from '../marketers/marketer-booking.util';
 import { AdminCancelStayDto, AdminStaysQuery, BranchStayQuoteDto, CollectStayDto, CreateBranchStayDto, CreateStayDto, RateStayDto, StayHotelsQuery, StayPaymentDto, StayQuoteDto } from './stays.dto';
 
 const DEFAULT_VAT_RATE = 15;
@@ -758,7 +759,10 @@ export class StaysService {
     };
   }
 
-  async branchQuote(dto: BranchStayQuoteDto) {
+  async branchQuote(dto: BranchStayQuoteDto, actor?: CashActor) {
+    // A marketer learns before saving that stays are not switched on for them.
+    const seller = actor ? await sellingMarketer(this.prisma, actor) : null;
+    if (seller) assertMarketerMayBook(seller, 'stays');
     return (await this.computeBranchQuote(this.prisma, dto)).publicQuote;
   }
 
@@ -781,9 +785,15 @@ export class StaysService {
       if (repeated) return this.adminDetail(repeated.id);
     }
 
-    const branchId = await this.branchBookings.sellingBranch(actor, dto.branchId);
+    // A marketer books a stay for themselves when switched on for them: unpaid, from no branch, credited to them.
+    const seller = await sellingMarketer(this.prisma, actor);
+    if (seller) {
+      assertMarketerMayBook(seller, 'stays');
+      if (payments.length > 0) throw new ForbiddenException('المسوّق لا يستلم دفعات، يُسجَّل الحجز غير مدفوع ويدفع العميل في الفرع');
+    }
+    const branchId = seller ? null : await this.branchBookings.sellingBranch(actor, dto.branchId);
     const takesCash = payments.some((payment) => payment.method === 'CASH');
-    if (takesCash) await this.cash.assertBranchAccess(actor, branchId);
+    if (takesCash) await this.cash.assertBranchAccess(actor, branchId!);
     const phone = normalizeSaudiPhone(dto.customer.phone);
     const guestList = dto.guestList.map((guest, index) => ({
       fullName: guest.fullName,
@@ -796,7 +806,7 @@ export class StaysService {
     try {
       const id = await this.prisma.$transaction(async (tx) => {
         // Branch first, the same order as every other drawer write, so these cannot deadlock.
-        if (takesCash) await this.cash.openDrawer(tx, branchId, actor);
+        if (takesCash) await this.cash.openDrawer(tx, branchId!, actor);
         const quote = await this.computeBranchQuote(tx, dto);
         const paying = payments.reduce((sum, payment) => sum + toHalalas(payment.amount), 0);
         if (paying > quote.total) throw new BadRequestException(`مجموع الدفعات أكبر من قيمة الحجز (${toSar(quote.total)} ر.س)`);
@@ -825,12 +835,15 @@ export class StaysService {
             paymentStatus: quote.total === 0 ? 'COMPLETED' : 'PENDING',
             source: 'BRANCH',
             branchId,
+            ...(seller && { marketerId: seller.id, marketerCode: seller.code, marketerEmployeeId: seller.employeeId }),
             createdById: actor.userId,
             createdByName: actor.name ?? null,
             idempotencyKey: key,
           },
         });
-        for (const payment of payments) await this.collectInTx(tx, actor, stay.id, { ...payment, branchId });
+        for (const payment of payments) await this.collectInTx(tx, actor, stay.id, { ...payment, branchId: branchId! });
+        // The customer's first booking through a marketer makes them that marketer's, as with trips.
+        if (seller) await tx.user.updateMany({ where: { id: customer.id, attributedMarketerId: null }, data: { attributedMarketerId: seller.id } });
         await this.notifications.toUser(tx, 'STAY_CONFIRMED', customer.id, {
           bookingReference: reference,
           hotelName: quote.hotel.name,

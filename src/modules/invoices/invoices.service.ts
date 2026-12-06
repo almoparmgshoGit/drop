@@ -9,6 +9,7 @@ import { amountInWords, creditNoteNumber, debitNoteNumber, invoiceNumber, vatIns
 import { halalas, hotelBookingCost, netBookingFigures } from '../../common/utils/payment.util';
 import { riyadhDaysRange, riyadhMonth, riyadhMonthRange } from '../../common/utils/time.util';
 import { CashActor } from '../cash/cash.service';
+import { sellingMarketer } from '../marketers/marketer-booking.util';
 import { CollectionsService } from '../cash/collections.service';
 import { ZatcaService } from '../zatca/zatca.service';
 import { InvoicesQuery, TaxReportQuery } from './invoices.dto';
@@ -183,6 +184,13 @@ export class InvoicesService {
   }
 
   async printable(actor: CashActor, bookingId: string) {
+    // A marketer prints only the bookings they made themselves.
+    const seller = await sellingMarketer(this.prisma, actor);
+    if (seller) {
+      const own = await this.prisma.booking.findUnique({ where: { id: bookingId }, select: { marketerId: true } });
+      if (!own || own.marketerId !== seller.id) throw new NotFoundException('لا توجد فاتورة لهذا الحجز');
+      return this.buildPrintable(bookingId);
+    }
     await this.collections.assertBookingVisible(actor, bookingId);
     return this.buildPrintable(bookingId);
   }

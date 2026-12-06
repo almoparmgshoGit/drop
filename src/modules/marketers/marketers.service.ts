@@ -85,11 +85,19 @@ const TRIP_SEATS_SELECT = {
 type SeatsTrip = Prisma.TripGetPayload<{ select: typeof TRIP_SEATS_SELECT }>;
 
 const MARKETER_INCLUDE = {
-  branch: { select: { name: true } },
   employees: { orderBy: [{ status: 'asc' }, { name: 'asc' }], select: { id: true, name: true, phone: true, status: true, notes: true, userId: true, createdAt: true } },
 } satisfies Prisma.MarketerInclude;
 type FullMarketer = Prisma.MarketerGetPayload<{ include: typeof MARKETER_INCLUDE }>;
 type ContractMarketer = ContractSource & { id: string };
+
+/** What the marketer may book themselves from the cashier program. */
+export const rightsOf = (row: { bookTrips: boolean; bookPackages: boolean; bookVisits: boolean; bookStays: boolean }) => ({ trips: row.bookTrips, packages: row.bookPackages, visits: row.bookVisits, stays: row.bookStays });
+const rightsData = (dto: { bookTrips?: boolean; bookPackages?: boolean; bookVisits?: boolean; bookStays?: boolean }) => ({
+  ...(dto.bookTrips !== undefined && { bookTrips: dto.bookTrips }),
+  ...(dto.bookPackages !== undefined && { bookPackages: dto.bookPackages }),
+  ...(dto.bookVisits !== undefined && { bookVisits: dto.bookVisits }),
+  ...(dto.bookStays !== undefined && { bookStays: dto.bookStays }),
+});
 
 const sar = (halalasValue: number) => Math.round(halalasValue) / 100;
 const METHOD_LABELS: Record<string, string> = { CASH: 'نقدًا', NETWORK: 'شبكة', TRANSFER: 'تحويل بنكي' };
@@ -267,9 +275,9 @@ export class MarketersService {
     return actor.role === 'ADMIN' || actor.permissions.includes('bookings.all_branches') || actor.permissions.includes('marketers.commissions');
   }
 
-  /** A counter sees its own branch's marketers and those without a branch; all-branch staff and accountants see every one. */
-  private marketerScope(actor: MarketerActor): Prisma.MarketerWhereInput {
-    return this.seesAll(actor) ? {} : { OR: [{ branchId: actor.branchId ?? '' }, { branchId: null }] };
+  /** Marketers belong to no branch, so every counter works with every marketer. */
+  private marketerScope(_actor: MarketerActor): Prisma.MarketerWhereInput {
+    return {};
   }
 
   private async scopedMarketer(actor: MarketerActor, id: string) {
@@ -304,7 +312,6 @@ export class MarketersService {
       name: marketer.name,
       kind: marketer.kind,
       active: marketer.status === 'ACTIVE',
-      branchName: marketer.branch?.name ?? null,
       employees: this.activeEmployees(marketer),
     };
   }
@@ -323,7 +330,7 @@ export class MarketersService {
 
   // ---------------------------------------------------------------- lists and profiles
 
-  async list(actor: MarketerActor, q?: string, filters: { kind?: string; status?: string; branchId?: string } = {}) {
+  async list(actor: MarketerActor, q?: string, filters: { kind?: string; status?: string } = {}) {
     const text = q?.trim();
     const digits = text?.replace(/\D/g, '') ?? '';
     const marketers = await this.prisma.marketer.findMany({
@@ -332,7 +339,6 @@ export class MarketersService {
           this.marketerScope(actor),
           ...(filters.kind === 'COMPANY' || filters.kind === 'INDIVIDUAL' ? [{ kind: filters.kind as MarketerKind }] : []),
           ...(filters.status === 'ACTIVE' || filters.status === 'SUSPENDED' ? [{ status: filters.status as MarketerStatus }] : []),
-          ...(filters.branchId ? [{ branchId: filters.branchId === 'none' ? null : filters.branchId }] : []),
           ...(text
             ? [
                 {
@@ -361,8 +367,7 @@ export class MarketersService {
       kind: row.kind,
       status: row.status,
       notes: row.notes,
-      branchId: row.branchId,
-      branchName: row.branch?.name ?? null,
+      rights: rightsOf(row),
       hasAccount: !!row.userId,
       employees: row.employees.length,
       commissionType: row.commissionType,
@@ -410,8 +415,7 @@ export class MarketersService {
         kind: marketer.kind,
         status: marketer.status,
         notes: marketer.notes,
-        branchId: marketer.branchId,
-        branchName: marketer.branch?.name ?? null,
+        rights: rightsOf(marketer),
         hasAccount: !!marketer.userId,
       },
       // An employee's own screen never lists the company's other employees.
@@ -434,7 +438,8 @@ export class MarketersService {
       where: {
         marketerId: { not: null },
         createdAt: { gte: startOfRiyadhDay() },
-        ...(!this.seesAll(actor) && { branchId: actor.branchId ?? '' }),
+        // This branch's counter bookings with a code, and marketers' own bookings (which belong to no branch).
+        ...(!this.seesAll(actor) && { OR: [{ branchId: actor.branchId ?? '' }, { branchId: null }] }),
       },
       orderBy: { createdAt: 'desc' },
       take: 200,
@@ -449,14 +454,8 @@ export class MarketersService {
 
   // ---------------------------------------------------------------- managing marketers
 
-  private async assertBranch(branchId?: string | null) {
-    if (!branchId) return;
-    const branch = await this.prisma.branch.findUnique({ where: { id: branchId }, select: { isActive: true } });
-    if (!branch?.isActive) throw new BadRequestException('الفرع غير موجود أو موقوف');
-  }
-
   /** A marketer's (or their employee's) sign-in holds only marketers.request: no rank, so nothing of the counter or the panel comes with it. */
-  private async createAccount(tx: Prisma.TransactionClient, data: { name: string; phone: string; branchId: string | null; password: string; blocked: boolean }) {
+  private async createAccount(tx: Prisma.TransactionClient, data: { name: string; phone: string; password: string; blocked: boolean }) {
     const taken = await tx.user.findUnique({ where: { phone: data.phone }, select: { id: true } });
     if (taken) throw new ConflictException('هذا الجوال مسجّل بحساب آخر في النظام (عميل أو موظف)، فلا يُنشأ به حساب دخول للمسوّق');
     const user = await tx.user.create({
@@ -464,7 +463,8 @@ export class MarketersService {
         name: data.name,
         phone: data.phone,
         role: 'STAFF',
-        branchId: data.branchId,
+        // A marketer is an outside seller: no branch, no rank.
+        branchId: null,
         extraPermissions: ['marketers.request'],
         passwordHash: await argon2.hash(data.password),
         isVerified: true,
@@ -494,14 +494,12 @@ export class MarketersService {
   async create(actor: MarketerActor, dto: MarketerDto) {
     const code = normalizeMarketerCode(dto.code);
     const phone = normalizeSaudiPhone(dto.phone);
-    const branchId = dto.branchId || null;
-    await this.assertBranch(branchId);
     this.assertPercent(dto.commissionType ?? 'PER_SEAT', dto.commissionValue, dto.commissionTiers);
     if (await this.prisma.marketer.findUnique({ where: { code }, select: { id: true } })) throw new ConflictException(`الكود ${code} مستخدم لمسوّق آخر`);
     const marketer = await this.prisma.$transaction(async (tx) => {
-      const userId = dto.password ? await this.createAccount(tx, { name: dto.name, phone, branchId, password: dto.password, blocked: false }) : null;
+      const userId = dto.password ? await this.createAccount(tx, { name: dto.name, phone, password: dto.password, blocked: false }) : null;
       return tx.marketer.create({
-        data: { code, name: dto.name, phone, branchId, notes: dto.notes || null, userId, createdById: actor.userId, kind: dto.kind ?? 'INDIVIDUAL', ...this.contractData(dto) },
+        data: { code, name: dto.name, phone, notes: dto.notes || null, userId, createdById: actor.userId, kind: dto.kind ?? 'INDIVIDUAL', ...this.contractData(dto), ...rightsData(dto) },
       });
     }, TX_OPTIONS);
     return this.profileById(marketer.id);
@@ -511,8 +509,6 @@ export class MarketersService {
     const existing = await this.prisma.marketer.findUnique({ where: { id }, include: { employees: { select: { id: true } } } });
     if (!existing) throw new NotFoundException('المسوّق غير موجود');
     const phone = dto.phone !== undefined ? normalizeSaudiPhone(dto.phone) : existing.phone;
-    const branchId = dto.branchId !== undefined ? dto.branchId || null : existing.branchId;
-    if (dto.branchId !== undefined) await this.assertBranch(branchId);
     const name = dto.name ?? existing.name;
     const status = dto.status ?? existing.status;
     const kind = dto.kind ?? existing.kind;
@@ -533,17 +529,17 @@ export class MarketersService {
           data: {
             name,
             phone,
-            branchId,
+            branchId: null,
             blockedAt: status === 'SUSPENDED' ? new Date() : null,
             ...(dto.password && { passwordHash: await argon2.hash(dto.password) }),
           },
         });
       } else if (dto.password) {
-        userId = await this.createAccount(tx, { name, phone, branchId, password: dto.password, blocked: status === 'SUSPENDED' });
+        userId = await this.createAccount(tx, { name, phone, password: dto.password, blocked: status === 'SUSPENDED' });
       }
       await tx.marketer.update({
         where: { id },
-        data: { name, phone, branchId, status, userId, kind, ...(dto.notes !== undefined && { notes: dto.notes || null }), ...this.contractData(dto) },
+        data: { name, phone, status, userId, kind, ...(dto.notes !== undefined && { notes: dto.notes || null }), ...this.contractData(dto), ...rightsData(dto) },
       });
       if (status !== existing.status) {
         // A suspended company's employees lose their sign-in with it; reactivating gives it back to those still active.
@@ -562,19 +558,19 @@ export class MarketersService {
   // ---------------------------------------------------------------- a company's employees
 
   async addEmployee(id: string, dto: MarketerEmployeeDto) {
-    const marketer = await this.prisma.marketer.findUnique({ where: { id }, select: { kind: true, status: true, branchId: true } });
+    const marketer = await this.prisma.marketer.findUnique({ where: { id }, select: { kind: true, status: true } });
     if (!marketer) throw new NotFoundException('المسوّق غير موجود');
     if (marketer.kind !== 'COMPANY') throw new BadRequestException('الموظفون لشركات التسويق فقط، والمسوّق الفرد يعمل بنفسه');
     const phone = normalizeSaudiPhone(dto.phone);
     await this.prisma.$transaction(async (tx) => {
-      const userId = dto.password ? await this.createAccount(tx, { name: dto.name, phone, branchId: marketer.branchId, password: dto.password, blocked: marketer.status === 'SUSPENDED' }) : null;
+      const userId = dto.password ? await this.createAccount(tx, { name: dto.name, phone, password: dto.password, blocked: marketer.status === 'SUSPENDED' }) : null;
       await tx.marketerEmployee.create({ data: { marketerId: id, name: dto.name, phone, notes: dto.notes || null, userId } });
     }, TX_OPTIONS);
     return this.profileById(id);
   }
 
   async updateEmployee(id: string, employeeId: string, dto: UpdateMarketerEmployeeDto) {
-    const employee = await this.prisma.marketerEmployee.findUnique({ where: { id: employeeId }, include: { marketer: { select: { status: true, branchId: true } } } });
+    const employee = await this.prisma.marketerEmployee.findUnique({ where: { id: employeeId }, include: { marketer: { select: { status: true } } } });
     if (!employee || employee.marketerId !== id) throw new NotFoundException('الموظف غير موجود');
     const phone = dto.phone !== undefined ? normalizeSaudiPhone(dto.phone) : employee.phone;
     const name = dto.name ?? employee.name;
@@ -589,10 +585,10 @@ export class MarketersService {
         }
         await tx.user.update({
           where: { id: userId },
-          data: { name, phone, branchId: employee.marketer.branchId, blockedAt: blocked ? new Date() : null, ...(dto.password && { passwordHash: await argon2.hash(dto.password) }) },
+          data: { name, phone, branchId: null, blockedAt: blocked ? new Date() : null, ...(dto.password && { passwordHash: await argon2.hash(dto.password) }) },
         });
       } else if (dto.password) {
-        userId = await this.createAccount(tx, { name, phone, branchId: employee.marketer.branchId, password: dto.password, blocked });
+        userId = await this.createAccount(tx, { name, phone, password: dto.password, blocked });
       }
       await tx.marketerEmployee.update({ where: { id: employeeId }, data: { name, phone, status, userId, ...(dto.notes !== undefined && { notes: dto.notes || null }) } });
       // A suspended employee's open requests end with them.
@@ -681,7 +677,7 @@ export class MarketersService {
     const sum = (key: 'bookings' | 'seats' | 'revenue' | 'commission' | 'paid' | 'unpaid' | 'net') => Math.round(monthRows.reduce((total, row) => total + row[key], 0) * 100) / 100;
     const account = balances.get(marketer.id)!;
     return {
-      marketer: { id: marketer.id, code: marketer.code, name: marketer.name, kind: marketer.kind, phone: marketer.phone, branchName: marketer.branch?.name ?? null },
+      marketer: { id: marketer.id, code: marketer.code, name: marketer.name, kind: marketer.kind, phone: marketer.phone },
       contract: await this.contractView(marketer),
       from: range.from,
       to: range.to,
@@ -765,7 +761,8 @@ export class MarketersService {
         const expense = await tx.generalExpense.create({
           data: {
             category: 'MARKETER_COMMISSION',
-            branchId: marketer.branchId,
+            // Marketers belong to no branch: their commission is the company's general expense.
+            branchId: null,
             amount: sar(amount),
             method: dto.method,
             supplierName: `${marketer.name} (${marketer.code})`,
@@ -844,8 +841,8 @@ export class MarketersService {
   async report(actor: MarketerActor, query: MonthRangeQuery) {
     const range = this.monthRange(query);
     const marketers = await this.prisma.marketer.findMany({
-      where: { AND: [this.marketerScope(actor), ...(query.branchId ? [{ branchId: query.branchId === 'none' ? null : query.branchId }] : [])] },
-      include: { branch: { select: { name: true } }, employees: { select: { id: true, name: true } } },
+      where: this.marketerScope(actor),
+      include: { employees: { select: { id: true, name: true } } },
       orderBy: { code: 'asc' },
     });
     const ids = marketers.map((row) => row.id);
@@ -903,7 +900,6 @@ export class MarketersService {
       name: marketer.name,
       kind: marketer.kind,
       status: marketer.status,
-      branchName: marketer.branch?.name ?? null,
       commissionType: marketer.commissionType,
       ...view(byMarketer.get(marketer.id)!),
       employees: marketer.employees.map((employee) => ({ id: employee.id, name: employee.name, ...view(byEmployee.get(employee.id) ?? blank()) })),

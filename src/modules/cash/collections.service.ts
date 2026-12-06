@@ -377,13 +377,16 @@ export class CollectionsService {
     if (actor.permissions.includes('cash.all_branches')) return branchId ? { branchId } : {};
     const me = await this.prisma.user.findUnique({ where: { id: actor.userId }, select: { branchId: true } });
     if (!me?.branchId || (branchId && branchId !== me.branchId)) throw new ForbiddenException('هذا الفرع خارج نطاق صلاحيتك');
-    return { branchId: me.branchId };
+    // A marketer's own booking belongs to no branch: every branch collects it.
+    return { OR: [{ branchId: me.branchId }, { branchId: null, marketerId: { not: null } }] };
   }
 
   async assertBookingVisible(actor: CashActor, bookingId: string) {
-    const booking = await this.prisma.booking.findUnique({ where: { id: bookingId }, select: { branchId: true } });
+    const booking = await this.prisma.booking.findUnique({ where: { id: bookingId }, select: { branchId: true, marketerId: true } });
     if (!booking) throw new NotFoundException('الحجز غير موجود');
     if (actor.permissions.includes('cash.all_branches')) return;
+    // A marketer's own booking belongs to no branch: any branch may collect it.
+    if (!booking.branchId && booking.marketerId) return;
     const me = await this.prisma.user.findUnique({ where: { id: actor.userId }, select: { branchId: true } });
     if (!me?.branchId || me.branchId !== booking.branchId) throw new ForbiddenException('هذا الحجز خارج نطاق صلاحيتك');
   }

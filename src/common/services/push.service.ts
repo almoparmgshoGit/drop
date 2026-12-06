@@ -25,7 +25,7 @@ const ANDROID_CHANNEL_ID = 'durob_alerts';
  * channel's sound when it is first made). An iOS build without the file plays the default sound instead.
  */
 const EVENT_CHANNELS: Record<string, { channelId: string; sound?: string; interruptionLevel?: 'time-sensitive' }> = {
-  CREW_URGENT_BROADCAST: { channelId: 'urgent_alarm_v2', sound: 'urgent_alarm.wav', interruptionLevel: 'time-sensitive' },
+  CREW_URGENT_BROADCAST: { channelId: 'urgent_alarm_v3', sound: 'urgent_alarm.wav', interruptionLevel: 'time-sensitive' },
 };
 const BODY_LIMIT = 500;
 

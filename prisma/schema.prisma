@@ -2272,7 +2272,6 @@ model Branch {
   fixedExpensePayments FixedExpensePayment[]
   financeVouchers      FinanceVoucher[]
   companyInvoices      CompanyInvoice[]
-  marketers            Marketer[]
 
   @@index([managerId])
 }
@@ -2357,6 +2356,8 @@ model CashMovement {
   fixedPaymentId   String?
   /// The general (office or trip) expense this cash was paid out for, or put back on its voiding.
   generalExpenseId String?
+  /// The trip-account expense line (مصاريف الرحلة) this cash was paid out for, or put back on its voiding.
+  tripAccountEntryId String?
   /// The remittance this cash left with or came back from.
   remittanceId     String?
   /// The cashier box a float went out to, or whose closing cash came back in.
@@ -2374,6 +2375,7 @@ model CashMovement {
   @@index([advanceId])
   @@index([voucherId])
   @@index([generalExpenseId])
+  @@index([tripAccountEntryId])
 }
 
 /// Cash handed to an employee from a drawer. Names are copied in, so the record survives later account edits.
@@ -2625,6 +2627,8 @@ model TripAccountEntry {
   /// When the line was paid; empty while it waits for the month's end.
   settledAt      DateTime?
   settledByName  String?
+  /// How an office expense was paid. CASH paid now leaves the recorder's cash box (CashMovement.tripAccountEntryId).
+  method         CollectionMethod?
   attachments    TripAccountAttachment[]
 
   @@index([tripId])
@@ -3711,6 +3715,12 @@ model StayBooking {
   branchId           String?
   branch             Branch?           @relation(fields: [branchId], references: [id], onDelete: Restrict)
   createdById        String?
+  /// The marketer who booked this stay from the cashier program (or whose code was typed), as on trip bookings.
+  marketerId         String?
+  marketer           Marketer?         @relation(fields: [marketerId], references: [id], onDelete: SetNull)
+  marketerCode       String?
+  marketerEmployeeId String?
+  marketerEmployee   MarketerEmployee? @relation(fields: [marketerEmployeeId], references: [id], onDelete: SetNull)
   createdByName      String?
   /// Prices include VAT, as trip bookings do; vatAmount is the part of totalPrice that is VAT.
   subtotal           Decimal           @db.Decimal(10, 2)
@@ -3740,6 +3750,7 @@ model StayBooking {
   @@index([userId])
   @@index([hotelId, checkIn])
   @@index([branchId])
+  @@index([marketerId])
 }
 
 /// Money a branch took for a hotel-only stay: cash goes into the employee's drawer, network and transfer are recorded only.
@@ -4814,8 +4825,6 @@ model Marketer {
   code         String                @unique
   name         String
   phone        String
-  branchId     String?
-  branch       Branch?               @relation(fields: [branchId], references: [id], onDelete: SetNull)
   status       MarketerStatus        @default(ACTIVE)
   notes        String?
   /// Their own sign-in to the cashier program, holding only marketers.request.
@@ -4835,11 +4844,17 @@ model Marketer {
   commissionValue Decimal?               @db.Decimal(10, 2)
   /// Their own monthly tiers [{fromSeats, amount}], amount in the contract's unit. Empty: the flat rate, else the global tiers.
   commissionTiers Json?
+  /// What the marketer may book themselves from the cashier program (never paid there: the branches collect).
+  /// Not tied to any branch: a branch's own sellers are its cashiers.
+  bookTrips       Boolean                @default(true)
+  bookPackages    Boolean                @default(false)
+  bookVisits      Boolean                @default(false)
+  bookStays       Boolean                @default(false)
+  stayBookings    StayBooking[]
   employees       MarketerEmployee[]
   commissions     MarketerCommission[]
   payouts         MarketerPayout[]
 
-  @@index([branchId])
   @@index([phone])
 }
 
@@ -4873,6 +4888,7 @@ model MarketerEmployee {
   createdAt    DateTime              @default(now())
   updatedAt    DateTime              @updatedAt
   bookings     Booking[]
+  stayBookings StayBooking[]
   holdRequests MarketerHoldRequest[]
   commissions  MarketerCommission[]
 

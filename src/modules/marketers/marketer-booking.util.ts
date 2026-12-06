@@ -1,4 +1,4 @@
-import { BadRequestException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { holdAvailableTo } from '../bookings/bookings.service';
 
@@ -97,3 +97,40 @@ export async function recordMarketerBooking(db: Db, input: BookingMarketer & { c
     });
   }
 }
+
+/** What a marketer may book themselves from the cashier program, as switched on for them in the panel. */
+export type MarketerRights = { trips: boolean; packages: boolean; visits: boolean; stays: boolean };
+/** A marketer (or a marketing company's employee) booking for themselves: always unpaid, never from a branch. */
+export type SellingMarketer = { id: string; code: string; name: string; employeeId: string | null; employeeName: string | null; rights: MarketerRights };
+
+const RIGHTS_SELECT = { id: true, code: true, name: true, status: true, bookTrips: true, bookPackages: true, bookVisits: true, bookStays: true } as const;
+
+/**
+ * The marketer behind a sign-in that books as a marketer: one holding marketers.request without bookings.create (a branch's
+ * own sellers are its cashiers). Null for staff, who book from their branch as before.
+ */
+export async function sellingMarketer(db: Db | Prisma.TransactionClient, actor: { userId: string; permissions: string[] }): Promise<SellingMarketer | null> {
+  if (actor.permissions.includes('bookings.create') || !actor.permissions.includes('marketers.request')) return null;
+  const rights = (row: { bookTrips: boolean; bookPackages: boolean; bookVisits: boolean; bookStays: boolean }) => ({ trips: row.bookTrips, packages: row.bookPackages, visits: row.bookVisits, stays: row.bookStays });
+  const own = await db.marketer.findUnique({ where: { userId: actor.userId }, select: RIGHTS_SELECT });
+  if (own) {
+    if (own.status !== 'ACTIVE') throw new ForbiddenException('حساب المسوّق موقوف');
+    return { id: own.id, code: own.code, name: own.name, employeeId: null, employeeName: null, rights: rights(own) };
+  }
+  const employee = await db.marketerEmployee.findUnique({ where: { userId: actor.userId }, select: { id: true, name: true, status: true, marketer: { select: RIGHTS_SELECT } } });
+  if (!employee) throw new ForbiddenException('هذا الحساب غير مربوط بملف مسوّق');
+  if (employee.status !== 'ACTIVE' || employee.marketer.status !== 'ACTIVE') throw new ForbiddenException('حساب المسوّق موقوف');
+  const marketer = employee.marketer;
+  return { id: marketer.id, code: marketer.code, name: marketer.name, employeeId: employee.id, employeeName: employee.name, rights: rights(marketer) };
+}
+
+/** Trips, fixed packages, trips with visits and hotel-only stays are each switched on for the marketer separately. */
+export function assertMarketerMayBook(seller: SellingMarketer, what: 'trips' | 'packages' | 'visits' | 'stays') {
+  if (seller.rights[what]) return;
+  const label = { trips: 'حجز الرحلات', packages: 'حجز الباقات', visits: 'حجز الرحلات مع الزيارات', stays: 'حجز السكن فقط' }[what];
+  throw new ForbiddenException(`${label} غير مفعّل لحسابك، تواصل مع الإدارة`);
+}
+
+/** Which switch a trip booking needs: a fixed package, else a trip with visits, else an ordinary trip. */
+export const marketerBookingKind = (packageId: string | null | undefined, serviceType: string) =>
+  packageId ? ('packages' as const) : ['WITH_VISITS', 'WITH_HOTEL_VISITS', 'VISITS_ONLY'].includes(serviceType) ? ('visits' as const) : ('trips' as const);

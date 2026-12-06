@@ -61,8 +61,8 @@ export class InvoicesController {
 
   // Whoever takes a payment can hand over its receipt without being able to browse the register.
   @Get('bookings/:id')
-  @RequirePermission('invoices.view', 'collections.collect')
-  @ApiOperation({ summary: 'Everything needed to print the invoice of a booking' })
+  @RequirePermission('invoices.view', 'collections.collect', 'marketers.request')
+  @ApiOperation({ summary: 'Everything needed to print the invoice of a booking (a marketer: their own bookings only)' })
   printable(@Req() req, @Param('id') id: string) {
     return this.invoices.printable(req.user, id);
   }
