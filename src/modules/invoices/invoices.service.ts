@@ -14,6 +14,7 @@ import { CollectionsService } from '../cash/collections.service';
 import { ZatcaService } from '../zatca/zatca.service';
 import { InvoicesQuery, TaxReportQuery } from './invoices.dto';
 import { compareSeats, seatLabel } from '../../common/utils/seat-label.util';
+import { ridesBack } from '../../common/utils/linked-seats.util';
 
 const PAGE_SIZE = 50;
 const sar = (value: number) => Math.round(value) / 100;
@@ -459,7 +460,7 @@ export class InvoicesService {
             collections: { select: { amount: true } },
             cashMovements: { where: { type: 'BOOKING_REFUND' }, select: { amount: true } },
             passengers: { select: { fullName: true, seatNumber: true, cancelled: true, hotelRoom: { select: { type: true } }, ticket: { select: { status: true, cancelledAt: true, cancelledSeatNumber: true } } } },
-            trip: { select: { bookingType: true, direction: true, departureTime: true, arrivalTime: true, reverseDepartureAt: true } },
+            trip: { select: { bookingType: true, direction: true, departureTime: true, arrivalTime: true, reverseDepartureAt: true, reverseTrip: { select: { tripCode: true, departureTime: true } } } },
           },
         },
       },
@@ -498,7 +499,8 @@ export class InvoicesService {
       destination: invoice.destination,
       tripDate: invoice.tripDate,
       departureTime: booking.trip.departureTime,
-      returnTime: await this.returnTime(booking),
+      // The way back with its own trip code and day, so a round trip prints both legs, not the outbound alone.
+      ...(await this.returnLeg(booking).then((leg) => ({ returnTime: leg?.time ?? null, returnTripCode: leg?.tripCode ?? null }))),
       // The booking's own type, the same words as every other screen.
       bookingType: bookingTypeLabel(booking),
       housing: booking.stayHotel
@@ -560,22 +562,29 @@ export class InvoicesService {
     };
   }
 
-  /** The other leg of a round-trip booking if there is one, else whatever the trip itself says about coming back. */
-  private async returnTime(booking: {
+  /** The other leg of a round-trip booking if there is one, else the trip's own way back when this booking rides it. */
+  private async returnLeg(booking: {
     groupReference: string | null;
     tripId: string;
-    trip: { direction: string; departureTime: Date; arrivalTime: Date; reverseDepartureAt: Date | null };
-  }) {
+    kind: string | null;
+    trip: { direction: string; departureTime: Date; arrivalTime: Date; reverseDepartureAt: Date | null; reverseTrip: { tripCode: string; departureTime: Date } | null };
+  }): Promise<{ time: Date; tripCode: string | null } | null> {
     if (booking.groupReference) {
       const legs = await this.prisma.booking.findMany({
         where: { groupReference: booking.groupReference, tripId: { not: booking.tripId } },
-        select: { trip: { select: { departureTime: true } } },
+        select: { trip: { select: { departureTime: true, tripCode: true } } },
       });
-      const later = legs.map((leg) => leg.trip.departureTime).filter((time) => time > booking.trip.departureTime).sort((a, b) => a.getTime() - b.getTime())[0];
-      if (later) return later;
+      const later = legs
+        .map((leg) => leg.trip)
+        .filter((trip) => trip.departureTime > booking.trip.departureTime)
+        .sort((a, b) => a.departureTime.getTime() - b.departureTime.getTime())[0];
+      if (later) return { time: later.departureTime, tripCode: later.tripCode };
     }
-    if (booking.trip.reverseDepartureAt) return booking.trip.reverseDepartureAt;
-    return booking.trip.direction === 'ROUND_TRIP' ? booking.trip.arrivalTime : null;
+    // ذهاب فقط on a round-direction trip gets off at the destination: there is no way back to print.
+    if (booking.trip.direction !== 'ROUND_TRIP' || !ridesBack(booking.kind)) return null;
+    const { reverseTrip } = booking.trip;
+    if (reverseTrip) return { time: reverseTrip.departureTime, tripCode: reverseTrip.tripCode };
+    return { time: booking.trip.reverseDepartureAt ?? booking.trip.arrivalTime, tripCode: null };
   }
 
   /** The return covers the whole company, whichever branch or trip the screen is showing. */
