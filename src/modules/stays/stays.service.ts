@@ -835,7 +835,8 @@ export class StaysService {
             paymentStatus: quote.total === 0 ? 'COMPLETED' : 'PENDING',
             source: 'BRANCH',
             branchId,
-            ...(seller && { marketerId: seller.id, marketerCode: seller.code, marketerEmployeeId: seller.employeeId }),
+            // A marketer's own stay waits for a cashier's approval before it is confirmed to the customer.
+            ...(seller && { marketerId: seller.id, marketerCode: seller.code, marketerEmployeeId: seller.employeeId, marketerApproval: 'PENDING' as const }),
             createdById: actor.userId,
             createdByName: actor.name ?? null,
             idempotencyKey: key,
@@ -844,7 +845,7 @@ export class StaysService {
         for (const payment of payments) await this.collectInTx(tx, actor, stay.id, { ...payment, branchId: branchId! });
         // The customer's first booking through a marketer makes them that marketer's, as with trips.
         if (seller) await tx.user.updateMany({ where: { id: customer.id, attributedMarketerId: null }, data: { attributedMarketerId: seller.id } });
-        await this.notifications.toUser(tx, 'STAY_CONFIRMED', customer.id, {
+        if (!seller) await this.notifications.toUser(tx, 'STAY_CONFIRMED', customer.id, {
           bookingReference: reference,
           hotelName: quote.hotel.name,
           checkInDate: dayOf(quote.checkInDate),
@@ -862,6 +863,51 @@ export class StaysService {
       }
       throw err;
     }
+  }
+
+  /** A cashier approves a marketer's own stay: confirmed to the customer, still unpaid, collected at a branch. */
+  async approveMarketerStay(actor: CashActor, id: string) {
+    await this.prisma.$transaction(async (tx) => {
+      const stay = await this.lockStay(tx, id);
+      if (stay.marketerApproval !== 'PENDING' || stay.status === 'CANCELLED') throw new ConflictException('هذا الحجز لم يعد ينتظر الموافقة، ربما ردّ عليه كاشير آخر');
+      await tx.stayBooking.update({
+        where: { id },
+        data: { marketerApproval: 'APPROVED', marketerApprovedById: actor.userId, marketerApprovedByName: actor.name ?? null, marketerApprovedAt: new Date() },
+      });
+      await this.notifications.toUser(tx, 'STAY_CONFIRMED', stay.userId, {
+        bookingReference: stay.reference,
+        hotelName: stay.hotel.name,
+        checkInDate: dayOf(stay.checkIn),
+        nights: stay.nights,
+        totalPrice: formatSar(Number(stay.totalPrice)),
+      });
+    }, TX_OPTIONS);
+    return this.adminDetail(id);
+  }
+
+  /** A cashier declines a marketer's own stay: cancelled, nothing was paid. */
+  async declineMarketerStay(actor: CashActor, id: string, reason: string) {
+    const note = reason?.trim();
+    if (!note) throw new BadRequestException('اكتب سبب رفض الحجز');
+    await this.prisma.$transaction(async (tx) => {
+      const stay = await this.lockStay(tx, id);
+      if (stay.marketerApproval !== 'PENDING' || stay.status === 'CANCELLED') throw new ConflictException('هذا الحجز لم يعد ينتظر الموافقة، ربما ردّ عليه كاشير آخر');
+      await tx.stayBooking.update({
+        where: { id },
+        data: {
+          status: 'CANCELLED',
+          cancelReason: `رفض حجز المسوّق: ${note}`,
+          cancelReviewedAt: new Date(),
+          cancelReviewedById: actor.userId,
+          marketerApproval: 'DECLINED',
+          marketerApprovedById: actor.userId,
+          marketerApprovedByName: actor.name ?? null,
+          marketerApprovedAt: new Date(),
+          marketerDeclineReason: note,
+        },
+      });
+    }, TX_OPTIONS);
+    return { ok: true };
   }
 
   /** Money taken later for a stay that still owes part of its price. */
@@ -883,6 +929,7 @@ export class StaysService {
     if (fullKey && (await tx.stayCollection.findUnique({ where: { idempotencyKey: fullKey } }))) return;
     const stay = await this.lockStay(tx, id);
     if (stay.status === 'CANCELLED') throw new ConflictException('هذا الحجز ملغى');
+    if (stay.marketerApproval === 'PENDING') throw new ConflictException('حجز المسوّق ينتظر موافقة الكاشير قبل التحصيل');
     const remaining = toHalalas(stay.totalPrice) - this.paidOf(stay);
     const amount = toHalalas(payment.amount);
     if (remaining <= 0) throw new ConflictException('لا يوجد مبلغ مستحق على هذا الحجز');

@@ -428,6 +428,8 @@ export class BookingsAdminService {
         user: { select: { id: true, name: true, phone: true, walletBalance: true } },
         events: { orderBy: { createdAt: 'asc' } },
         branch: { select: { id: true, name: true } },
+        marketer: { select: { name: true } },
+        marketerEmployee: { select: { name: true } },
         stayHotel: { select: { id: true, name: true, city: true } },
         // The invoice number the cashier's payments card shows beside each payment.
         invoice: { select: { number: true, tripCode: true } },

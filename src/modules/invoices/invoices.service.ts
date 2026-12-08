@@ -452,6 +452,9 @@ export class InvoicesService {
             stayHotel: { select: { name: true } },
             branch: { select: { name: true } },
             marketerCode: true,
+            marketer: { select: { name: true } },
+            marketerEmployee: { select: { name: true } },
+            marketerApprovedByName: true,
             payment: { select: { amount: true, walletAmount: true, status: true, method: true } },
             collections: { select: { amount: true } },
             cashMovements: { where: { type: 'BOOKING_REFUND' }, select: { amount: true } },
@@ -504,6 +507,9 @@ export class InvoicesService {
       branchName: booking.branch?.name ?? null,
       // The marketer code typed at the counter, printed so the marketer's customer is recognised.
       marketerCode: booking.marketerCode ?? null,
+      // A marketer's booking is printed in their name, with the cashier who approved it.
+      marketerName: booking.marketer ? [booking.marketer.name, booking.marketerEmployee?.name].filter(Boolean).join(' · ') : null,
+      approvedByName: booking.marketerApprovedByName ?? null,
       // Only where it can board anyone. Everything else prints the plain reference, which only finds the booking.
       boardingCode: booking.source === 'BRANCH' && booking.status !== 'CANCELLED' ? signPaperCode(paperReferenceOf(booking), this.config.getOrThrow('TICKET_SIGNING_SECRET')) : null,
       // How the booking's price was reached, so two bookings of the same trip at different prices can be told apart.

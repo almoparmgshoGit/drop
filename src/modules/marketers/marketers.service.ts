@@ -66,6 +66,9 @@ const BOOKING_SELECT = {
   collections: { select: { amount: true } },
   cashMovements: { where: { type: 'BOOKING_REFUND' as const }, select: { amount: true } },
   marketerEmployee: { select: { id: true, name: true } },
+  marketerApproval: true,
+  marketerApprovedByName: true,
+  marketerDeclineReason: true,
 } satisfies Prisma.BookingSelect;
 type MarketerBooking = Prisma.BookingGetPayload<{ select: typeof BOOKING_SELECT }>;
 
@@ -243,7 +246,8 @@ export class MarketersService {
     const seats = seatsOf(booking);
     const boarded = boardedOf(booking);
     const { remaining } = netBookingFigures(booking);
-    const state = booking.status === 'CANCELLED' ? 'CANCELLED' : boarded > 0 ? 'BOARDED' : remaining === 0 ? 'PAID' : 'UNPAID';
+    // A marketer's own booking first waits for a cashier, and a declined one says so rather than «cancelled».
+    const state = booking.marketerApproval === 'DECLINED' ? 'DECLINED' : booking.marketerApproval === 'PENDING' && booking.status !== 'CANCELLED' ? 'AWAITING_APPROVAL' : booking.status === 'CANCELLED' ? 'CANCELLED' : boarded > 0 ? 'BOARDED' : remaining === 0 ? 'PAID' : 'UNPAID';
     const stored = booking.marketerCommission;
     // Stored once due; before that, what it earns at the tier reached so far once everyone boards.
     const commission = stored ? (stored.status === 'VOID' ? 0 : Number(stored.amount)) : booking.status === 'CANCELLED' ? 0 : sar(figureCommission(booking, contract, soldThisMonth).expected);
@@ -264,6 +268,8 @@ export class MarketersService {
       total: Number(booking.totalPrice),
       remaining: sar(remaining),
       commission,
+      approvedByName: booking.marketerApprovedByName,
+      declineReason: booking.marketerDeclineReason,
       commissionStatus: stored?.status ?? (booking.status === 'CANCELLED' ? 'VOID' : 'PENDING'),
       netAfterCommission: sar(halalas(booking.totalPrice) - halalas(commission)),
     };

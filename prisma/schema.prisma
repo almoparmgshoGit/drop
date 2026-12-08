@@ -1322,119 +1322,126 @@ model Seat {
 }
 
 model Booking {
-  id                    String               @id @default(uuid())
-  bookingReference      String               @unique
-  userId                String
-  user                  User                 @relation(fields: [userId], references: [id])
-  tripId                String
-  trip                  Trip                 @relation(fields: [tripId], references: [id])
-  status                BookingStatus        @default(PENDING)
-  groupReference        String?
-  category              BookingCategory      @default(FAMILY)
+  id                     String               @id @default(uuid())
+  bookingReference       String               @unique
+  userId                 String
+  user                   User                 @relation(fields: [userId], references: [id])
+  tripId                 String
+  trip                   Trip                 @relation(fields: [tripId], references: [id])
+  status                 BookingStatus        @default(PENDING)
+  groupReference         String?
+  category               BookingCategory      @default(FAMILY)
   /// The room type the customer asked for; staff place them in actual rooms later.
-  roomChoice            RoomType?
+  roomChoice             RoomType?
   /// How many private rooms the booking took: more than one when the travellers outnumber what one room holds.
-  privateRooms          Int                  @default(1)
+  privateRooms           Int                  @default(1)
   /// What housing added to the subtotal when booked, kept so later price changes do not rewrite it.
-  housingAmount         Decimal              @default(0) @db.Decimal(10, 2)
-  source                BookingSource        @default(APP)
-  branchId              String?
-  branch                Branch?              @relation(fields: [branchId], references: [id], onDelete: Restrict)
-  kind                  BookingKind?
-  leg                   BookingLeg?
+  housingAmount          Decimal              @default(0) @db.Decimal(10, 2)
+  source                 BookingSource        @default(APP)
+  branchId               String?
+  branch                 Branch?              @relation(fields: [branchId], references: [id], onDelete: Restrict)
+  kind                   BookingKind?
+  leg                    BookingLeg?
   /// What was bought; every screen labels the booking from this and its kind, never from the trip's type.
-  serviceType           BookingServiceType   @default(TRANSPORT_ONLY)
+  serviceType            BookingServiceType   @default(TRANSPORT_ONLY)
   /// The hotel chosen when the booking was made. Staff still place the customer in actual rooms.
-  stayHotelId           String?
-  stayHotel             Hotel?               @relation(fields: [stayHotelId], references: [id], onDelete: Restrict)
-  stayCheckIn           DateTime?            @db.Date
-  stayCheckOut          DateTime?            @db.Date
-  stayNights            Int?
+  stayHotelId            String?
+  stayHotel              Hotel?               @relation(fields: [stayHotelId], references: [id], onDelete: Restrict)
+  stayCheckIn            DateTime?            @db.Date
+  stayCheckOut           DateTime?            @db.Date
+  stayNights             Int?
   /// The employee who registered it at a branch.
-  createdById           String?
-  createdByName         String?
+  createdById            String?
+  createdByName          String?
   /// The marketer whose code was typed at the counter, and the code as printed on the invoice.
-  marketerId            String?
-  marketer              Marketer?            @relation(fields: [marketerId], references: [id], onDelete: SetNull)
-  marketerCode          String?
+  marketerId             String?
+  marketer               Marketer?            @relation(fields: [marketerId], references: [id], onDelete: SetNull)
+  marketerCode           String?
   /// The marketing company's employee who brought the customer.
-  marketerEmployeeId    String?
-  marketerEmployee      MarketerEmployee?    @relation(fields: [marketerEmployeeId], references: [id], onDelete: SetNull)
+  marketerEmployeeId     String?
+  marketerEmployee       MarketerEmployee?    @relation(fields: [marketerEmployeeId], references: [id], onDelete: SetNull)
+  /// A booking a marketer made themselves waits for a cashier's approval; null for every other booking.
+  marketerApproval       MarketerApproval?
+  marketerApprovedById   String?
+  marketerApprovedByName String?
+  marketerApprovedAt     DateTime?
+  marketerDeclineReason  String?
   /// The marketer's commission on this booking, once its trip left or a passenger boarded.
-  marketerCommission    MarketerCommission?
-  subtotal              Decimal              @default(0) @db.Decimal(10, 2)
-  discountAmount        Decimal              @default(0) @db.Decimal(10, 2)
-  walletAmount          Decimal              @default(0) @db.Decimal(10, 2)
-  vatAmount             Decimal              @default(0) @db.Decimal(10, 2)
-  totalPrice            Decimal              @db.Decimal(10, 2)
+  marketerCommission     MarketerCommission?
+  subtotal               Decimal              @default(0) @db.Decimal(10, 2)
+  discountAmount         Decimal              @default(0) @db.Decimal(10, 2)
+  walletAmount           Decimal              @default(0) @db.Decimal(10, 2)
+  vatAmount              Decimal              @default(0) @db.Decimal(10, 2)
+  totalPrice             Decimal              @db.Decimal(10, 2)
   /// A price typed by staff instead of the listed one: the difference (negative is a reduction), why, and who typed it.
-  priceAdjustment       Decimal              @default(0) @db.Decimal(10, 2)
-  priceAdjustmentReason String?
-  priceAdjustedById     String?
-  priceAdjustedByName   String?
-  couponId              String?
-  coupon                Coupon?              @relation(fields: [couponId], references: [id], onDelete: SetNull)
+  priceAdjustment        Decimal              @default(0) @db.Decimal(10, 2)
+  priceAdjustmentReason  String?
+  priceAdjustedById      String?
+  priceAdjustedByName    String?
+  couponId               String?
+  coupon                 Coupon?              @relation(fields: [couponId], references: [id], onDelete: SetNull)
   /// The home banner the customer booked from, when its reward was applied to this booking.
-  bannerId              String?
-  banner                HomeBanner?          @relation(fields: [bannerId], references: [id], onDelete: SetNull)
-  boardingPointId       String?
-  boardingPointName     String?
-  boardingPointTime     String?
+  bannerId               String?
+  banner                 HomeBanner?          @relation(fields: [bannerId], references: [id], onDelete: SetNull)
+  boardingPointId        String?
+  boardingPointName      String?
+  boardingPointTime      String?
   /// Multi-city route: the city the passenger boards in and the destination they leave the bus at. Null is the trip's origin / last destination.
-  boardingCity          String?
-  dropOffCity           String?
-  cancelReason          String?
-  cancelRequestedAt     DateTime?
-  cancelReviewNote      String?
+  boardingCity           String?
+  dropOffCity            String?
+  cancelReason           String?
+  cancelRequestedAt      DateTime?
+  cancelReviewNote       String?
   /// The part of the review the customer may read; cancelReviewNote can hold an internal reason.
-  cancelCustomerNote    String?
-  cancelReviewedById    String?
-  cancelReviewedAt      DateTime?
+  cancelCustomerNote     String?
+  cancelReviewedById     String?
+  cancelReviewedAt       DateTime?
   /// Credited to the wallet. Cash handed back lives in cashMovements and everything else in externalRefunded.
-  refundAmount          Decimal?             @db.Decimal(10, 2)
+  refundAmount           Decimal?             @db.Decimal(10, 2)
   /// Confirmed as returned to the customer's card, network or transfer.
-  externalRefunded      Decimal              @default(0) @db.Decimal(10, 2)
-  idempotencyKey        String?              @unique
+  externalRefunded       Decimal              @default(0) @db.Decimal(10, 2)
+  idempotencyKey         String?              @unique
   /// Hidden by staff from the customer's bookings list in the app; the booking itself is unchanged.
-  appHidden             Boolean              @default(false)
-  createdAt             DateTime             @default(now())
-  updatedAt             DateTime             @updatedAt
-  passengers            BookingPassenger[]
-  tickets               Ticket[]
-  payment               Payment?
-  events                BookingEvent[]
-  hotelComplaints       HotelComplaint[]
-  customerComplaints    CustomerComplaint[]
-  cashMovements         CashMovement[]
-  collections           BookingCollection[]
-  paymentTransactions   PaymentTransaction[]
-  compensation          TicketCompensation?
+  appHidden              Boolean              @default(false)
+  createdAt              DateTime             @default(now())
+  updatedAt              DateTime             @updatedAt
+  passengers             BookingPassenger[]
+  tickets                Ticket[]
+  payment                Payment?
+  events                 BookingEvent[]
+  hotelComplaints        HotelComplaint[]
+  customerComplaints     CustomerComplaint[]
+  cashMovements          CashMovement[]
+  collections            BookingCollection[]
+  paymentTransactions    PaymentTransaction[]
+  compensation           TicketCompensation?
   /// When the customer was told the bus left their point; each message goes once, however often the crew's status changes.
-  lateAlertAt           DateTime?
+  lateAlertAt            DateTime?
   /// When the customer was told their ticket stopped.
-  stoppedAlertAt        DateTime?
-  invoice               Invoice?
-  creditNotes           CreditNote[]
-  debitNotes            DebitNote[]
-  loyaltyTransactions   LoyaltyTransaction[]
-  pointsRedeemed        Int                  @default(0)
-  pointsDiscount        Decimal              @default(0) @db.Decimal(10, 2)
-  loyaltyPlan           Json?
-  loyaltySettledAt      DateTime?
+  stoppedAlertAt         DateTime?
+  invoice                Invoice?
+  creditNotes            CreditNote[]
+  debitNotes             DebitNote[]
+  loyaltyTransactions    LoyaltyTransaction[]
+  pointsRedeemed         Int                  @default(0)
+  pointsDiscount         Decimal              @default(0) @db.Decimal(10, 2)
+  loyaltyPlan            Json?
+  loyaltySettledAt       DateTime?
   /// The customer-built package this booking belongs to.
-  customPackageId       String?
-  customPackage         Package?             @relation("CustomPackageBookings", fields: [customPackageId], references: [id], onDelete: Restrict)
+  customPackageId        String?
+  customPackage          Package?             @relation("CustomPackageBookings", fields: [customPackageId], references: [id], onDelete: Restrict)
   /// The fixed package this booking was sold as. Its trip may be on a package and still be sold as an ordinary trip, so this, not the trip, says which.
-  packageId             String?
-  package               Package?             @relation("FixedPackageBookings", fields: [packageId], references: [id], onDelete: Restrict)
+  packageId              String?
+  package                Package?             @relation("FixedPackageBookings", fields: [packageId], references: [id], onDelete: Restrict)
   /// The seat price charged when booked (after flexible pricing) and the trip's listed price at that moment. Null on older bookings.
-  seatPrice             Decimal?             @db.Decimal(10, 2)
-  seatBasePrice         Decimal?             @db.Decimal(10, 2)
+  seatPrice              Decimal?             @db.Decimal(10, 2)
+  seatBasePrice          Decimal?             @db.Decimal(10, 2)
   /// The secret in the public tracking link the customer shares with family. Made on first share, and only opens the trip's live position until it ends.
-  trackingToken         String?              @unique
+  trackingToken          String?              @unique
   /// One per leg it rode: the outbound, and on a round trip the way back on its reverse.
-  ratings               TripRating[]
+  ratings                TripRating[]
 
+  @@index([marketerApproval])
   @@index([userId])
   @@index([tripId])
   @@index([status])
@@ -3733,6 +3740,13 @@ model TripRating {
   @@index([tripId, createdAt])
 }
 
+/// A marketer's own booking: made in the cashier program, it holds its seats until a cashier approves or declines it.
+enum MarketerApproval {
+  PENDING
+  APPROVED
+  DECLINED
+}
+
 enum StayBookingStatus {
   CONFIRMED
   CANCEL_REQUESTED
@@ -3742,66 +3756,73 @@ enum StayBookingStatus {
 
 /// A hotel stay a customer booked alone from the app ("سكن فقط"), with no trip. Staff arrange the rooms with the hotel.
 model StayBooking {
-  id                 String            @id @default(uuid())
-  reference          String            @unique
-  number             Int               @unique @default(autoincrement())
-  userId             String
-  user               User              @relation(fields: [userId], references: [id])
-  hotelId            String
-  hotel              Hotel             @relation(fields: [hotelId], references: [id], onDelete: Restrict)
+  id                     String            @id @default(uuid())
+  reference              String            @unique
+  number                 Int               @unique @default(autoincrement())
+  userId                 String
+  user                   User              @relation(fields: [userId], references: [id])
+  hotelId                String
+  hotel                  Hotel             @relation(fields: [hotelId], references: [id], onDelete: Restrict)
   /// The hotel's city when booked.
-  city               String
-  checkIn            DateTime          @db.Date
-  checkOut           DateTime          @db.Date
-  nights             Int
-  roomChoice         RoomType
-  guests             Int
-  rooms              Int               @default(1)
+  city                   String
+  checkIn                DateTime          @db.Date
+  checkOut               DateTime          @db.Date
+  nights                 Int
+  roomChoice             RoomType
+  guests                 Int
+  rooms                  Int               @default(1)
   /// Staff marked the first night an early check-in. What it costs the company is earlyCheckInCost (rooms or beds × the
   /// hotel's early check-in rate when marked). Between the company and the hotel: never sent to the app or printed for the customer.
-  earlyCheckIn       Boolean           @default(false)
-  earlyCheckInCost   Decimal?          @db.Decimal(10, 2)
-  guestNames         Json?
+  earlyCheckIn           Boolean           @default(false)
+  earlyCheckInCost       Decimal?          @db.Decimal(10, 2)
+  guestNames             Json?
   /// Each guest as a branch typed them: fullName, idNumber, phone, gender, nationality. The app sends names only.
-  guestList          Json?
-  notes              String?
+  guestList              Json?
+  notes                  String?
   /// APP when the customer booked it; BRANCH when an office employee booked it for them from the panel.
-  source             BookingSource     @default(APP)
-  branchId           String?
-  branch             Branch?           @relation(fields: [branchId], references: [id], onDelete: Restrict)
-  createdById        String?
+  source                 BookingSource     @default(APP)
+  branchId               String?
+  branch                 Branch?           @relation(fields: [branchId], references: [id], onDelete: Restrict)
+  createdById            String?
   /// The marketer who booked this stay from the cashier program (or whose code was typed), as on trip bookings.
-  marketerId         String?
-  marketer           Marketer?         @relation(fields: [marketerId], references: [id], onDelete: SetNull)
-  marketerCode       String?
-  marketerEmployeeId String?
-  marketerEmployee   MarketerEmployee? @relation(fields: [marketerEmployeeId], references: [id], onDelete: SetNull)
-  createdByName      String?
+  marketerId             String?
+  marketer               Marketer?         @relation(fields: [marketerId], references: [id], onDelete: SetNull)
+  marketerCode           String?
+  marketerEmployeeId     String?
+  marketerEmployee       MarketerEmployee? @relation(fields: [marketerEmployeeId], references: [id], onDelete: SetNull)
+  /// A booking a marketer made themselves waits for a cashier's approval; null for every other booking.
+  marketerApproval       MarketerApproval?
+  marketerApprovedById   String?
+  marketerApprovedByName String?
+  marketerApprovedAt     DateTime?
+  marketerDeclineReason  String?
+  createdByName          String?
   /// Prices include VAT, as trip bookings do; vatAmount is the part of totalPrice that is VAT.
-  subtotal           Decimal           @db.Decimal(10, 2)
-  vatAmount          Decimal           @default(0) @db.Decimal(10, 2)
+  subtotal               Decimal           @db.Decimal(10, 2)
+  vatAmount              Decimal           @default(0) @db.Decimal(10, 2)
   /// Paid from the wallet's ordinary balance; transport-only credit never pays for housing.
-  walletAmount       Decimal           @default(0) @db.Decimal(10, 2)
-  totalPrice         Decimal           @db.Decimal(10, 2)
-  paidOnline         Decimal           @default(0) @db.Decimal(10, 2)
-  paymentMethod      String
-  paymentStatus      String
+  walletAmount           Decimal           @default(0) @db.Decimal(10, 2)
+  totalPrice             Decimal           @db.Decimal(10, 2)
+  paidOnline             Decimal           @default(0) @db.Decimal(10, 2)
+  paymentMethod          String
+  paymentStatus          String
   /// COMPLETED is set on read once check-out has passed; the row itself keeps CONFIRMED.
-  status             StayBookingStatus @default(CONFIRMED)
-  idempotencyKey     String?           @unique
-  cancelReason       String?
-  cancelRequestedAt  DateTime?
-  cancelReviewedAt   DateTime?
-  cancelReviewedById String?
-  cancelReviewNote   String?
-  refundAmount       Decimal?          @db.Decimal(10, 2)
-  createdAt          DateTime          @default(now())
-  updatedAt          DateTime          @updatedAt
-  rating             HotelRating?
+  status                 StayBookingStatus @default(CONFIRMED)
+  idempotencyKey         String?           @unique
+  cancelReason           String?
+  cancelRequestedAt      DateTime?
+  cancelReviewedAt       DateTime?
+  cancelReviewedById     String?
+  cancelReviewNote       String?
+  refundAmount           Decimal?          @db.Decimal(10, 2)
+  createdAt              DateTime          @default(now())
+  updatedAt              DateTime          @updatedAt
+  rating                 HotelRating?
   /// What a branch took for the stay, at booking or later; the rest of totalPrice is still owed.
-  collections        StayCollection[]
-  cashMovements      CashMovement[]
+  collections            StayCollection[]
+  cashMovements          CashMovement[]
 
+  @@index([marketerApproval])
   @@index([userId])
   @@index([hotelId, checkIn])
   @@index([branchId])

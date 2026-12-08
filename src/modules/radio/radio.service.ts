@@ -110,8 +110,20 @@ export class RadioService {
     });
     if (!trip) throw new NotFoundException('الرحلة غير موجودة');
     const crew = trip.drivers.length > 0 || trip.supervisors.length > 0;
-    if (!crew && !this.manages(actor)) throw new ForbiddenException('هذه القناة لطاقم الرحلة فقط');
+    if (!crew && !this.manages(actor) && !this.runsTrips(actor)) throw new ForbiddenException('هذه القناة لطاقم الرحلة والتشغيل فقط');
     return trip;
+  }
+
+  /** Operations staff (radio users who run or staff trips) may join any trip's channel from the operations board. */
+  private runsTrips(actor: { permissions: string[] }) {
+    return actor.permissions.includes('radio.use') && ['trips.start', 'trips.manage', 'trips.crew'].some((key) => actor.permissions.includes(key));
+  }
+
+  /** One trip's channel asked for by name (the operations board tunes to it), when it is on the air. */
+  private async requestedTrip(actor: RadioActor, tripId: string) {
+    const trip = await this.tripAccess(actor, tripId);
+    if (trip.arrivalTime && trip.arrivalTime.getTime() < Date.now() - TRIP_AFTER_ARRIVAL_MS) throw new ForbiddenException('انتهت قناة هذه الرحلة');
+    return { room: tripRoom(trip.id), kind: 'TRIP' as const, id: trip.id, ...tripLabel(trip), canTalk: true, adminOnly: false };
   }
 
   /** Who may hear a room, and talk on it; throws when they may not hear it. */
@@ -134,9 +146,17 @@ export class RadioService {
   }
 
   /** The channels this employee hears now, trips first, with the invitations waiting for an answer. */
-  async channels(actor: RadioActor) {
+  async channels(actor: RadioActor, tripId?: string) {
     if (actor.role === 'PASSENGER') throw new ForbiddenException('اللاسلكي للموظفين فقط');
     const config = radioConfig();
+    // A trip asked for by the operations board joins the list even when the employee is not its crew.
+    let tripError: string | null = null;
+    const extra = tripId
+      ? await this.requestedTrip(actor, tripId).catch((err) => {
+          tripError = err instanceof Error ? err.message : String(err);
+          return null;
+        })
+      : null;
     const [channels, trips, invites] = await Promise.all([
       this.prisma.radioChannel.findMany({
         where: { isActive: true },
@@ -152,6 +172,7 @@ export class RadioService {
     ]);
 
     const list = [
+      ...(extra && !trips.some((trip) => trip.id === extra.id) ? [extra] : []),
       ...trips.map((trip) => ({ room: tripRoom(trip.id), kind: 'TRIP' as const, id: trip.id, ...tripLabel(trip), canTalk: true, adminOnly: false })),
       ...channels.flatMap((channel) => {
         const access = this.accessOf(channel, actor, channel.members[0]);
@@ -182,6 +203,8 @@ export class RadioService {
       url: config?.url ?? null,
       recording: !!config?.recording,
       channels: list.map((item) => ({ ...item, lastAt: lastAt.get(item.room) ?? null })),
+      /** Why the trip asked for could not be added (not allowed, or its channel is off the air). */
+      tripError,
       invites: invites.map((invite) => ({ id: invite.id, invitedAt: invite.createdAt, channelId: invite.channel.id, name: invite.channel.name, description: invite.channel.description })),
     };
   }

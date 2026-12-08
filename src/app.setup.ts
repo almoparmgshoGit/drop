@@ -2,6 +2,14 @@ import { INestApplication, ValidationPipe } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { NestExpressApplication } from '@nestjs/platform-express';
 import helmet from 'helmet';
+import { join } from 'path';
+
+/**
+ * Where the cashier program fetches its updates (its screens, and now and then a new installer). Linked from nowhere and
+ * never listed: only the program knows the address (durob-cashier/src/updates.js). The files are copied into
+ * public/cashier-updates by `npm run publish:cashier` in durob-cashier and go up with the server.
+ */
+export const CASHIER_UPDATES_PATH = 'cx-0b31ab4b8629543f9d5db084';
 
 const DEV_ORIGINS = ['http://localhost:3000', 'http://localhost:8081'];
 
@@ -21,6 +29,15 @@ export function configureApp(app: INestApplication) {
   });
 
   app.setGlobalPrefix('api/v1');
+
+  // Files named by their content never change, so they may be cached; the list of the latest version never is.
+  (app as NestExpressApplication).useStaticAssets(join(__dirname, '..', 'public', 'cashier-updates'), {
+    prefix: `/api/v1/${CASHIER_UPDATES_PATH}/`,
+    index: false,
+    redirect: false,
+    dotfiles: 'ignore',
+    setHeaders: (res, file) => res.setHeader('Cache-Control', file.endsWith('manifest.json') ? 'no-store' : 'public, max-age=31536000, immutable'),
+  });
 
   app.useGlobalPipes(
     new ValidationPipe({

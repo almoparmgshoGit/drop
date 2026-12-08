@@ -3,6 +3,7 @@ import { FilesInterceptor } from '@nestjs/platform-express';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
 import { Public, RequirePermission } from '../../common/decorators/auth.decorators';
+import { DeclineDto } from '../marketers/marketers.dto';
 import {
   AdminCancelStayDto,
   AdminStaysQuery,
@@ -122,6 +123,22 @@ class AdminStaysController {
   @ApiOperation({ summary: 'Book a stay for a customer at the counter (paid in full, in part or not yet), or a marketer own unpaid stay' })
   branchCreate(@Req() req, @Body() dto: CreateBranchStayDto) {
     return this.stays.branchCreate(req.user, dto);
+  }
+
+  @Post(':id/marketer-approve')
+  @HttpCode(200)
+  @RequirePermission('bookings.create', 'marketers.view')
+  @ApiOperation({ summary: 'Approve a marketer own stay: confirmed, still unpaid, collected at a branch' })
+  approveMarketer(@Req() req, @Param('id') id: string) {
+    return this.stays.approveMarketerStay(req.user, id);
+  }
+
+  @Post(':id/marketer-decline')
+  @HttpCode(200)
+  @RequirePermission('bookings.create', 'marketers.view')
+  @ApiOperation({ summary: 'Decline a marketer own stay: cancelled, nothing was paid' })
+  declineMarketer(@Req() req, @Param('id') id: string, @Body() dto: DeclineDto) {
+    return this.stays.declineMarketerStay(req.user, id, dto.reason ?? '');
   }
 
   @Post(':id/collect')

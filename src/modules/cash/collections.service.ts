@@ -17,6 +17,8 @@ const PAGE_SIZE = 50;
 const TX_OPTIONS = { maxWait: 10_000, timeout: 30_000 };
 // A booking under cancellation review may be refunded, so it is not chased for more money.
 const COLLECTIBLE: BookingStatus[] = ['PENDING', 'CONFIRMED', 'BOARDED'];
+/** A marketer's booking still waiting for a cashier's approval is not owed yet. */
+const NOT_AWAITING_APPROVAL: Prisma.BookingWhereInput = { OR: [{ marketerApproval: null }, { marketerApproval: { not: 'PENDING' } }] };
 const PAYMENT_METHOD: Record<CollectionMethod, string> = { CASH: 'cash', NETWORK: 'network', TRANSFER: 'transfer' };
 
 const periodFilter = (period: CollectionPeriod, now: Date): Prisma.DateTimeFilter | undefined => {
@@ -116,6 +118,7 @@ export class CollectionsService {
     const departure = periodFilter(query.period ?? 'week', now);
     const where: Prisma.BookingWhereInput = {
       ...scope,
+      AND: [NOT_AWAITING_APPROVAL],
       status: { in: COLLECTIBLE },
       ...(departure && { trip: { departureTime: departure } }),
     };
@@ -144,7 +147,7 @@ export class CollectionsService {
         },
       }),
       this.prisma.booking.findMany({
-        where: { ...scope, status: { in: COLLECTIBLE }, trip: { departureTime: periodFilter('overdue', now) }, payment: { status: { notIn: PAID_PAYMENT_STATUSES } } },
+        where: { ...scope, AND: [NOT_AWAITING_APPROVAL], status: { in: COLLECTIBLE }, trip: { departureTime: periodFilter('overdue', now) }, payment: { status: { notIn: PAID_PAYMENT_STATUSES } } },
         select: { payment: { select: { amount: true, walletAmount: true, status: true } }, collections: { select: { amount: true } } },
       }),
     ]);
@@ -310,6 +313,7 @@ export class CollectionsService {
     if (!booking) throw new NotFoundException('الحجز غير موجود');
     if (booking.status === 'CANCELLED') throw new ConflictException('هذا الحجز ملغى');
     if (booking.status === 'PENDING_CANCELLATION_REVIEW') throw new ConflictException('هذا الحجز بانتظار مراجعة الإلغاء');
+    if (booking.marketerApproval === 'PENDING') throw new ConflictException('حجز المسوّق ينتظر موافقة الكاشير قبل التحصيل');
 
     const { remaining, isPaid } = paymentFigures(booking.payment, booking.collections);
     if (!booking.payment || isPaid || remaining === 0) throw new ConflictException('لا يوجد مبلغ مستحق على هذا الحجز');

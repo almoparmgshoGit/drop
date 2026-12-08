@@ -75,8 +75,8 @@ export class RadioController {
 
   @Get('channels')
   @ApiOperation({ summary: 'The radio channels the employee hears now, and invitations waiting' })
-  channels(@Req() req) {
-    return this.radio.channels(req.user);
+  channels(@Req() req, @Query('trip') trip?: string) {
+    return this.radio.channels(req.user, typeof trip === 'string' && trip ? trip.slice(0, 60) : undefined);
   }
 
   @Post('rooms/:room/token')

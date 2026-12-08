@@ -1,4 +1,5 @@
-import { Body, Controller, Get, Param, Post, Query, Req } from '@nestjs/common';
+import { Body, Controller, Get, HttpCode, Param, Post, Query, Req } from '@nestjs/common';
+import { DeclineDto } from '../marketers/marketers.dto';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { RequirePermission } from '../../common/decorators/auth.decorators';
 import { BranchBookingsService } from './branch-bookings.service';
@@ -9,6 +10,36 @@ import { BranchQuery, CreateJourneyDto, CustomerLookupQuery, JourneyQuoteDto, Re
 @ApiBearerAuth()
 export class BranchBookingsController {
   constructor(private bookings: BranchBookingsService) {}
+
+  @Get('marketer-approvals')
+  @RequirePermission('bookings.create', 'marketers.view')
+  @ApiOperation({ summary: 'Bookings and stays marketers made themselves, waiting for a cashier' })
+  marketerApprovals() {
+    return this.bookings.marketerApprovals();
+  }
+
+  @Get('marketer-approvals/count')
+  @RequirePermission('bookings.create', 'marketers.view')
+  @ApiOperation({ summary: 'How many marketer bookings wait for a cashier' })
+  marketerApprovalsCount() {
+    return this.bookings.marketerApprovalsCount();
+  }
+
+  @Post('marketer-approvals/:key/approve')
+  @HttpCode(200)
+  @RequirePermission('bookings.create', 'marketers.view')
+  @ApiOperation({ summary: 'Approve a marketer booking group: confirmed, invoiced, unpaid until a branch collects' })
+  approveMarketer(@Req() req, @Param('key') key: string) {
+    return this.bookings.approveMarketerBooking(req.user, key);
+  }
+
+  @Post('marketer-approvals/:key/decline')
+  @HttpCode(200)
+  @RequirePermission('bookings.create', 'marketers.view')
+  @ApiOperation({ summary: 'Decline a marketer booking group: cancelled and its seats freed' })
+  declineMarketer(@Req() req, @Param('key') key: string, @Body() dto: DeclineDto) {
+    return this.bookings.declineMarketerBooking(req.user, key, dto.reason ?? '');
+  }
 
   @Get('context')
   @RequirePermission('bookings.create', 'marketers.request')

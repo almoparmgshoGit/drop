@@ -1056,9 +1056,11 @@ export class BranchBookingsService {
               groupReference,
               userId: customer.id,
               tripId: leg.trip.id,
-              status: 'CONFIRMED',
+              // A marketer's own booking holds its seats unconfirmed until a cashier approves it.
+              status: seller ? 'PENDING' : 'CONFIRMED',
               source: 'BRANCH',
               branchId,
+              ...(seller && { marketerApproval: 'PENDING' as const }),
               category,
               kind: dto.kind,
               // Sold as a fixed package: its outbound and its return both carry it.
@@ -1143,10 +1145,11 @@ export class BranchBookingsService {
         if (created[0]) await recordMarketerBooking(tx, { ...credit, customerId: customer.id, bookingId: created[0].id });
         if (edit) await this.carryOver(tx, actor, edit, created.map((row) => row.id), carried, walletShares, quote.legs.map((leg) => leg.total - leg.housing));
         if (payments.length > 0) await this.takePayments(tx, actor, branchId!, created, payments);
-        await this.notifications.toBookingOwners(tx, 'BOOKING_CONFIRMED', created.map((booking) => booking.id));
+        // A marketer's booking is confirmed to the customer, and invoiced, only once a cashier approves it.
+        if (!seller) await this.notifications.toBookingOwners(tx, 'BOOKING_CONFIRMED', created.map((booking) => booking.id));
         if (!edit && branchId) for (const booking of created) await this.notifications.toBranchStaffAboutBooking(tx, 'STAFF_NEW_BOOKING', branchId, booking.id, { exceptUserId: actor.userId });
         // Last, so a failure earlier in the booking does not burn an invoice number.
-        for (const booking of created) await this.invoices.ensure(tx, booking.id);
+        if (!seller) for (const booking of created) await this.invoices.ensure(tx, booking.id);
         return groupReference;
       }, TX_OPTIONS);
       return await this.summary(group);
@@ -1341,6 +1344,156 @@ export class BranchBookingsService {
       paid: toSar(total - remaining),
       remaining: toSar(remaining),
     };
+  }
+
+  // ---------------------------------------------------------------- a marketer's bookings waiting for a cashier
+
+  /**
+   * Bookings marketers made themselves, waiting for a cashier: trips (one row per booking group) and hotel-only stays.
+   * A marketer belongs to no branch, so every counter sees them; the first cashier to answer decides.
+   */
+  async marketerApprovals() {
+    const [bookings, stays] = await Promise.all([
+      this.prisma.booking.findMany({
+        where: { marketerApproval: 'PENDING', status: { not: 'CANCELLED' } },
+        orderBy: { createdAt: 'asc' },
+        select: {
+          id: true,
+          groupReference: true,
+          bookingReference: true,
+          leg: true,
+          kind: true,
+          serviceType: true,
+          packageId: true,
+          totalPrice: true,
+          createdAt: true,
+          createdByName: true,
+          marketerCode: true,
+          marketer: { select: { name: true } },
+          marketerEmployee: { select: { name: true } },
+          user: { select: { name: true, phone: true } },
+          package: { select: { name: true } },
+          trip: { select: { tripCode: true, origin: true, destination: true, departureTime: true } },
+          passengers: { where: { cancelled: false }, select: { fullName: true, seatNumber: true } },
+        },
+      }),
+      this.prisma.stayBooking.findMany({
+        where: { marketerApproval: 'PENDING', status: { not: 'CANCELLED' } },
+        orderBy: { createdAt: 'asc' },
+        select: {
+          id: true,
+          reference: true,
+          totalPrice: true,
+          createdAt: true,
+          createdByName: true,
+          marketerCode: true,
+          checkIn: true,
+          nights: true,
+          guests: true,
+          rooms: true,
+          marketer: { select: { name: true } },
+          marketerEmployee: { select: { name: true } },
+          user: { select: { name: true, phone: true } },
+          hotel: { select: { name: true, city: true } },
+        },
+      }),
+    ]);
+    const groups = new Map<string, typeof bookings>();
+    for (const row of bookings) {
+      const key = row.groupReference ?? row.id;
+      groups.set(key, [...(groups.get(key) ?? []), row]);
+    }
+    const trips = [...groups].map(([groupReference, legs]) => {
+      const first = legs[0];
+      return {
+        kind: 'TRIP' as const,
+        key: groupReference,
+        reference: first.bookingReference,
+        createdAt: first.createdAt,
+        marketer: { code: first.marketerCode, name: first.marketer?.name ?? null, employeeName: first.marketerEmployee?.name ?? null, bookedBy: first.createdByName },
+        customer: first.user,
+        packageName: first.package?.name ?? null,
+        serviceType: first.serviceType,
+        total: toSar(legs.reduce((sum, leg) => sum + halalas(leg.totalPrice), 0)),
+        legs: legs.map((leg) => ({
+          id: leg.id,
+          reference: leg.bookingReference,
+          leg: leg.leg,
+          trip: leg.trip,
+          passengers: leg.passengers,
+        })),
+      };
+    });
+    const stayRows = stays.map((stay) => ({
+      kind: 'STAY' as const,
+      key: stay.id,
+      reference: stay.reference,
+      createdAt: stay.createdAt,
+      marketer: { code: stay.marketerCode, name: stay.marketer?.name ?? null, employeeName: stay.marketerEmployee?.name ?? null, bookedBy: stay.createdByName },
+      customer: stay.user,
+      total: Number(stay.totalPrice),
+      hotel: stay.hotel,
+      checkIn: stay.checkIn,
+      nights: stay.nights,
+      guests: stay.guests,
+      rooms: stay.rooms,
+    }));
+    return [...trips, ...stayRows].sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
+  }
+
+  /** How many wait, for the counter's badge. */
+  async marketerApprovalsCount() {
+    const [trips, stays] = await Promise.all([
+      this.prisma.booking.groupBy({ by: ['groupReference'], where: { marketerApproval: 'PENDING', status: { not: 'CANCELLED' } } }),
+      this.prisma.stayBooking.count({ where: { marketerApproval: 'PENDING', status: { not: 'CANCELLED' } } }),
+    ]);
+    return { count: trips.length + stays };
+  }
+
+  /** The marketer's legs of one group still waiting, locked; refuses when another cashier answered first. */
+  private async waitingLegs(tx: Prisma.TransactionClient, groupReference: string) {
+    const rows = await tx.booking.findMany({ where: { OR: [{ groupReference }, { id: groupReference }], marketerApproval: 'PENDING', status: { not: 'CANCELLED' } }, select: { id: true }, orderBy: { leg: 'asc' } });
+    if (rows.length === 0) throw new ConflictException('هذا الحجز لم يعد ينتظر الموافقة، ربما ردّ عليه كاشير آخر');
+    return rows.map((row) => row.id);
+  }
+
+  /**
+   * A cashier approves a marketer's booking: it is confirmed, invoiced and sent to the customer, still unpaid, and waits
+   * in the collections for the customer to pay at a branch. The cashier who approved is kept on the booking.
+   */
+  async approveMarketerBooking(actor: CashActor, groupReference: string) {
+    await this.prisma.$transaction(async (tx) => {
+      const ids = await this.waitingLegs(tx, groupReference);
+      for (const id of ids) await this.events.lock(tx, id);
+      const { count } = await tx.booking.updateMany({
+        where: { id: { in: ids }, marketerApproval: 'PENDING' },
+        data: { status: 'CONFIRMED', marketerApproval: 'APPROVED', marketerApprovedById: actor.userId, marketerApprovedByName: actor.name ?? null, marketerApprovedAt: new Date() },
+      });
+      if (count !== ids.length) throw new ConflictException('هذا الحجز لم يعد ينتظر الموافقة، ربما ردّ عليه كاشير آخر');
+      for (const id of ids) await this.events.record(tx, { bookingId: id, action: 'MARKETER_APPROVED', actorId: actor.userId });
+      await this.notifications.toBookingOwners(tx, 'BOOKING_CONFIRMED', ids);
+      for (const id of ids) await this.invoices.ensure(tx, id);
+    }, TX_OPTIONS);
+    const first = await this.prisma.booking.findFirst({ where: { OR: [{ groupReference }, { id: groupReference }] }, select: { groupReference: true } });
+    return first?.groupReference ? this.summary(first.groupReference) : { ok: true };
+  }
+
+  /** A cashier declines a marketer's booking: it is cancelled (nothing was paid) and its seats are freed. */
+  async declineMarketerBooking(actor: CashActor, groupReference: string, reason: string) {
+    const note = reason?.trim();
+    if (!note) throw new BadRequestException('اكتب سبب رفض الحجز');
+    await this.prisma.$transaction(async (tx) => {
+      const ids = await this.waitingLegs(tx, groupReference);
+      for (const id of ids) {
+        await this.cancellation.cancel(tx, id, { refundAmount: 0, reviewedById: actor.userId, note: `رفض حجز المسوّق: ${note}`, customerNote: note });
+        await tx.booking.update({
+          where: { id },
+          data: { marketerApproval: 'DECLINED', marketerApprovedById: actor.userId, marketerApprovedByName: actor.name ?? null, marketerApprovedAt: new Date(), marketerDeclineReason: note },
+        });
+        await this.events.record(tx, { bookingId: id, action: 'MARKETER_DECLINED', actorId: actor.userId, reason: note });
+      }
+    }, TX_OPTIONS);
+    return { ok: true };
   }
 
   // ---------------------------------------------------------------- whose branch

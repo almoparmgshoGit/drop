@@ -27,7 +27,10 @@ export type BookingEventAction =
   /** On an edited booking's new version: what it replaced. */
   | 'BOOKING_EDITED'
   /** On the old version of an edited booking: the booking that replaced it. */
-  | 'REBOOKED';
+  | 'REBOOKED'
+  /** A cashier approved (or declined) a booking a marketer made themselves. */
+  | 'MARKETER_APPROVED'
+  | 'MARKETER_DECLINED';
 
 export interface BookingEventEntry {
   bookingId: string;
