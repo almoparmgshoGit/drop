@@ -800,7 +800,7 @@ export class BookingsService {
   /**
    * A hotel the customer added to a transport booking. The nights are never the customer's to choose (only packages are):
    * on a round trip they are the days between the outbound and the linked return, neither travel day counted (out on the
-   * 1st, back on the 5th: in on the 2nd, out on the 5th, 3 nights); one way, the trip's own nights from the day after it
+   * 1st, back on the 5th: in on the 2nd, out on the 5th, 3 nights; back on the 2nd: one night, in on the 1st); one way, the trip's own nights from the day after it
    * leaves; on return only, the trip's own nights before the trip back, checking out on its day.
    */
   private async priceChosenStay(
@@ -821,10 +821,10 @@ export class BookingsService {
     let checkIn: Date;
     if (seated[1] && !returnOnly) {
       const returnDay = new Date(`${riyadhDate(seated[1].trip.departureTime)}T00:00:00Z`);
-      const nights = Math.round((returnDay.getTime() - tripDay.getTime()) / DAY) - 1;
-      if (nights < 1) throw new BadRequestException('لا توجد ليالٍ للسكن بين يوم الذهاب ويوم العودة');
-      stay = { ...picked, nights };
-      checkIn = new Date(tripDay.getTime() + DAY);
+      const between = Math.round((returnDay.getTime() - tripDay.getTime()) / DAY) - 1;
+      // Back the next day (or the same day) leaves no night between the trips: one night from the departure day, as the counter does.
+      stay = { ...picked, nights: Math.max(1, between) };
+      checkIn = between < 1 ? tripDay : new Date(tripDay.getTime() + DAY);
     } else {
       const nights = Math.max(1, seated[0].trip.accommodations[0]?.nights ?? 1);
       stay = { ...picked, nights };

@@ -1,10 +1,12 @@
-import { Body, Controller, Delete, Get, Param, Patch, Post, Query, Req, StreamableFile } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Header, Param, Patch, Post, Put, Query, Req, StreamableFile, UploadedFile, UseInterceptors } from '@nestjs/common';
+import { FileInterceptor } from '@nestjs/platform-express';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
 import { ArrayMaxSize, IsArray, IsBoolean, IsInt, IsOptional, IsString, MaxLength } from 'class-validator';
-import { RequirePermission } from '../../common/decorators/auth.decorators';
+import { Public, RequirePermission } from '../../common/decorators/auth.decorators';
 import { radioFxWav } from './radio-fx';
 import { RadioService } from './radio.service';
+import { MAX_RADIO_SOUND_BYTES, RadioSoundsService, UploadedSound } from './radio-sounds.service';
 
 export class RadioChannelDto {
   @IsOptional() @IsString() @MaxLength(60) name?: string;
@@ -36,7 +38,40 @@ export class RadioMemberUpdateDto {
 @Controller('radio')
 @ApiBearerAuth()
 export class RadioController {
-  constructor(private radio: RadioService) {}
+  constructor(private radio: RadioService, private sounds: RadioSoundsService) {}
+
+  @Get('sounds')
+  @ApiOperation({ summary: 'The walkie-talkie cues an admin replaced; each app keeps its own sound for the rest' })
+  listSounds() {
+    return this.sounds.list();
+  }
+
+  // Public so an <audio> element or a phone player can fetch it without a sign-in header; a cue is not sensitive.
+  // The app adds ?v=<version>, so a new upload is never served from an old cache.
+  @Public()
+  @Get('sounds/:cue/file')
+  @Header('Cache-Control', 'public, max-age=31536000, immutable')
+  @ApiOperation({ summary: 'The uploaded sound of one cue (404 when the app should use its default)' })
+  async soundFile(@Param('cue') cue: string) {
+    const row = await this.sounds.file(cue);
+    const data = Buffer.from(row.data);
+    return new StreamableFile(data, { type: row.mimeType, length: data.length });
+  }
+
+  @Put('admin/sounds/:cue')
+  @RequirePermission('radio.manage')
+  @UseInterceptors(FileInterceptor('sound', { limits: { fileSize: MAX_RADIO_SOUND_BYTES } }))
+  @ApiOperation({ summary: 'Replace one walkie-talkie cue for every app (multipart field "sound": WAV, MP3 or M4A, up to 1 MB)' })
+  uploadSound(@Req() req, @Param('cue') cue: string, @UploadedFile() file?: UploadedSound) {
+    return this.sounds.upload(cue, file, req.user.userId);
+  }
+
+  @Delete('admin/sounds/:cue')
+  @RequirePermission('radio.manage')
+  @ApiOperation({ summary: "Back to each app's default sound for this cue" })
+  resetSound(@Param('cue') cue: string) {
+    return this.sounds.reset(cue);
+  }
 
   @Get('channels')
   @ApiOperation({ summary: 'The radio channels the employee hears now, and invitations waiting' })

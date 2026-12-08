@@ -105,6 +105,26 @@ export class HandOverDto {
   @Min(0.01, { message: 'أدخل مبلغ التسليم' })
   @Max(MAX_AMOUNT)
   amount: number;
+
+  @IsOptional()
+  @trimmed()
+  @IsString()
+  @MaxLength(300)
+  note?: string;
+}
+
+/** The treasurer counts a handover and enters what reached their hands. */
+export class ReceiveHandoverDto {
+  @IsNumber({ maxDecimalPlaces: 2 }, { message: 'المبلغ المستلم غير صحيح' })
+  @Min(0, { message: 'المبلغ المستلم لا يكون سالبًا' })
+  @Max(MAX_AMOUNT)
+  receivedAmount: number;
+
+  @IsOptional()
+  @trimmed()
+  @IsString()
+  @MaxLength(300)
+  note?: string;
 }
 
 export class CloseSessionDto {

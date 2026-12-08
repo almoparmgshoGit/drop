@@ -2,7 +2,7 @@ import { BadRequestException, ForbiddenException, Injectable, NotFoundException 
 import { CashMovementType, Prisma } from '@prisma/client';
 import { PrismaService } from '../../common/services/prisma.service';
 import { halalas, netBookingFigures } from '../../common/utils/payment.util';
-import { CashActor, CashService, custodyCode } from '../cash/cash.service';
+import { CashActor, CashService, custodyCode, handoverCode } from '../cash/cash.service';
 import { POINT_AREA_SELECT, bookingRoute } from '../../common/utils/booking-route.util';
 import { remittanceCode } from './remittances.service';
 
@@ -552,6 +552,19 @@ export class BranchStatementDetailsService {
       where: { id: { in: session.movements.map((m) => m.cashierSessionId).filter((value): value is string => !!value) } },
       select: { id: true, holderName: true },
     });
+    // A handover names its cashier, the treasurer who received it, and any shortage (a custody) or surplus.
+    const handovers = await this.prisma.cashHandover.findMany({
+      where: { id: { in: session.movements.map((m) => m.handoverId).filter((value): value is string => !!value) } },
+      select: { id: true, number: true, cashierName: true, receivedByName: true, declaredAmount: true, receivedAmount: true, shortage: true, surplus: true },
+    });
+    const handoverParty = (h: (typeof handovers)[number]) =>
+      [
+        `الكاشير ${h.cashierName ?? '—'}`,
+        `استلمه ${h.receivedByName ?? '—'}`,
+        `مسلَّم ${sar(halalas(h.declaredAmount))} · مستلم ${sar(halalas(h.receivedAmount ?? 0))}`,
+        halalas(h.shortage ?? 0) > 0 ? `عجز ${sar(halalas(h.shortage ?? 0))} عهدة على الكاشير` : null,
+        halalas(h.surplus ?? 0) > 0 ? `زيادة ${sar(halalas(h.surplus ?? 0))}` : null,
+      ].filter(Boolean).join(' · ');
     const b = await this.cash.balanceOf(this.prisma, session);
     let running = halalas(session.openingBalance);
     const movements = session.movements.map((m) => {
@@ -560,13 +573,14 @@ export class BranchStatementDetailsService {
       running += sign * amount;
       const remittance = remittances.find((r) => r.id === m.remittanceId);
       const cashier = cashiers.find((c) => c.id === m.cashierSessionId);
+      const handover = handovers.find((h) => h.id === m.handoverId);
       return {
         id: m.id,
         at: m.createdAt.toISOString(),
         type: m.type,
         label: MOVEMENT_LABELS[m.type],
-        reference: m.booking?.bookingReference ?? (m.custody ? custodyCode(m.custody.number) : remittance ? remittanceCode(remittance.number) : null),
-        party: m.custody?.recipientName ?? (cashier ? `صندوق ${cashier.holderName ?? 'كاشير'}` : null),
+        reference: m.booking?.bookingReference ?? (m.custody ? custodyCode(m.custody.number) : remittance ? remittanceCode(remittance.number) : handover ? handoverCode(handover.number) : null),
+        party: m.custody?.recipientName ?? (handover ? handoverParty(handover) : cashier ? `صندوق ${cashier.holderName ?? 'كاشير'}` : null),
         amountIn: sign > 0 ? sar(amount) : 0,
         amountOut: sign < 0 ? sar(amount) : 0,
         balance: sar(running),

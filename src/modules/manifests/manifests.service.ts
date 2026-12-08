@@ -433,24 +433,37 @@ export class ManifestsService {
     // One line per traveller on the journey sheet: a round booking's way there and way back (same group, same position)
     // become one line with both legs' amounts added, so the sheet is not printed twice over.
     type LegRow = (typeof inventories)[number]['rows'][number] & {
-      passengerId: string; fullName: string; bookingReference: string; nights: number | null; price: number; cash: number; network: number; transfer: number; wallet: number;
+      passengerId: string; fullName: string; bookingReference: string; nights: number | null; price: number; housing: number; fare: number; cash: number; network: number; transfer: number; wallet: number;
       isPaid: boolean; collectedBy: string[]; notes: string | null; groupReference: string | null; position: number;
     };
-    const travellers = new Map<string, { row: LegRow; roles: string[]; seats: (string | null)[]; references: string[]; halalas: Record<'price' | 'cash' | 'network' | 'transfer' | 'wallet', number> }>();
-    const MONEY = ['price', 'cash', 'network', 'transfer', 'wallet'] as const;
+    // Besides the money, each line splits its price: the way there's ticket, the way back's, and the stay.
+    const MONEY = ['price', 'housing', 'cash', 'network', 'transfer', 'wallet', 'outboundFare', 'returnFare'] as const;
+    type MoneyKey = (typeof MONEY)[number];
+    const travellers = new Map<string, { row: LegRow; roles: string[]; seats: (string | null)[]; references: string[]; halalas: Record<MoneyKey, number> }>();
+    const amountsOf = (row: LegRow, role: string): Record<MoneyKey, number> => ({
+      price: toHalalas(row.price),
+      housing: toHalalas(row.housing),
+      cash: toHalalas(row.cash),
+      network: toHalalas(row.network),
+      transfer: toHalalas(row.transfer),
+      wallet: toHalalas(row.wallet),
+      outboundFare: role === 'OUTBOUND' ? toHalalas(row.fare) : 0,
+      returnFare: role === 'RETURN' ? toHalalas(row.fare) : 0,
+    });
     inventories.forEach((inv, index) => {
       const role = index === 0 ? 'OUTBOUND' : 'RETURN';
       for (const row of inv.rows as LegRow[]) {
         const key = row.groupReference ? `${row.groupReference}#${row.position}` : row.passengerId;
         const found = travellers.get(key);
         if (!found) {
-          travellers.set(key, { row, roles: [role], seats: [row.seatNumber], references: [row.bookingReference], halalas: Object.fromEntries(MONEY.map((k) => [k, toHalalas(row[k])])) as Record<(typeof MONEY)[number], number> });
+          travellers.set(key, { row, roles: [role], seats: [row.seatNumber], references: [row.bookingReference], halalas: amountsOf(row, role) });
           continue;
         }
         found.roles.push(role);
         found.seats.push(row.seatNumber);
         if (!found.references.includes(row.bookingReference)) found.references.push(row.bookingReference);
-        MONEY.forEach((k) => { found.halalas[k] += toHalalas(row[k]); });
+        const added = amountsOf(row, role);
+        MONEY.forEach((k) => { found.halalas[k] += added[k]; });
         found.row = {
           ...found.row,
           isPaid: found.row.isPaid && row.isPaid,
@@ -590,6 +603,8 @@ export class ManifestsService {
       const networkShares = allocate(byChannel.network, weights);
       const transferShares = allocate(byChannel.transfer, weights);
       const walletShares = allocate(wallet, weights);
+      // The stay carried on this booking, inside its price: each traveller's share, so the sheet can show the ticket and the stay apart.
+      const housingShares = allocate(Math.min(toHalalas(booking.housingAmount ?? 0), toHalalas(booking.totalPrice)), weights);
       const place = booking.branch?.name ?? SOURCE_LABELS[booking.source] ?? 'غير محدد';
       const tally = places.get(place) ?? { place, cash: 0, network: 0, transfer: 0, wallet: 0 };
       // Staff collections name their collector; an app payment and the wallet go to whoever made the booking, else the app.
@@ -628,6 +643,9 @@ export class ManifestsService {
           bookingType: bookingTypeLabel({ ...booking, trip: { direction: trip.direction } }),
           nights: trip.accommodations[0]?.nights ?? null,
           price: toSar(prices[idx]),
+          /** Of the price: the stay, and the ticket (the rest). */
+          housing: toSar(housingShares[idx]),
+          fare: toSar(prices[idx] - housingShares[idx]),
           cash: toSar(cashShares[idx]),
           network: toSar(networkShares[idx]),
           transfer: toSar(transferShares[idx]),

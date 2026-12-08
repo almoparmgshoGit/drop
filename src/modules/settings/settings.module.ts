@@ -45,6 +45,9 @@ const APP_TEXT_DEFAULTS: Record<string, string> = {
   iosStoreUrl: '',
   announcementTitle: '',
   announcementBody: '',
+  // Over-the-air updates (EAS Update): how a downloaded update reaches the user, and an optional note shown with it.
+  otaMode: 'PROMPT',
+  otaMessage: '',
 };
 
 /** The team app's own required version and download links per platform; served only to the team app (app-config?app=team). */
@@ -53,6 +56,8 @@ const TEAM_APP_DEFAULTS: Record<string, string> = {
   teamMinIosVersion: '',
   teamAndroidUrl: '',
   teamIosUrl: '',
+  teamOtaMode: 'PROMPT',
+  teamOtaMessage: '',
 };
 
 /**
@@ -97,6 +102,13 @@ const LOGO_DEFAULTS: Record<string, string> = {
 // Ids are the database's own and not always UUIDs (the live server's are 25 mixed-case characters), as in GALLERY_URL.
 const LOGO_URL = /^(\/trips\/images\/[A-Za-z0-9_-]{8,64})?$/;
 const LOGO_URL_MESSAGE = 'ارفع الشعار من صفحة الإعدادات';
+
+/**
+ * PROMPT asks with «تحديث الآن / لاحقًا», FORCE allows only «تحديث الآن», SILENT applies it on the next opening. There is no
+ * «off»: the app itself still fetches an update on launch, as a way back from a broken bundle, so the panel cannot stop it.
+ */
+const OTA_MODES = ['PROMPT', 'FORCE', 'SILENT'];
+const OTA_MODE_MESSAGE = 'اختر طريقة التحديث الفوري: سؤال المستخدم أو إلزامي أو تلقائي';
 
 const STORE_URL = /^(https:\/\/\S+)?$/;
 const STORE_URL_MESSAGE = 'رابط المتجر يبدأ بـ https';
@@ -269,6 +281,24 @@ class UpdateSettingsDto {
   @Matches(STORE_URL, { message: STORE_URL_MESSAGE })
   @MaxLength(500)
   teamIosUrl?: string;
+
+  @IsOptional()
+  @IsIn(OTA_MODES, { message: OTA_MODE_MESSAGE })
+  otaMode?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(300)
+  otaMessage?: string;
+
+  @IsOptional()
+  @IsIn(OTA_MODES, { message: OTA_MODE_MESSAGE })
+  teamOtaMode?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(300)
+  teamOtaMessage?: string;
 
   @IsOptional()
   @IsString()

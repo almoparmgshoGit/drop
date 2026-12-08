@@ -110,7 +110,9 @@ export class CollectionsService {
 
   async list(actor: CashActor, query: CollectionsQuery) {
     const now = new Date();
-    const scope = await this.branchScope(actor, query.branchId);
+    // Any cashier collects from any customer: a search reaches every booking (other branches, the app, marketers).
+    const searching = !!query.q?.trim() && !query.branchId;
+    const scope = searching ? {} : await this.branchScope(actor, query.branchId);
     const departure = periodFilter(query.period ?? 'week', now);
     const where: Prisma.BookingWhereInput = {
       ...scope,
@@ -163,6 +165,8 @@ export class CollectionsService {
           passengerCount: booking.passengers.length,
           phone: passenger?.phone ?? booking.user.phone,
           branchId: booking.branchId,
+          // A search reaches other branches' bookings, so the row says whose booking it is.
+          branchName: booking.branch?.name ?? null,
           tripCode: booking.trip.tripCode,
           tripCodes: [booking.trip.tripCode],
           tripId: booking.trip.id,
@@ -230,13 +234,12 @@ export class CollectionsService {
     };
   }
 
+  /** Any booking may be collected, whatever branch made it; the cash goes into the collector's own box under their name. */
   async collect(actor: CashActor, bookingId: string, dto: CollectPaymentDto) {
-    await this.assertBookingVisible(actor, bookingId);
     if (dto.method === 'CASH') await this.cash.assertBranchAccess(actor, dto.branchId!);
     const { alsoBookingIds, ...input } = dto;
     const others = [...new Set(alsoBookingIds ?? [])].filter((id) => id !== bookingId);
     if (others.length === 0) return this.prisma.$transaction((tx) => this.collectInTx(tx, actor, { ...input, bookingId }), TX_OPTIONS);
-    for (const id of others) await this.assertBookingVisible(actor, id);
     return this.prisma.$transaction((tx) => this.collectJourneyInTx(tx, actor, [bookingId, ...others], input), TX_OPTIONS);
   }
 

@@ -3,7 +3,7 @@ import { FilesInterceptor } from '@nestjs/platform-express';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
 import { RequirePermission } from '../../common/decorators/auth.decorators';
-import { CloseSessionDto, HandOverDto, IssueCustodyDto, OpenCashierBoxDto, OpenSessionDto, PageQuery, SaveBranchDto, SettleCustodyDto, UpdateBranchDto, VoidCustodyExpenseDto } from './cash.dto';
+import { CloseSessionDto, HandOverDto, ReceiveHandoverDto, IssueCustodyDto, OpenCashierBoxDto, OpenSessionDto, PageQuery, SaveBranchDto, SettleCustodyDto, UpdateBranchDto, VoidCustodyExpenseDto } from './cash.dto';
 import { CustodyExpensesService } from './custody-expenses.service';
 import { CashService, MAX_INVOICE_BYTES, MAX_INVOICES, UploadedInvoice } from './cash.service';
 
@@ -89,9 +89,30 @@ export class CashController {
 
   @Post('sessions/:id/handover')
   @RequirePermission('cash.operate', 'bookings.create')
-  @ApiOperation({ summary: "A cashier hands part of their own box's cash to the main box; the box stays open" })
+  @ApiOperation({ summary: "A cashier hands part of their own box's cash to the main box; it waits for the treasurer to receive it" })
   handOver(@Req() req, @Param('id') id: string, @Body() dto: HandOverDto) {
     return this.cash.handOver(req.user, id, dto);
+  }
+
+  @Get('branches/:branchId/handovers')
+  @RequirePermission('cash.view')
+  @ApiOperation({ summary: "The branch's cashier handovers: those waiting for the treasurer, then the latest received or cancelled" })
+  handovers(@Req() req, @Param('branchId') branchId: string) {
+    return this.cash.listHandovers(req.user, branchId);
+  }
+
+  @Post('handovers/:id/receive')
+  @RequirePermission('cash.operate')
+  @ApiOperation({ summary: 'The treasurer counts a handover and enters what was received; a shortage becomes a custody on the cashier' })
+  receiveHandover(@Req() req, @Param('id') id: string, @Body() dto: ReceiveHandoverDto) {
+    return this.cash.receiveHandover(req.user, id, dto);
+  }
+
+  @Post('handovers/:id/cancel')
+  @RequirePermission('cash.operate', 'bookings.create')
+  @ApiOperation({ summary: 'Withdraw a handover still waiting: by its cashier, or rejected by the treasurer' })
+  cancelHandover(@Req() req, @Param('id') id: string) {
+    return this.cash.cancelHandover(req.user, id);
   }
 
   @Get('custody-options')

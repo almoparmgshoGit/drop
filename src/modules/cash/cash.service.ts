@@ -1,5 +1,5 @@
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
-import { Branch, CashMovementType, CashSession, Prisma } from '@prisma/client';
+import { Branch, CashHandover, CashMovementType, CashSession, Prisma } from '@prisma/client';
 import { BookingEventsService } from '../../common/services/booking-events.service';
 import { InvoiceLedgerService } from '../../common/services/invoice-ledger.service';
 import { formatSar, NotificationsService } from '../../common/services/notifications.service';
@@ -8,7 +8,7 @@ import { halalas, paymentFigures } from '../../common/utils/payment.util';
 import { startOfRiyadhMonth } from '../../common/utils/time.util';
 import { toHalalas, toSar } from '../bookings/bookings.service';
 import { permissionsOf } from '../../common/permissions';
-import { CloseSessionDto, HandOverDto, IssueCustodyDto, OpenCashierBoxDto, OpenSessionDto, SaveBranchDto, SettleCustodyDto, UpdateBranchDto } from './cash.dto';
+import { CloseSessionDto, HandOverDto, IssueCustodyDto, ReceiveHandoverDto, OpenCashierBoxDto, OpenSessionDto, SaveBranchDto, SettleCustodyDto, UpdateBranchDto } from './cash.dto';
 
 type Db = Prisma.TransactionClient;
 
@@ -51,6 +51,18 @@ export const readInvoiceFiles = (files: UploadedInvoice[], uploadedById: string)
   });
 
 export const custodyCode = (number: number) => `CU-${String(number).padStart(3, '0')}`;
+export const handoverCode = (number: number) => `HO-${String(number).padStart(3, '0')}`;
+
+/** A handover as the pages show it: amounts in riyals, with its code. */
+export const handoverView = (row: CashHandover) => ({
+  ...row,
+  code: handoverCode(row.number),
+  declaredAmount: Number(row.declaredAmount),
+  expectedBalance: row.expectedBalance === null ? null : Number(row.expectedBalance),
+  receivedAmount: row.receivedAmount === null ? null : Number(row.receivedAmount),
+  shortage: row.shortage === null ? null : Number(row.shortage),
+  surplus: row.surplus === null ? null : Number(row.surplus),
+});
 
 // The declared type comes from the client, so the stored type is decided by the file's own bytes.
 const INVOICE_TYPES: { mimeType: string; matches: (file: Buffer) => boolean }[] = [
@@ -205,7 +217,14 @@ export class CashService {
       canManage: manages,
       session: session && withCurrent(session),
       lines: balance && linesOf(balance),
-      cashierBoxes: await Promise.all(shownBoxes.map(async (box) => ({ session: withCurrent(box), lines: linesOf(await this.balanceOf(this.prisma, box)) }))),
+      cashierBoxes: await Promise.all(
+        shownBoxes.map(async (box) => {
+          const balance = await this.spendableOf(this.prisma, box);
+          const pending = box.status === 'OPEN' ? await this.prisma.cashHandover.findFirst({ where: { cashierSessionId: box.id, status: 'PENDING' } }) : null;
+          // held: cash declared in a handover still waiting for the treasurer; spendable: what the box may still pay out.
+          return { session: withCurrent(box), lines: { ...linesOf(balance), held: toSar(balance.held), spendable: toSar(balance.spendable) }, pendingHandover: pending && handoverView(pending) };
+        }),
+      ),
       myBoxId: mine?.id ?? null,
       stats: {
         openCount: open._count,
@@ -385,6 +404,7 @@ export class CashService {
         if (open) throw new ConflictException(`أقفل صناديق الكاشير المفتوحة (${open}) قبل الصندوق الأساسي`);
       }
 
+      if (session.kind === 'CASHIER') await this.assertNoPendingHandover(tx, session.id);
       const { expected } = await this.balanceOf(tx, session);
       if (toHalalas(dto.expectedBalance) !== expected) {
         throw new ConflictException(`تغيرت حركة الصندوق أثناء الإقفال، والرصيد المتوقع الآن ${formatSar(toSar(expected))}. راجع النقد ثم أعد المحاولة`);
@@ -397,32 +417,52 @@ export class CashService {
         throw new BadRequestException('يوجد فرق بين النقد الفعلي والمتوقع، اكتب سببه');
       }
 
-      const closed = await tx.cashSession.update({
-        where: { id: sessionId },
-        data: {
-          status: 'CLOSED',
-          expectedBalance: toSar(expected),
-          countedCash: toSar(counted),
-          difference: toSar(difference),
-          closeNote: note,
-          closedById: actor.userId,
-          closedByName: actor.name ?? null,
-          closedAt: new Date(),
-        },
-      });
-      if (session.kind === 'CASHIER' && counted > 0) {
-        // What the cashier counted goes into the main box it came from.
-        await tx.cashMovement.create({ data: { sessionId: session.mainSessionId!, type: 'CASHIER_HANDOVER', amount: toSar(counted), cashierSessionId: session.id, createdById: actor.userId, createdByName: actor.name ?? null } });
+      if (session.kind === 'CASHIER' && counted > 0 && session.holderId === actor.userId) {
+        // The cashier's own closing: the counted cash waits for the treasurer to count and receive it, then the box closes.
+        const handover = await tx.cashHandover.create({
+          data: {
+            branchId: session.branchId,
+            cashierSessionId: session.id,
+            kind: 'CLOSING',
+            declaredAmount: toSar(counted),
+            expectedBalance: toSar(expected),
+            closeNote: note,
+            cashierId: actor.userId,
+            cashierName: actor.name ?? null,
+          },
+        });
+        return { ...session, pendingHandover: handoverView(handover) };
       }
-      if (difference !== 0) {
-        await this.notifications.toStaff(tx, 'CASH_CLOSING_DIFFERENCE', ['cash.all_branches'], {
-          senderName: actor.name ?? 'موظف',
-          branchName: session.kind === 'CASHIER' ? `${branch.name} — صندوق ${session.holderName ?? 'الكاشير'}` : branch.name,
-          businessDate: dateOnly(session.businessDate),
-          differenceAmount: `${difference > 0 ? '+' : '-'}${formatSar(toSar(Math.abs(difference)))}`,
-        }, { exceptUserId: actor.userId });
+
+      if (session.kind === 'CASHIER') {
+        // Nothing to hand over, or the manager closing a box left from an earlier day: they count and receive it at once.
+        let handoverId: string | undefined;
+        if (counted > 0) {
+          const handover = await tx.cashHandover.create({
+            data: {
+              branchId: session.branchId,
+              cashierSessionId: session.id,
+              kind: 'CLOSING',
+              status: 'RECEIVED',
+              declaredAmount: toSar(counted),
+              expectedBalance: toSar(expected),
+              closeNote: note,
+              cashierId: session.holderId ?? actor.userId,
+              cashierName: session.holderName,
+              receivedAmount: toSar(counted),
+              shortage: 0,
+              surplus: 0,
+              receivedById: actor.userId,
+              receivedByName: actor.name ?? null,
+              receivedAt: new Date(),
+            },
+          });
+          handoverId = handover.id;
+        }
+        return this.closeBox(tx, actor, branch, session, { expected, counted, note, received: counted, handoverId });
       }
-      if (session.kind === 'CASHIER') return closed;
+
+      const closed = await this.closeBox(tx, actor, branch, session, { expected, counted, note, received: 0 });
       // Cash left in closed drawers too long, or too much of it, is the owner's to chase.
       const waiting = await this.unremittedSessions(tx, found.branchId);
       const total = waiting.reduce((sum, row) => sum + row.net, 0);
@@ -449,7 +489,10 @@ export class CashService {
     throw new ForbiddenException(stale ? 'يقفل هذا الصندوق صاحبه أو مدير الفرع' : 'يقفل صندوق الكاشير صاحبه، فيدخل نقده الصندوق الأساسي');
   }
 
-  /** The cashier hands part of their box's cash to the main box during the day; the box stays open. */
+  /**
+   * The cashier hands part of their box's cash to the main box during the day. Nothing moves yet: the amount is held in
+   * their box until the treasurer counts it and enters what was received (receiveHandover). The box stays open.
+   */
   async handOver(actor: CashActor, sessionId: string, dto: HandOverDto) {
     const found = await this.prisma.cashSession.findUnique({ where: { id: sessionId }, select: { branchId: true } });
     if (!found) throw new NotFoundException('الصندوق غير موجود');
@@ -465,17 +508,185 @@ export class CashService {
       if (date !== riyadhToday()) throw new ConflictException(`صندوقك ليوم ${date} ما زال مفتوحًا، أقفله بدل التسليم`);
       const main = await tx.cashSession.findUniqueOrThrow({ where: { id: box.mainSessionId! } });
       if (main.status !== 'OPEN') throw new ConflictException('الصندوق الأساسي مقفل');
+      await this.assertNoPendingHandover(tx, box.id);
 
       const amount = toHalalas(dto.amount);
-      const { expected } = await this.balanceOf(tx, box);
+      const { spendable } = await this.spendableOf(tx, box);
       if (amount <= 0) throw new BadRequestException('أدخل مبلغ التسليم');
-      if (amount > expected) throw new ConflictException(`المبلغ أكبر من الرصيد المتوقع في صندوقك (${formatSar(toSar(expected))})`);
+      if (amount > spendable) throw new ConflictException(`المبلغ أكبر من الرصيد المتوقع في صندوقك (${formatSar(toSar(spendable))})`);
+
+      const handover = await tx.cashHandover.create({
+        data: { branchId: box.branchId, cashierSessionId: box.id, kind: 'PARTIAL', declaredAmount: dto.amount, note: dto.note || null, cashierId: actor.userId, cashierName: actor.name ?? null },
+      });
+      return { handover: handoverView(handover), pending: true };
+    }, TX_OPTIONS);
+  }
+
+  /** A box may have only one handover waiting at a time, so the treasurer counts them one by one. */
+  private async assertNoPendingHandover(db: Db, sessionId: string) {
+    const pending = await db.cashHandover.findFirst({ where: { cashierSessionId: sessionId, status: 'PENDING' }, select: { kind: true } });
+    if (pending) throw new ConflictException(pending.kind === 'CLOSING' ? 'إقفال صندوقك بانتظار استلام أمين الصندوق' : 'لديك تسليم بانتظار استلام أمين الصندوق، انتظر استلامه أو ألغه أولًا');
+  }
+
+  /** A box whose closing waits for the treasurer takes no new movement: its count must still match when it is received. */
+  private async assertNotClosing(db: Db, session: Pick<CashSession, 'id' | 'kind'>) {
+    if (session.kind !== 'CASHIER') return;
+    const closing = await db.cashHandover.count({ where: { cashierSessionId: session.id, status: 'PENDING', kind: 'CLOSING' } });
+    if (closing) throw new ConflictException('صندوقك بانتظار استلام أمين الصندوق للإقفال، فلا يأخذ حركات جديدة. ألغِ الإقفال إن احتجت');
+  }
+
+  /** What a box may still pay out: its expected cash less what waits in a handover for the treasurer. */
+  async spendableOf(db: Db, session: Pick<CashSession, 'id' | 'openingBalance'>) {
+    const balance = await this.balanceOf(db, session);
+    const pending = await db.cashHandover.aggregate({ where: { cashierSessionId: session.id, status: 'PENDING' }, _sum: { declaredAmount: true } });
+    const held = toHalalas(pending._sum.declaredAmount ?? 0);
+    return { ...balance, held, spendable: balance.expected - held };
+  }
+
+  /**
+   * The treasurer (whoever runs the branch's main box) counts a handover and enters what reached their hands. The main box
+   * takes what was received. A shortage against what the cashier declared becomes an open custody on the cashier; a surplus
+   * goes into the main box as well, both kept on the handover with the cashier's and the receiver's names.
+   */
+  async receiveHandover(actor: CashActor, id: string, dto: ReceiveHandoverDto) {
+    const found = await this.prisma.cashHandover.findUnique({ where: { id }, select: { branchId: true } });
+    if (!found) throw new NotFoundException('التسليم غير موجود');
+    await this.assertBranchAccess(actor, found.branchId);
+
+    return this.prisma.$transaction(async (tx) => {
+      const branch = await this.lockBranch(tx, found.branchId);
+      if (!this.managesBranch(actor, branch)) throw new ForbiddenException('يستلم النقد أمين الصندوق (مدير الفرع)');
+      const handover = await tx.cashHandover.findUniqueOrThrow({ where: { id } });
+      if (handover.status !== 'PENDING') throw new ConflictException(handover.status === 'RECEIVED' ? 'تم استلام هذا التسليم مسبقًا' : 'هذا التسليم ملغى');
+      if (handover.cashierId === actor.userId) throw new ForbiddenException('لا يستلم الكاشير تسليمه بنفسه');
+      const box = await tx.cashSession.findUniqueOrThrow({ where: { id: handover.cashierSessionId } });
+      if (box.status !== 'OPEN') throw new ConflictException('صندوق الكاشير مقفل');
+      const main = await tx.cashSession.findUniqueOrThrow({ where: { id: box.mainSessionId! } });
+      if (main.status !== 'OPEN') throw new ConflictException('الصندوق الأساسي مقفل، افتحه ليستلم النقد');
+
+      const declared = toHalalas(handover.declaredAmount);
+      const received = toHalalas(dto.receivedAmount);
+      const shortage = Math.max(0, declared - received);
+      const surplus = Math.max(0, received - declared);
+      const note = dto.note || null;
+      if (received !== declared && (note?.length ?? 0) < MIN_REASON_LENGTH) throw new BadRequestException('المستلم يختلف عن المسلَّم، اكتب ملاحظة بالسبب');
 
       const by = { createdById: actor.userId, createdByName: actor.name ?? null };
-      await tx.cashMovement.create({ data: { sessionId: box.id, type: 'CASHIER_HANDOVER_OUT', amount: dto.amount, cashierSessionId: box.id, ...by } });
-      await tx.cashMovement.create({ data: { sessionId: main.id, type: 'CASHIER_HANDOVER', amount: dto.amount, cashierSessionId: box.id, ...by } });
-      return { handedOver: dto.amount, expected: toSar(expected - amount) };
+      if (handover.kind === 'PARTIAL') {
+        const { expected } = await this.balanceOf(tx, box);
+        if (declared > expected) throw new ConflictException(`المبلغ أكبر من الرصيد المتوقع في صندوق الكاشير (${formatSar(toSar(expected))})`);
+        // What the cashier declared leaves their box; what the treasurer counted enters the main box.
+        await tx.cashMovement.create({ data: { sessionId: box.id, type: 'CASHIER_HANDOVER_OUT', amount: handover.declaredAmount, cashierSessionId: box.id, handoverId: id, ...by } });
+      } else {
+        const { expected } = await this.balanceOf(tx, box);
+        if (toHalalas(handover.expectedBalance ?? 0) !== expected) throw new ConflictException('تغيرت حركة صندوق الكاشير بعد عدّه، ألغِ الإقفال ليعيد الكاشير العدّ');
+        await this.closeBox(tx, actor, branch, box, { expected, counted: declared, note: handover.closeNote, received: 0 });
+      }
+      if (received > 0) await tx.cashMovement.create({ data: { sessionId: main.id, type: 'CASHIER_HANDOVER', amount: toSar(received), cashierSessionId: box.id, handoverId: id, ...by } });
+
+      let custodyId: string | null = null;
+      if (shortage > 0) {
+        const custody = await tx.custody.create({
+          data: {
+            branchId: box.branchId,
+            issuedSessionId: box.id,
+            recipientId: handover.cashierId,
+            recipientName: handover.cashierName,
+            recipientJob: 'كاشير',
+            purpose: `عجز تسليم نقد ${handoverCode(handover.number)}${handover.kind === 'CLOSING' ? ' (إقفال الصندوق)' : ''}`,
+            amount: toSar(shortage),
+            issuedById: actor.userId,
+            issuedByName: actor.name ?? null,
+          },
+        });
+        custodyId = custody.id;
+      }
+      const updated = await tx.cashHandover.update({
+        where: { id },
+        data: {
+          status: 'RECEIVED',
+          receivedAmount: toSar(received),
+          shortage: toSar(shortage),
+          surplus: toSar(surplus),
+          custodyId,
+          receiveNote: note,
+          receivedById: actor.userId,
+          receivedByName: actor.name ?? null,
+          receivedAt: new Date(),
+        },
+      });
+      return handoverView(updated);
     }, TX_OPTIONS);
+  }
+
+  /** A handover still waiting is withdrawn by its cashier, or turned back by the treasurer; nothing had moved yet. */
+  async cancelHandover(actor: CashActor, id: string) {
+    const found = await this.prisma.cashHandover.findUnique({ where: { id }, select: { branchId: true } });
+    if (!found) throw new NotFoundException('التسليم غير موجود');
+    await this.assertBranchAccess(actor, found.branchId);
+    return this.prisma.$transaction(async (tx) => {
+      const branch = await this.lockBranch(tx, found.branchId);
+      const handover = await tx.cashHandover.findUniqueOrThrow({ where: { id } });
+      if (handover.status !== 'PENDING') throw new ConflictException('هذا التسليم لم يعد بانتظار الاستلام');
+      if (handover.cashierId !== actor.userId && !this.managesBranch(actor, branch)) throw new ForbiddenException('يلغي التسليم صاحبه أو أمين الصندوق');
+      const updated = await tx.cashHandover.update({ where: { id }, data: { status: 'CANCELLED', cancelledByName: actor.name ?? null, cancelledAt: new Date() } });
+      return handoverView(updated);
+    }, TX_OPTIONS);
+  }
+
+  /** The branch's handovers: every one waiting, then the latest received or cancelled. A cashier sees only their own. */
+  async listHandovers(actor: CashActor, branchId: string) {
+    const branch = await this.visibleBranch(actor, branchId);
+    const all = this.managesBranch(actor, branch) || actor.permissions.includes('cash.all_branches');
+    const mine = all ? {} : { cashierId: actor.userId };
+    const [pending, recent] = await Promise.all([
+      this.prisma.cashHandover.findMany({ where: { branchId, status: 'PENDING', ...mine }, orderBy: { createdAt: 'asc' } }),
+      this.prisma.cashHandover.findMany({ where: { branchId, status: { not: 'PENDING' }, ...mine }, orderBy: { createdAt: 'desc' }, take: 100 }),
+    ]);
+    const custodies = await this.prisma.custody.findMany({ where: { id: { in: recent.map((row) => row.custodyId).filter((v): v is string => !!v) } }, select: { id: true, number: true, status: true } });
+    const custodyOf = new Map(custodies.map((row) => [row.id, { code: custodyCode(row.number), status: row.status }]));
+    return {
+      branchName: branch.name,
+      canReceive: this.managesBranch(actor, branch),
+      pending: pending.map(handoverView),
+      recent: recent.map((row) => ({ ...handoverView(row), custody: row.custodyId ? custodyOf.get(row.custodyId) ?? null : null })),
+    };
+  }
+
+  /** Closes a box against its count, and records the cash it hands to the main box (`received`), when any. */
+  private async closeBox(
+    tx: Db,
+    actor: CashActor,
+    branch: Branch,
+    session: CashSession,
+    input: { expected: number; counted: number; note: string | null; received: number; handoverId?: string },
+  ) {
+    const difference = input.counted - input.expected;
+    const closed = await tx.cashSession.update({
+      where: { id: session.id },
+      data: {
+        status: 'CLOSED',
+        expectedBalance: toSar(input.expected),
+        countedCash: toSar(input.counted),
+        difference: toSar(difference),
+        closeNote: input.note,
+        closedById: actor.userId,
+        closedByName: actor.name ?? null,
+        closedAt: new Date(),
+      },
+    });
+    if (session.kind === 'CASHIER' && input.received > 0) {
+      await tx.cashMovement.create({ data: { sessionId: session.mainSessionId!, type: 'CASHIER_HANDOVER', amount: toSar(input.received), cashierSessionId: session.id, handoverId: input.handoverId ?? null, createdById: actor.userId, createdByName: actor.name ?? null } });
+    }
+    if (difference !== 0) {
+      await this.notifications.toStaff(tx, 'CASH_CLOSING_DIFFERENCE', ['cash.all_branches'], {
+        senderName: actor.name ?? 'موظف',
+        branchName: session.kind === 'CASHIER' ? `${branch.name} — صندوق ${session.holderName ?? 'الكاشير'}` : branch.name,
+        businessDate: dateOnly(session.businessDate),
+        differenceAmount: `${difference > 0 ? '+' : '-'}${formatSar(toSar(Math.abs(difference)))}`,
+      }, { exceptUserId: actor.userId });
+    }
+    return closed;
   }
 
   /** Whether this person may read a box's movements: its own cashier, the branch's manager, or someone over every branch. */
@@ -501,7 +712,7 @@ export class CashService {
       if (!branch.isActive) throw new ConflictException('هذا الفرع موقوف');
 
       const session = await this.drawerFor(tx, actor, branch);
-      const { expected } = await this.balanceOf(tx, session);
+      const { spendable: expected } = await this.spendableOf(tx, session);
       if (toHalalas(dto.amount) > expected) {
         throw new ConflictException(`المبلغ أكبر من الرصيد المتوقع في الصندوق (${formatSar(toSar(expected))})`);
       }
@@ -733,7 +944,7 @@ export class CashService {
     if (amount <= 0 || amount > refundable) {
       throw new BadRequestException(`الحد الأقصى للاسترداد النقدي من هذا الحجز ${formatSar(toSar(Math.max(0, refundable)))}`);
     }
-    const { expected } = await this.balanceOf(tx, session);
+    const { spendable: expected } = await this.spendableOf(tx, session);
     if (amount > expected) throw new ConflictException(`المبلغ أكبر من الرصيد المتوقع في الصندوق (${formatSar(toSar(expected))})`);
 
     await this.addMovement(tx, actor, session.id, 'BOOKING_REFUND', input.amount, { bookingId: booking.id });
@@ -887,7 +1098,7 @@ export class CashService {
     // Rent and remittances are the manager's, so they go through the main box only.
     const drawer = session ?? (await this.currentMain(tx, branchId));
     if (type === 'EXPENSE_PAYMENT' || type === 'REMITTANCE_OUT') {
-      const { expected } = await this.balanceOf(tx, drawer);
+      const { spendable: expected } = await this.spendableOf(tx, drawer);
       if (toHalalas(amount) > expected) throw new ConflictException(`المبلغ أكبر من الرصيد المتوقع في صندوق ${branch.name} (${formatSar(toSar(expected))})`);
     }
     await tx.cashMovement.create({ data: { sessionId: drawer.id, type, amount, ...link, createdById: actor.userId, createdByName: actor.name ?? null } });
@@ -919,9 +1130,10 @@ export class CashService {
       (await ownBox(from.reverseOf ? actor.userId : (from.holderId ?? actor.userId))) ??
       (await this.currentMain(tx, branchId));
     if (type === 'VOUCHER_OUT') {
-      const { expected } = await this.balanceOf(tx, drawer);
+      const { spendable: expected } = await this.spendableOf(tx, drawer);
       if (toHalalas(amount) > expected) throw new ConflictException(`المبلغ أكبر من الرصيد المتوقع في صندوق ${branch.name} (${formatSar(toSar(expected))})`);
     }
+    await this.assertNotClosing(tx, drawer);
     await tx.cashMovement.create({ data: { sessionId: drawer.id, type, amount, voucherId, createdById: actor.userId, createdByName: actor.name ?? null } });
     return drawer;
   }
@@ -950,7 +1162,7 @@ export class CashService {
     link: string | { generalExpenseId?: string; tripAccountEntryId?: string },
   ) {
     if (type === 'EXPENSE_PAYMENT') {
-      const { expected } = await this.balanceOf(tx, drawer);
+      const { spendable: expected } = await this.spendableOf(tx, drawer);
       if (toHalalas(amount) > expected) throw new ConflictException(`المبلغ أكبر من الرصيد المتوقع في الصندوق (${formatSar(toSar(expected))})`);
     }
     const linked = typeof link === 'string' ? { generalExpenseId: link } : link;
@@ -996,6 +1208,7 @@ export class CashService {
       if (own.branchId !== branch.id) throw new ConflictException('صندوقك مفتوح في فرع آخر');
       const date = dateOnly(own.businessDate);
       if (date !== riyadhToday()) throw new ConflictException(`صندوقك ليوم ${date} ما زال مفتوحًا، اطلب من مدير الفرع إقفاله وفتح صندوق اليوم`);
+      await this.assertNotClosing(db, own);
       return own;
     }
     if (bookingCash) throw new ConflictException('نقد الحجوزات يدخل صندوق الكاشير فقط، ولا يدخل الصندوق الأساسي. اطلب من مدير الفرع فتح صندوق كاشير لك');
@@ -1074,7 +1287,7 @@ export class CashService {
     if (!branch.isActive) throw new ConflictException('هذا الفرع موقوف');
     const session = await this.drawerFor(tx, actor, branch);
     if (type !== 'ADVANCE_REPAYMENT') {
-      const { expected } = await this.balanceOf(tx, session);
+      const { spendable: expected } = await this.spendableOf(tx, session);
       if (toHalalas(amount) > expected) throw new ConflictException(`المبلغ أكبر من الرصيد المتوقع في صندوق ${branch.name} (${formatSar(toSar(expected))})`);
     }
     await tx.cashMovement.create({ data: { sessionId: session.id, type, amount, ...link, createdById: actor.userId, createdByName: actor.name ?? null } });
