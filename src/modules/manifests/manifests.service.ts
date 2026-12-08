@@ -16,6 +16,7 @@ import { boardingCities, isMultiCity, routeDestinations } from '../../common/uti
 import { POINT_AREA_SELECT, bookingRoute, cityRank, returnRideRoute } from '../../common/utils/booking-route.util';
 import { allocate, toHalalas, toSar } from '../bookings/bookings.service';
 import { compareSeats } from '../../common/utils/seat-label.util';
+import { RUNNING_EXPENSES_SELECT, runningExpenses } from '../invoices/trip-accounts.service';
 import { journeyCodeOf } from '../../common/utils/trip-code.util';
 import { PROFILE_ACCOUNT_SELECT, PROFILE_PASSENGER_SELECT, passengerProfiles } from '../../common/utils/passenger-profile.util';
 
@@ -510,6 +511,10 @@ export class ManifestsService {
         income: sum((t) => t.income),
         busRental: sum((t) => t.busRental),
         hotelCost: sum((t) => t.hotelCost),
+        driverExpenses: sum((t) => t.driverExpenses),
+        adminExpenses: sum((t) => t.adminExpenses),
+        otherExpenses: sum((t) => t.otherExpenses),
+        tripExpenses: sum((t) => t.tripExpenses),
         net: sum((t) => t.net),
       },
     };
@@ -519,6 +524,7 @@ export class ManifestsService {
     const trip = await this.prisma.trip.findUnique({
       where: { id: tripId },
       select: {
+        ...RUNNING_EXPENSES_SELECT,
         direction: true,
         busRentalPrice: true,
         origin: true,
@@ -668,7 +674,10 @@ export class ManifestsService {
     const collected = totals.cash + totals.network + totals.transfer + totals.wallet;
     const income = collected + totals.retained;
     const busRental = toHalalas(trip.busRentalPrice ?? 0);
-    const hotelCost = trip.hotelBookings.reduce((sum, b) => sum + hotelBookingCost(b), 0);
+    // The trip's own spending as its account counts it: lines entered on it and settled custodies; a line posted to a hotel joins the hotel cost.
+    const spent = runningExpenses(trip);
+    const hotelCost = trip.hotelBookings.reduce((sum, b) => sum + hotelBookingCost(b), 0) + spent.hotelExtras;
+    const tripExpenses = spent.driver + spent.admin + spent.other;
     return {
       rows: (rows as { seatNumber: string | null }[]).sort((a, b) => compareSeats(a.seatNumber, b.seatNumber)),
       places: [...places.values()].map((p) => ({
@@ -704,7 +713,12 @@ export class ManifestsService {
         income: toSar(income),
         busRental: toSar(busRental),
         hotelCost: toSar(hotelCost),
-        net: toSar(income - busRental - hotelCost),
+        driverExpenses: toSar(spent.driver),
+        adminExpenses: toSar(spent.admin),
+        otherExpenses: toSar(spent.other),
+        /** Driver, admin and other expenses together: entered on the trip's account or settled from a custody. */
+        tripExpenses: toSar(tripExpenses),
+        net: toSar(income - busRental - hotelCost - tripExpenses),
       },
     };
   }

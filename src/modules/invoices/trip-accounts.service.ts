@@ -197,6 +197,49 @@ function shareOut(total: number, weights: Map<string, number>) {
   return parts;
 }
 
+/** What runningExpenses reads from a trip. */
+export const RUNNING_EXPENSES_SELECT = {
+  tripStatus: true,
+  accountEntries: { where: { voidedAt: null }, select: { amount: true, chargedTo: true, settlement: true, category: { select: { group: true } } } },
+  custodies: {
+    where: { status: 'SETTLED' as const },
+    select: { spentAmount: true, expenses: { where: { voidedAt: null }, select: { amount: true, category: { select: { group: true } } } } },
+  },
+} satisfies Prisma.TripSelect;
+
+/**
+ * A trip's own spending in halalas beyond the bus rent and the hotel bills, as its account counts it: the lines entered on
+ * it (those inside the rent or a prepaid hotel bill left out) and its settled custodies, by column. hotelExtras are lines
+ * posted to a hotel (a fine, an extra); enteredIncome is the income lines entered on the account.
+ */
+export function runningExpenses(trip: Prisma.TripGetPayload<{ select: typeof RUNNING_EXPENSES_SELECT }>) {
+  const live = trip.tripStatus !== TripStatus.CANCELLED;
+  const counted = trip.accountEntries.filter((entry) => !insideBill(entry, live));
+  const entered = (group: AccountCategoryGroup) =>
+    counted.filter((entry) => entry.chargedTo === 'OFFICE' && entry.category.group === group).reduce((sum, entry) => sum + halalas(entry.amount), 0);
+  const hotelExtras = counted.filter((entry) => entry.chargedTo === 'HOTEL' && entry.category.group !== 'INCOME').reduce((sum, entry) => sum + halalas(entry.amount), 0);
+  // A settled custody spreads over the columns of its expenses; whatever was settled without a line stays under other.
+  const fromCustody = { DRIVER: 0, ADMIN: 0, OTHER: 0 };
+  for (const row of trip.custodies) {
+    let unlisted = halalas(row.spentAmount ?? 0);
+    for (const expense of row.expenses) {
+      const amount = halalas(expense.amount);
+      unlisted -= amount;
+      const group = expense.category.group;
+      if (group === 'DRIVER' || group === 'ADMIN') fromCustody[group] += amount;
+      else fromCustody.OTHER += amount;
+    }
+    fromCustody.OTHER += Math.max(0, unlisted);
+  }
+  return {
+    driver: entered('DRIVER') + fromCustody.DRIVER,
+    admin: entered('ADMIN') + fromCustody.ADMIN,
+    other: entered('OTHER') + fromCustody.OTHER,
+    hotelExtras,
+    enteredIncome: entered('INCOME'),
+  };
+}
+
 /**
  * Sold value rather than cash in hand: a seat sold and not yet collected is still the trip's revenue,
  * and only what was kept counts from a cancelled booking. Collections are tracked beside it.
@@ -217,32 +260,12 @@ function accountFigures(trip: AccountTrip) {
     tickets += soldOf(booking);
     if (booking.status !== 'CANCELLED') passengers += booking._count.passengers;
   }
-  const counted = trip.accountEntries.filter((entry) => !insideBill(entry, live));
-  // A line posted to a hotel (a fine, an extra) is part of the hotels' cost; the office's own lines keep their columns.
-  const entered = (group: AccountCategoryGroup) =>
-    counted.filter((entry) => entry.chargedTo === 'OFFICE' && entry.category.group === group).reduce((sum, entry) => sum + halalas(entry.amount), 0);
-  const hotelExtras = counted.filter((entry) => entry.chargedTo === 'HOTEL' && entry.category.group !== 'INCOME').reduce((sum, entry) => sum + halalas(entry.amount), 0);
+  const { driver, admin, other, hotelExtras, enteredIncome } = runningExpenses(trip);
 
   // A cancelled trip does not run, so the bus and the hotels are not owed for it.
   const bus = live ? halalas(trip.busRentalPrice ?? 0) : 0;
   const hotels = (live ? trip.hotelBookings.reduce((sum, booking) => sum + hotelBookingCost(booking), 0) : 0) + hotelExtras;
-  // A settled custody spreads over the columns of its expenses; whatever was settled without a line stays under other.
-  const fromCustody = { DRIVER: 0, ADMIN: 0, OTHER: 0 };
-  for (const row of trip.custodies) {
-    let unlisted = halalas(row.spentAmount ?? 0);
-    for (const expense of row.expenses) {
-      const amount = halalas(expense.amount);
-      unlisted -= amount;
-      const group = expense.category.group;
-      if (group === 'DRIVER' || group === 'ADMIN') fromCustody[group] += amount;
-      else fromCustody.OTHER += amount;
-    }
-    fromCustody.OTHER += Math.max(0, unlisted);
-  }
-  const driver = entered('DRIVER') + fromCustody.DRIVER;
-  const admin = entered('ADMIN') + fromCustody.ADMIN;
-  const other = entered('OTHER') + fromCustody.OTHER;
-  const otherIncome = entered('INCOME') + trip.incomes.reduce((sum, row) => sum + halalas(row.amount), 0);
+  const otherIncome = enteredIncome + trip.incomes.reduce((sum, row) => sum + halalas(row.amount), 0);
   const expenses = hotels + bus + driver + admin + other;
   return { tickets, otherIncome, revenue: tickets + otherIncome, hotels, bus, driver, admin, other, expenses, net: tickets + otherIncome - expenses, collected, remaining, passengers };
 }
