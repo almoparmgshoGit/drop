@@ -2,6 +2,7 @@ import { BadRequestException, ConflictException, ForbiddenException, Injectable,
 import { Prisma, TripReportCategory, TripReportType } from '@prisma/client';
 import { randomUUID } from 'crypto';
 import { AppSettingsService } from '../../common/services/app-settings.service';
+import { BookingEventsService } from '../../common/services/booking-events.service';
 import { NotificationsService } from '../../common/services/notifications.service';
 import { PrismaService } from '../../common/services/prisma.service';
 import { RealtimeService } from '../../common/services/realtime.service';
@@ -10,7 +11,7 @@ import { cityTripWhere, servedCity } from '../../common/utils/branch-city.util';
 import { returningBookingIds } from '../../common/utils/linked-seats.util';
 import { paymentFigures } from '../../common/utils/payment.util';
 import { compareSeats, seatLabel } from '../../common/utils/seat-label.util';
-import { inTravelOrder } from '../../common/utils/trip-route.util';
+import { inTravelOrder, minutesAfterDeparture } from '../../common/utils/trip-route.util';
 import { TRIP_STATUS_SELECT, tripStatusActions, tripStatusView } from '../../common/utils/trip-status.util';
 import { formatRiyadhTime, riyadhDate, riyadhDayRange } from '../../common/utils/time.util';
 import { toSar } from '../bookings/bookings.service';
@@ -18,7 +19,8 @@ import { CashService } from '../cash/cash.service';
 import { CollectionsService } from '../cash/collections.service';
 import { INSPECTION_ITEMS } from '../crew-readiness/crew-readiness.service';
 import { TripStatusService } from '../trip-status/trip-status.service';
-import { OpsCommandDto, OpsCollectDto, OpsNotifyDto } from './operations.dto';
+import { shiftClock } from '../trips/trips.service';
+import { OpsCommandDto, OpsCollectDto, OpsMovePointDto, OpsNotifyDto, OpsPointsDto, OpsPointsNotifyDto } from './operations.dto';
 
 export interface OpsActor {
   userId: string;
@@ -74,7 +76,7 @@ const TRIP_SELECT = {
   },
   inspectionPhotos: { select: { driverId: true, item: true, updatedAt: true } },
   currentBoardingPointId: true,
-  boardingPoints: { select: { id: true, name: true, time: true, lat: true, lng: true } },
+  boardingPoints: { select: { id: true, name: true, time: true, lat: true, lng: true, address: true, area: true } },
   location: { select: { lat: true, lng: true, speed: true, recordedAt: true, source: true } },
   statusUpdates: { orderBy: { createdAt: 'asc' }, select: { status: true, boardingPointId: true, pointName: true, createdAt: true } },
 } satisfies Prisma.TripSelect;
@@ -88,19 +90,124 @@ const RIDER_SELECT = {
   packageId: true,
   customPackageId: true,
   status: true,
+  boardingPointId: true,
+  boardingPointName: true,
   branch: { select: { name: true } },
   user: { select: { name: true, phone: true } },
   payment: { select: { amount: true, walletAmount: true, status: true } },
   collections: { select: { amount: true } },
   passengers: {
     where: { cancelled: false },
-    select: { id: true, fullName: true, phone: true, seatNumber: true, ticket: { select: { isBoarded: true, returnBoardedAt: true, status: true } } },
+    select: { id: true, fullName: true, phone: true, seatNumber: true, nationality: true, ticket: { select: { ticketNumber: true, isBoarded: true, returnBoardedAt: true, noShowAt: true, returnNoShowAt: true, status: true } } },
   },
 } satisfies Prisma.BookingSelect;
 
 type RiderBooking = Prisma.BookingGetPayload<{ select: typeof RIDER_SELECT }>;
 type OpsTripRow = Prisma.TripGetPayload<{ select: typeof TRIP_SELECT }>;
 type Person = { id: string; name: string; phone: string | null };
+
+/** How long before a point's boarding time its passengers are asked to be there, as the boarding sheet prints it. */
+const GATHER_BEFORE_MINUTES = 30;
+type PointStage = 'done' | 'now' | 'next';
+type Rider = { booking: RiderBooking; returning: boolean };
+
+const clockMinus = (time: string, minutes: number) => {
+  const match = /^(\d{1,2}):(\d{2})$/.exec(time.trim());
+  if (!match) return time;
+  const total = (((Number(match[1]) * 60 + Number(match[2]) - minutes) % 1440) + 1440) % 1440;
+  return `${String(Math.floor(total / 60)).padStart(2, '0')}:${String(total % 60).padStart(2, '0')}`;
+};
+
+/** The point a booking boards at: by its id, or by name for bookings made before the points were last saved. */
+const pointOfBooking = <P extends { id: string; name: string }>(points: P[], booking: { boardingPointId: string | null; boardingPointName: string | null }) =>
+  points.find((point) => point.id === booking.boardingPointId) ?? (booking.boardingPointName ? points.find((point) => point.name === booking.boardingPointName) : undefined) ?? null;
+
+/**
+ * Boarding and money point by point, in the order the bus reaches them: which point is done, which the bus stands at and
+ * which are ahead, who boarded, who missed it, and what is still owed there. A rider coming back on a reverse trip boards at
+ * its first point (their booking's point belongs to the way out); a booking that names no point of the trip is «بلا نقطة».
+ */
+function boardByPoint(trip: OpsTripRow, riders: Rider[], now: Date) {
+  const ordered = inTravelOrder(trip.boardingPoints);
+  const reachedAt = (point: { id: string; name: string }) => trip.statusUpdates.find((row) => row.status === 'AT_POINT' && (row.boardingPointId === point.id || row.pointName === point.name))?.createdAt ?? null;
+  const departed = trip.tripStatus === 'COMPLETED' || trip.liveStatus === 'ON_ROAD' || trip.liveStatus === 'ARRIVED' || trip.statusUpdates.some((row) => row.status === 'ON_ROAD');
+  const currentIdx = trip.liveStatus === 'AT_POINT' ? ordered.findIndex((point) => point.id === trip.currentBoardingPointId) : -1;
+  const lastReached = ordered.reduce((last, point, index) => (reachedAt(point) ? index : last), -1);
+  const stageOf = (index: number): PointStage => {
+    if (departed) return 'done';
+    if (currentIdx >= 0) return index < currentIdx ? 'done' : index === currentIdx ? 'now' : 'next';
+    return trip.liveStatus !== 'NOT_STARTED' && index <= lastReached ? 'done' : 'next';
+  };
+
+  type Row = { pax: number; up: number; absent: number; owed: number; owing: number };
+  const empty = (): Row => ({ pax: 0, up: 0, absent: 0, owed: 0, owing: 0 });
+  const tally = new Map<string | null, Row>([...ordered.map((point) => [point.id, empty()] as [string, Row]), [null, empty()]]);
+  /** passengerId → its point and state, for the boarding list. */
+  const placed = new Map<string, { pointId: string | null; absent: boolean }>();
+  /** bookingId → halalas still owed, for the owner's row. */
+  const owedBy = new Map<string, number>();
+  for (const { booking, returning } of riders) {
+    const point = returning ? ordered[0] ?? null : pointOfBooking(ordered, booking);
+    const index = point ? ordered.indexOf(point) : -1;
+    const passed = point ? stageOf(index) === 'done' : departed;
+    const row = tally.get(point?.id ?? null)!;
+    for (const p of booking.passengers) {
+      if (!p.ticket || p.ticket.status === 'CANCELLED') continue;
+      const boarded = returning ? !!p.ticket.returnBoardedAt : p.ticket.isBoarded;
+      const absent = !boarded && (passed || !!(returning ? p.ticket.returnNoShowAt : p.ticket.noShowAt));
+      row.pax += 1;
+      if (boarded) row.up += 1;
+      if (absent) row.absent += 1;
+      placed.set(p.id, { pointId: point?.id ?? null, absent });
+    }
+    if (!returning && (OWING as readonly string[]).includes(booking.status)) {
+      const remaining = paymentFigures(booking.payment, booking.collections).remaining;
+      if (remaining > 0) {
+        row.owed += remaining;
+        row.owing += 1;
+        owedBy.set(booking.id, remaining);
+      }
+    }
+  }
+
+  const points = ordered.map((point, index) => {
+    const at = reachedAt(point);
+    const stage = stageOf(index);
+    const row = tally.get(point.id)!;
+    const due = new Date(trip.departureTime.getTime() + minutesAfterDeparture(point.time, trip.departureTime) * MINUTE_MS);
+    const minutes = Math.round((due.getTime() - now.getTime()) / MINUTE_MS);
+    const eta = stage === 'now' ? 'الباص في النقطة' : stage === 'done' ? (at ? `وصلها ${formatRiyadhTime(at)}` : 'تجاوزها الباص') : minutes > 0 ? `بعد ${minutesLabel(minutes)}` : `موعدها ${point.time}`;
+    return {
+      id: point.id,
+      n: index + 1,
+      name: point.name,
+      time: point.time,
+      arrive: clockMinus(point.time, GATHER_BEFORE_MINUTES),
+      city: point.area?.trim() || trip.origin,
+      address: point.address,
+      lat: point.lat,
+      lng: point.lng,
+      isCurrent: point.id === trip.currentBoardingPointId,
+      reached: !!at,
+      reachedAt: at,
+      stage,
+      eta,
+      pax: row.pax,
+      up: row.up,
+      absent: row.absent,
+      left: row.pax - row.up - row.absent,
+      owed: toSar(row.owed),
+      owing: row.owing,
+    };
+  });
+  const none = tally.get(null)!;
+  return {
+    points,
+    unassigned: { pax: none.pax, up: none.up, absent: none.absent, left: none.pax - none.up - none.absent, owed: toSar(none.owed), owing: none.owing },
+    placed,
+    owedBy,
+  };
+}
 
 @Injectable()
 export class OperationsService {
@@ -113,6 +220,7 @@ export class OperationsService {
     private cash: CashService,
     private collections: CollectionsService,
     private tripStatus: TripStatusService,
+    private events: BookingEventsService,
   ) {}
 
   // ───────────────────────── the day ─────────────────────────
@@ -263,6 +371,7 @@ export class OperationsService {
     const owed = riders
       .filter(({ returning, booking }) => !returning && (OWING as readonly string[]).includes(booking.status))
       .reduce((sum, { booking }) => sum + paymentFigures(booking.payment, booking.collections).remaining, 0);
+    const byPoint = boardByPoint(trip, riders, now);
     const custodian = this.custodianOf(trip);
     const drivers = trip.drivers.map((row) => row.user);
     const supervisors = trip.supervisors.map((row) => row.user);
@@ -303,11 +412,12 @@ export class OperationsService {
       crewCard: extra.crewCard,
       openIncidents: extra.openIncidents,
       currentPointName: trip.currentBoardingPoint?.name ?? null,
-      /** The gathering points in travel order with where the crew said the bus was, for the map and the real distance driven. */
-      points: inTravelOrder(trip.boardingPoints).map((point) => {
-        const reachedAt = trip.statusUpdates.find((row) => row.status === 'AT_POINT' && (row.boardingPointId === point.id || row.pointName === point.name))?.createdAt ?? null;
-        return { id: point.id, name: point.name, time: point.time, lat: point.lat, lng: point.lng, isCurrent: point.id === trip.currentBoardingPointId, reached: !!reachedAt, reachedAt };
-      }),
+      /**
+       * The gathering points in travel order with where the crew said the bus was (for the map and the real distance
+       * driven), and each point's boarding and money still owed there.
+       */
+      points: byPoint.points,
+      unassigned: byPoint.unassigned,
     };
   }
 
@@ -393,11 +503,12 @@ export class OperationsService {
     ]);
     const base = this.describeTrip(trip, riders, { openIncidents: incidents.get(trip.id) ?? 0, crewCash: money.get(trip.id)?.cash ?? 0, crewCard: money.get(trip.id)?.card ?? 0, readyWindowMinutes }, now);
 
+    const { placed, owedBy } = boardByPoint(trip, riders, now);
     const passengers = riders
       .flatMap(({ booking, returning }) =>
         booking.passengers
           .filter((p) => p.ticket && p.ticket.status !== 'CANCELLED')
-          .map((p) => ({
+          .map((p, index) => ({
             passengerId: p.id,
             bookingId: booking.id,
             bookingUpdatedAt: booking.updatedAt,
@@ -409,6 +520,14 @@ export class OperationsService {
             source: booking.packageId || booking.customPackageId ? 'حجز باقة' : booking.source === 'BRANCH' ? `مكتب ${booking.branch?.name ?? ''}`.trim() : 'تطبيق العملاء',
             boarded: returning ? !!p.ticket!.returnBoardedAt : !!p.ticket!.isBoarded,
             returning,
+            ticketNumber: p.ticket!.ticketNumber,
+            nationality: p.nationality,
+            /** The gathering point the passenger boards at; null when the booking names none of the trip's points. */
+            pointId: placed.get(p.id)?.pointId ?? null,
+            /** Did not board at a point the bus already left (or was marked a no-show). */
+            absent: placed.get(p.id)?.absent ?? false,
+            /** What the booking still owes, shown once on its first passenger so a point's total is not counted twice. */
+            remaining: index === 0 ? toSar(owedBy.get(booking.id) ?? 0) : 0,
           })),
       )
       .sort((a, b) => compareSeats(a.seatNumber, b.seatNumber));
@@ -596,12 +715,14 @@ export class OperationsService {
     };
   }
 
-  /** Who a notice reaches on the trip: every rider, those who boarded, or those who did not. */
-  private async passengerTargets(trip: OpsTripRow, target: 'all' | 'up' | 'down') {
+  /** Who a notice reaches on the trip: every rider, those who boarded, or those who did not; of one gathering point when given. */
+  private async passengerTargets(trip: OpsTripRow, target: 'all' | 'up' | 'down', pointId?: string) {
     const riders = (await this.ridersOf([trip])).get(trip.id) ?? [];
+    const ordered = inTravelOrder(trip.boardingPoints);
     const bookingIds = new Set<string>();
     const phones: string[] = [];
     for (const { booking, returning } of riders) {
+      if (pointId && (returning ? ordered[0]?.id : pointOfBooking(ordered, booking)?.id) !== pointId) continue;
       const chosen = booking.passengers.filter((p) => {
         if (!p.ticket || p.ticket.status === 'CANCELLED') return false;
         const boarded = returning ? !!p.ticket.returnBoardedAt : p.ticket.isBoarded;
@@ -614,8 +735,8 @@ export class OperationsService {
     return { bookingIds: [...bookingIds], phones };
   }
 
-  private async notifyPassengers(trip: OpsTripRow, target: 'all' | 'up' | 'down', message: string, channels: { app?: boolean; whatsapp?: boolean; sms?: boolean }) {
-    const { bookingIds, phones } = await this.passengerTargets(trip, target);
+  private async notifyPassengers(trip: OpsTripRow, target: 'all' | 'up' | 'down', message: string, channels: { app?: boolean; whatsapp?: boolean; sms?: boolean }, pointId?: string) {
+    const { bookingIds, phones } = await this.passengerTargets(trip, target, pointId);
     if (bookingIds.length === 0) return { bookings: 0, sms: null };
     if (channels.app || channels.whatsapp) {
       await this.prisma.$transaction(
@@ -641,10 +762,12 @@ export class OperationsService {
       await this.record(tripId, actor, 'NOTICE', `إشعار إلى ${TARGET_LABEL.crew}`, message);
       return { recipients: trip.drivers.length + trip.supervisors.length, sms };
     }
-    const result = await this.notifyPassengers(trip, dto.target, message, dto.channels);
+    const point = dto.boardingPointId ? trip.boardingPoints.find((row) => row.id === dto.boardingPointId) : undefined;
+    if (dto.boardingPointId && !point) throw new NotFoundException('نقطة التجمع ليست من نقاط هذه الرحلة');
+    const result = await this.notifyPassengers(trip, dto.target, message, dto.channels, point?.id);
     if (result.bookings === 0) throw new ConflictException('لا يوجد ركاب في هذه الفئة');
     const channels = [dto.channels.app && 'التطبيق', dto.channels.whatsapp && 'واتساب', dto.channels.sms && 'SMS'].filter(Boolean).join('، ');
-    await this.record(tripId, actor, 'NOTICE', `إشعار إلى ${TARGET_LABEL[dto.target]} (${result.bookings} حجز) عبر ${channels}`, message);
+    await this.record(tripId, actor, 'NOTICE', `إشعار إلى ${TARGET_LABEL[dto.target]}${point ? ` في نقطة ${point.name}` : ''} (${result.bookings} حجز) عبر ${channels}`, message);
     return { recipients: result.bookings, sms: result.sms };
   }
 
@@ -808,6 +931,287 @@ export class OperationsService {
     );
     for (const tripId of result.tripIds) await this.record(tripId, actor, 'HANDOVER', `استلم المكتب عهدة ${result.holderName ?? ''} (${result.amount} ر.س) وقُيِّدت في صندوق ${name ?? 'الكاشير'}`);
     return result;
+  }
+
+  // ───────────────────────── gathering points ─────────────────────────
+
+  /** The bus left its gathering points (or the trip is over): from then on its points are history and are not edited. */
+  private pointsLocked(trip: OpsTripRow) {
+    if (trip.tripStatus === 'COMPLETED' || trip.tripStatus === 'CANCELLED') return 'انتهت الرحلة أو أُلغيت ولا تُعدّل نقاط تجمعها';
+    if (['ON_ROAD', 'ARRIVED'].includes(trip.liveStatus) || trip.statusUpdates.some((row) => row.status === 'ON_ROAD')) return 'انطلقت الحافلة من نقاط التجمع ولا تُعدّل نقاطها الآن';
+    return null;
+  }
+
+  private async assertTripInScope(actor: OpsActor, trip: Pick<OpsTripRow, 'origin' | 'destination'>) {
+    const city = await servedCity(this.prisma, actor);
+    if (city && !(trip.origin.includes(city) || trip.destination.includes(city))) throw new ForbiddenException('هذه الرحلة خارج نطاق فرعك');
+  }
+
+  /**
+   * The gathering-points page of one trip: its points in order with who boards at each, the bookings that name no point,
+   * and the points used on other trips in the last year, by city, to pick from.
+   */
+  async pointsSheet(actor: OpsActor, tripId: string) {
+    const now = new Date();
+    const trip = await this.readTrip(tripId);
+    await this.assertTripInScope(actor, trip);
+    const [riders, areas, used] = await Promise.all([
+      this.ridersOf([trip]).then((map) => map.get(trip.id) ?? []),
+      this.prisma.tripDepartureArea.findMany({ where: { tripId }, orderBy: { sortOrder: 'asc' }, select: { city: true } }),
+      this.prisma.boardingPoint.findMany({
+        where: { tripId: { not: tripId }, trip: { departureTime: { gte: new Date(now.getTime() - 365 * DAY_MS) }, tripStatus: { not: 'CANCELLED' } } },
+        orderBy: { trip: { departureTime: 'desc' } },
+        take: 4000,
+        select: { name: true, address: true, lat: true, lng: true, area: true, trip: { select: { origin: true } } },
+      }),
+    ]);
+    const byPoint = boardByPoint(trip, riders, now);
+    const ordered = inTravelOrder(trip.boardingPoints);
+    const unassignedBookings = riders
+      .filter(({ booking, returning }) => !returning && !pointOfBooking(ordered, booking))
+      .map(({ booking }) => {
+        const live = booking.passengers.filter((p) => p.ticket && p.ticket.status !== 'CANCELLED');
+        return { bookingId: booking.id, bookingReference: booking.bookingReference, name: booking.passengers[0]?.fullName ?? booking.user.name, phone: booking.user.phone, pax: live.length, boarded: live.some((p) => p.ticket!.isBoarded) };
+      })
+      .filter((row) => row.pax > 0);
+
+    const cities = [...new Set([trip.origin, ...areas.map((area) => area.city.trim()), ...byPoint.points.map((point) => point.city)].filter(Boolean))];
+    // The newest use of a name in a city wins, so a corrected address or location is the one offered.
+    const library = new Map<string, { city: string; name: string; address: string; lat: number | null; lng: number | null; uses: number }>();
+    for (const point of used) {
+      const city = point.area?.trim() || point.trip.origin;
+      const key = `${city}|${point.name.trim()}`;
+      const known = library.get(key);
+      if (known) known.uses += 1;
+      else library.set(key, { city, name: point.name.trim(), address: point.address, lat: point.lat, lng: point.lng, uses: 1 });
+    }
+    const groups = new Map<string, { name: string; address: string; lat: number | null; lng: number | null; uses: number }[]>();
+    for (const row of library.values()) groups.set(row.city, [...(groups.get(row.city) ?? []), { name: row.name, address: row.address, lat: row.lat, lng: row.lng, uses: row.uses }]);
+    const rank = (city: string) => (cities.indexOf(city) === -1 ? cities.length : cities.indexOf(city));
+    return {
+      trip: {
+        id: trip.id,
+        tripCode: trip.tripCode,
+        origin: trip.origin,
+        destination: trip.destination,
+        departureTime: trip.departureTime,
+        scheduledArrivalAt: trip.estimatedArrivalAt ?? trip.arrivalTime,
+        tripStatus: trip.tripStatus,
+        liveStatus: trip.liveStatus,
+        bus: trip.bus,
+        drivers: trip.drivers.map((row) => row.user),
+        supervisors: trip.supervisors.map((row) => row.user),
+      },
+      locked: this.pointsLocked(trip),
+      gatherBeforeMinutes: GATHER_BEFORE_MINUTES,
+      points: byPoint.points,
+      unassigned: byPoint.unassigned,
+      unassignedBookings,
+      cities,
+      library: [...groups.entries()]
+        .sort((a, b) => rank(a[0]) - rank(b[0]) || a[0].localeCompare(b[0], 'ar'))
+        .map(([city, points]) => ({ city, points: points.sort((a, b) => b.uses - a.uses || a.name.localeCompare(b.name, 'ar')).slice(0, 60) })),
+    };
+  }
+
+  /** Earlier trips on the same route that had gathering points, with their points moved to this trip's departure time. */
+  async pointSources(actor: OpsActor, tripId: string) {
+    const trip = await this.readTrip(tripId);
+    await this.assertTripInScope(actor, trip);
+    const rows = await this.prisma.trip.findMany({
+      where: { id: { not: tripId }, origin: trip.origin, destination: trip.destination, tripStatus: { not: 'CANCELLED' }, departureTime: { lt: trip.departureTime }, boardingPoints: { some: {} } },
+      orderBy: { departureTime: 'desc' },
+      take: 12,
+      select: { id: true, tripCode: true, departureTime: true, boardingPoints: { select: { name: true, time: true, address: true, lat: true, lng: true, area: true } } },
+    });
+    return rows.map((row) => ({
+      id: row.id,
+      tripCode: row.tripCode,
+      departureTime: row.departureTime,
+      points: inTravelOrder(row.boardingPoints).map((point) => ({
+        name: point.name,
+        time: shiftClock(point.time, row.departureTime, trip.departureTime),
+        address: point.address,
+        lat: point.lat,
+        lng: point.lng,
+        city: point.area?.trim() || trip.origin,
+      })),
+    }));
+  }
+
+  /**
+   * Saves the trip's gathering points from the operations room. Points are updated in place (never deleted and remade), so
+   * bookings, tickets and the crew's «the bus is here» keep pointing at them; a renamed or retimed point carries its bookings
+   * along. The riders of a removed point move to the point the office chose, or are left without one to be placed later.
+   */
+  async savePoints(actor: OpsActor, tripId: string, dto: OpsPointsDto) {
+    const trip = await this.readTrip(tripId);
+    await this.assertTripInScope(actor, trip);
+    const locked = this.pointsLocked(trip);
+    if (locked) throw new ConflictException(locked);
+    if (trip.tripStatus === 'PUBLISHED' && dto.points.length === 0) throw new BadRequestException('الرحلة المنشورة تحتاج نقطة تجمع واحدة على الأقل');
+    const names = dto.points.map((point) => point.name.trim().toLowerCase());
+    if (new Set(names).size !== names.length) throw new BadRequestException('اسم نقطة التجمع مكرر: لكل نقطة اسم مختلف');
+    for (const point of dto.points) {
+      if (point.id && !trip.boardingPoints.some((row) => row.id === point.id)) throw new BadRequestException('نقطة تجمع ليست من نقاط هذه الرحلة');
+    }
+    const removed = trip.boardingPoints.filter((row) => !dto.points.some((point) => point.id === row.id));
+    if (removed.some((row) => row.id === trip.currentBoardingPointId)) throw new ConflictException('الحافلة واقفة الآن في النقطة المحذوفة: انقلها لنقطة أخرى أولًا');
+
+    const LIVE = ['PENDING', 'CONFIRMED', 'BOARDED', 'PENDING_CANCELLATION_REVIEW'] as const;
+    const sameAsOrigin = (city: string) => city.trim().toLowerCase() === trip.origin.trim().toLowerCase();
+    const moved: { bookingId: string; oldName: string | null; oldTime: string | null }[] = [];
+    let cleared = 0;
+    await this.prisma.$transaction(
+      async (tx) => {
+        const saved: { id: string; name: string; time: string; area: string | null }[] = [];
+        for (const point of dto.points) {
+          const data = { name: point.name.trim(), time: point.time, address: point.address ?? '', lat: point.lat ?? null, lng: point.lng ?? null, area: sameAsOrigin(point.city) ? null : point.city.trim() };
+          if (point.id) {
+            const old = trip.boardingPoints.find((row) => row.id === point.id)!;
+            await tx.boardingPoint.update({ where: { id: point.id }, data });
+            if (old.name !== data.name || old.time !== data.time) {
+              await tx.booking.updateMany({
+                where: { tripId, OR: [{ boardingPointId: point.id }, { boardingPointId: null, boardingPointName: old.name }] },
+                data: { boardingPointId: point.id, boardingPointName: data.name, boardingPointTime: data.time },
+              });
+            }
+            saved.push({ id: point.id, ...data });
+          } else {
+            const created = await tx.boardingPoint.create({ data: { tripId, ...data }, select: { id: true } });
+            saved.push({ id: created.id, ...data });
+          }
+        }
+        for (const point of removed) {
+          const bookings = await tx.booking.findMany({
+            where: { tripId, status: { in: [...LIVE] }, OR: [{ boardingPointId: point.id }, { boardingPointId: null, boardingPointName: point.name }] },
+            select: { id: true, bookingReference: true, boardingPointName: true, boardingPointTime: true, boardingCity: true, passengers: { where: { cancelled: false }, select: { ticket: { select: { isBoarded: true } } } } },
+          });
+          if (bookings.some((booking) => booking.passengers.some((p) => p.ticket?.isBoarded))) throw new ConflictException(`صعد ركاب من نقطة «${point.name}» فلا تُحذف`);
+          const wanted = dto.reassign?.[point.id];
+          // A point removed and added back under the same name keeps its riders without telling them anything.
+          const target = saved.find((row) => row.name === point.name) ?? (wanted ? saved.find((row) => row.id === wanted || row.name === wanted) : undefined) ?? null;
+          for (const booking of bookings) {
+            await tx.booking.update({
+              where: { id: booking.id },
+              data: {
+                boardingPointId: target?.id ?? null,
+                boardingPointName: target?.name ?? null,
+                boardingPointTime: target?.time ?? null,
+                ...(booking.boardingCity !== null && target && { boardingCity: target.area ?? trip.origin }),
+              },
+            });
+            if (target?.name === point.name) continue;
+            await this.events.record(tx, {
+              bookingId: booking.id,
+              action: 'BOARDING_POINT_CHANGED',
+              actorId: actor.userId,
+              reason: target ? `حُذفت نقطة «${point.name}» من لوحة التشغيل` : `حُذفت نقطة «${point.name}» من لوحة التشغيل وبقي الحجز بلا نقطة تجمع`,
+              before: { name: booking.boardingPointName, time: booking.boardingPointTime },
+              after: { name: target?.name ?? null, time: target?.time ?? null },
+            });
+            if (target) moved.push({ bookingId: booking.id, oldName: booking.boardingPointName, oldTime: booking.boardingPointTime });
+            else cleared += 1;
+          }
+        }
+        if (removed.length) await tx.boardingPoint.deleteMany({ where: { id: { in: removed.map((row) => row.id) } } });
+        for (const row of moved) {
+          await this.notifications.toBookingOwners(tx, 'BOARDING_POINT_CHANGED', [row.bookingId], { oldBoardingPoint: row.oldName, oldBoardingTime: row.oldTime });
+        }
+      },
+      { maxWait: 10_000, timeout: 60_000 },
+    );
+    const detail = [moved.length && `نُقل ${moved.length} حجز لنقطة أخرى`, cleared && `${cleared} حجز بلا نقطة`].filter(Boolean).join(' · ');
+    await this.record(tripId, actor, 'POINTS', `حُفظت نقاط التجمع (${dto.points.length} ${dto.points.length === 1 ? 'نقطة' : 'نقاط'})`, detail || dto.points.map((point) => `${point.time} ${point.name}`).join(' ← '));
+    return this.pointsSheet(actor, tripId);
+  }
+
+  /** Puts bookings at one of the trip's gathering points: placing riders without one, or moving a rider who missed theirs. */
+  async movePoint(actor: OpsActor, tripId: string, dto: OpsMovePointDto) {
+    const trip = await this.readTrip(tripId);
+    await this.assertTripInScope(actor, trip);
+    const locked = this.pointsLocked(trip);
+    if (locked) throw new ConflictException(locked);
+    const point = trip.boardingPoints.find((row) => row.id === dto.boardingPointId);
+    if (!point) throw new NotFoundException('نقطة التجمع ليست من نقاط هذه الرحلة');
+    const ids = [...new Set(dto.bookingIds)];
+    if (ids.length === 0) throw new BadRequestException('اختر حجزًا واحدًا على الأقل');
+    for (const id of ids) await this.collections.assertBookingVisible(actor, id);
+    let count = 0;
+    await this.prisma.$transaction(
+      async (tx) => {
+        for (const id of ids) {
+          await this.events.lock(tx, id);
+          const booking = await tx.booking.findUnique({
+            where: { id },
+            select: { id: true, tripId: true, status: true, bookingReference: true, boardingPointId: true, boardingPointName: true, boardingPointTime: true, boardingCity: true, passengers: { where: { cancelled: false }, select: { ticket: { select: { isBoarded: true } } } } },
+          });
+          if (!booking || booking.tripId !== tripId) throw new NotFoundException('الحجز ليس على هذه الرحلة');
+          if (!['PENDING', 'CONFIRMED', 'BOARDED'].includes(booking.status)) throw new ConflictException(`الحجز ${booking.bookingReference} ليس حجزًا قائمًا`);
+          if (booking.passengers.some((p) => p.ticket?.isBoarded)) throw new ConflictException(`صعد ركاب الحجز ${booking.bookingReference} فلا تتغير نقطة تجمعه`);
+          if (booking.boardingPointId === point.id) continue;
+          await tx.booking.update({
+            where: { id },
+            data: { boardingPointId: point.id, boardingPointName: point.name, boardingPointTime: point.time, ...(booking.boardingCity !== null && { boardingCity: point.area?.trim() || trip.origin }) },
+          });
+          await this.events.record(tx, {
+            bookingId: id,
+            action: 'BOARDING_POINT_CHANGED',
+            actorId: actor.userId,
+            reason: 'من لوحة التشغيل · نقاط التجمع',
+            before: { name: booking.boardingPointName, time: booking.boardingPointTime },
+            after: { name: point.name, time: point.time },
+          });
+          await this.notifications.toBookingOwners(tx, 'BOARDING_POINT_CHANGED', [id], { oldBoardingPoint: booking.boardingPointName, oldBoardingTime: booking.boardingPointTime });
+          count += 1;
+        }
+      },
+      { maxWait: 10_000, timeout: 60_000 },
+    );
+    if (count) await this.record(tripId, actor, 'MOVE_POINT', `نقل ${count} حجز إلى نقطة ${point.name}`);
+    return { moved: count };
+  }
+
+  /** Tells each rider their own gathering point: its name, when to be there, boarding time and where it is on the map. */
+  async notifyPoints(actor: OpsActor, tripId: string, dto: OpsPointsNotifyDto) {
+    const trip = await this.readTrip(tripId);
+    await this.assertTripInScope(actor, trip);
+    if (!dto.channels.app && !dto.channels.whatsapp && !dto.channels.sms) throw new BadRequestException('اختر قناة واحدة على الأقل');
+    if (dto.channels.sms && !(await this.sms.isEnabled())) throw new ConflictException('لم يُربط مزوّد SMS بعد: اربطه من الإعدادات ثم الربط والتكاملات');
+    const ordered = inTravelOrder(trip.boardingPoints);
+    if (dto.boardingPointId && !ordered.some((point) => point.id === dto.boardingPointId)) throw new NotFoundException('نقطة التجمع ليست من نقاط هذه الرحلة');
+    const riders = (await this.ridersOf([trip])).get(trip.id) ?? [];
+    const messages = new Map<string, { message: string }>();
+    const smsByPoint = new Map<string, { text: string; phones: string[] }>();
+    for (const { booking, returning } of riders) {
+      const point = returning ? ordered[0] : pointOfBooking(ordered, booking);
+      if (!point || (dto.boardingPointId && point.id !== dto.boardingPointId)) continue;
+      const live = booking.passengers.filter((p) => p.ticket && p.ticket.status !== 'CANCELLED' && !(returning ? p.ticket.returnBoardedAt : p.ticket.isBoarded));
+      if (live.length === 0) continue;
+      const city = point.area?.trim() || trip.origin;
+      const where = point.lat !== null && point.lng !== null ? ` الموقع: https://maps.google.com/?q=${point.lat},${point.lng}` : point.address ? ` العنوان: ${point.address}` : '';
+      const message = `نقطة تجمعك لرحلة ${trip.origin} ← ${trip.destination}: ${point.name}${point.name.includes(city) ? '' : ` (${city})`}. الحضور الساعة ${clockMinus(point.time, GATHER_BEFORE_MINUTES)} والصعود ${point.time}.${where}`;
+      messages.set(booking.id, { message });
+      const entry = smsByPoint.get(point.id) ?? { text: `دروب الهجرة · رحلة ${trip.tripCode}: ${message}`, phones: [] };
+      entry.phones.push(...live.map((p) => p.phone ?? ''), booking.user.phone ?? '');
+      smsByPoint.set(point.id, entry);
+    }
+    if (messages.size === 0) throw new ConflictException('لا يوجد ركاب لم يصعدوا بعد في هذه النقاط');
+    if (dto.channels.app || dto.channels.whatsapp) {
+      await this.prisma.$transaction((tx) => this.notifications.toBookingOwnersEach(tx, 'OFFICE_TRIP_NOTICE', messages, { inApp: !!dto.channels.app, whatsapp: !!dto.channels.whatsapp }), { timeout: 30_000 });
+    }
+    let sms: { sent: number; failed: number } | null = null;
+    if (dto.channels.sms) {
+      sms = { sent: 0, failed: 0 };
+      for (const entry of smsByPoint.values()) {
+        const result = await this.sms.send(entry.phones, entry.text);
+        sms.sent += result.sent;
+        sms.failed += result.failed;
+      }
+    }
+    const point = dto.boardingPointId ? ordered.find((row) => row.id === dto.boardingPointId) : null;
+    await this.record(tripId, actor, 'NOTICE', `إرسال موقع وموعد نقطة التجمع${point ? ` «${point.name}»` : ''} إلى ${messages.size} حجز`);
+    return { recipients: messages.size, sms };
   }
 
   // ───────────────────────── incidents ─────────────────────────

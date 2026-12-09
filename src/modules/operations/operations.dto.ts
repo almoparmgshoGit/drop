@@ -93,6 +93,12 @@ export class OpsNotifyDto {
   @ValidateNested()
   @Type(() => OpsChannels)
   channels: OpsChannels;
+
+  /** Only the riders of this gathering point. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(60)
+  boardingPointId?: string;
 }
 
 export class OpsCollectDto {
@@ -113,4 +119,78 @@ export class OpsCollectDto {
   @IsString()
   @MaxLength(80)
   idempotencyKey?: string;
+}
+
+export class OpsPointDto {
+  /** An existing point of the trip keeps its id, so bookings and the crew's place stay linked to it. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(60)
+  id?: string;
+
+  @Transform(trimmed)
+  @IsString()
+  @MinLength(1, { message: 'اكتب اسم نقطة التجمع' })
+  @MaxLength(150)
+  name: string;
+
+  @Matches(/^([01]\d|2[0-3]):[0-5]\d$/, { message: 'وقت الصعود بالشكل HH:MM' })
+  time: string;
+
+  @IsOptional()
+  @Transform(trimmed)
+  @IsString()
+  @MaxLength(300)
+  address?: string;
+
+  @IsOptional()
+  @IsNumber()
+  @Min(-90)
+  @Max(90)
+  lat?: number;
+
+  @IsOptional()
+  @IsNumber()
+  @Min(-180)
+  @Max(180)
+  lng?: number;
+
+  /** The city the point is in; the trip's own origin is stored as no area. */
+  @Transform(trimmed)
+  @IsString()
+  @MinLength(1, { message: 'حدد مدينة نقطة التجمع' })
+  @MaxLength(100)
+  city: string;
+}
+
+export class OpsPointsDto {
+  @ValidateNested({ each: true })
+  @Type(() => OpsPointDto)
+  points: OpsPointDto[];
+
+  /** Where the riders of a removed point go: another point's id or name, or null to leave them without a point. */
+  @IsOptional()
+  reassign?: Record<string, string | null>;
+}
+
+export class OpsMovePointDto {
+  @IsString({ each: true })
+  @MaxLength(60, { each: true })
+  bookingIds: string[];
+
+  @IsString()
+  @MaxLength(60)
+  boardingPointId: string;
+}
+
+export class OpsPointsNotifyDto {
+  /** Leave out to send every rider their own point. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(60)
+  boardingPointId?: string;
+
+  @ValidateNested()
+  @Type(() => OpsChannels)
+  channels: OpsChannels;
 }

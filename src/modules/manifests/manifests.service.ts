@@ -30,6 +30,32 @@ const CHANNEL_BY_COLLECTION: Record<string, PaymentChannel> = { CASH: 'cash', NE
 
 const SOURCE_LABELS: Record<string, string> = { APP: 'التطبيق', BRANCH: 'الفرع' };
 
+/** How a trip expense left the company's money: paid now by a channel, or not out of the trip's cash (deferred, prepaid, unknown). */
+type ExpenseChannel = PaymentChannel | 'other';
+const EXPENSE_GROUPS = ['DRIVER', 'ADMIN', 'OTHER'] as const;
+const GROUP_LABELS: Record<string, string> = { DRIVER: 'سائق', ADMIN: 'إدارية', OTHER: 'أخرى' };
+const CHANNEL_LABELS: Record<PaymentChannel, string> = { cash: 'نقدًا', network: 'شبكة', transfer: 'تحويل' };
+const SETTLEMENT_LABELS: Record<string, string> = { DUE_MONTH_END: 'آجل نهاية الشهر', PREPAID: 'مدفوع مسبقًا' };
+/** The trip's expense lines for the inventory's detail, on top of what runningExpenses reads. */
+const EXPENSE_LINES_SELECT = {
+  accountEntries: {
+    where: { voidedAt: null },
+    orderBy: { spentOn: 'asc' },
+    select: {
+      id: true, amount: true, chargedTo: true, settlement: true, method: true, spentOn: true, supplierName: true, notes: true, createdByName: true,
+      category: { select: { group: true, name: true } },
+    },
+  },
+  custodies: {
+    where: { status: 'SETTLED' },
+    orderBy: { issuedAt: 'asc' },
+    select: {
+      number: true, recipientName: true, spentAmount: true, settledAt: true,
+      expenses: { where: { voidedAt: null }, orderBy: { spentOn: 'asc' }, select: { id: true, amount: true, spentOn: true, supplierName: true, notes: true, category: { select: { group: true, name: true } } } },
+    },
+  },
+} satisfies Prisma.TripSelect;
+
 /** The passenger's name and room type are always printed; these are what staff may add or leave out for the hotel. */
 export const HOUSING_SHEET_COLUMNS = ['booking', 'seat', 'gender', 'nationality', 'nationalId', 'phone', 'hotel', 'nights', 'room', 'hotelNote', 'staffNotes'];
 // Staff notes are internal, so they reach a hotel only if someone chooses to send them.
@@ -431,6 +457,8 @@ export class ManifestsService {
       (['cash', 'network', 'transfer', 'wallet', 'total'] as const).forEach((key) => { tally[key] += toHalalas(row[key]); });
       collectors.set(row.name, tally);
     }
+    const expensesByChannel = { cash: 0, network: 0, transfer: 0, other: 0 };
+    inventories.forEach((inv) => (['cash', 'network', 'transfer', 'other'] as const).forEach((key) => { expensesByChannel[key] += toHalalas(inv.expensesByChannel[key]); }));
     // One line per traveller on the journey sheet: a round booking's way there and way back (same group, same position)
     // become one line with both legs' amounts added, so the sheet is not printed twice over.
     type LegRow = (typeof inventories)[number]['rows'][number] & {
@@ -501,6 +529,9 @@ export class ManifestsService {
       })),
       places: [...places.values()].map((p) => ({ place: p.place, cash: toSar(p.cash), network: toSar(p.network), transfer: toSar(p.transfer), wallet: toSar(p.wallet), total: toSar(p.total) })),
       collectors: [...collectors.values()].map((c) => ({ name: c.name, cash: toSar(c.cash), network: toSar(c.network), transfer: toSar(c.transfer), wallet: toSar(c.wallet), total: toSar(c.total) })),
+      /** Both legs' expense lines, each marked with its leg. */
+      expenses: inventories.flatMap((inv, index) => inv.expenses.map((line) => ({ ...line, legRole: index === 0 ? 'OUTBOUND' : 'RETURN', tripCode: legs[index].tripCode }))),
+      expensesByChannel: { cash: toSar(expensesByChannel.cash), network: toSar(expensesByChannel.network), transfer: toSar(expensesByChannel.transfer), other: toSar(expensesByChannel.other) },
       totals: {
         passengers: inventories.reduce((total, inv) => total + inv.totals.passengers, 0),
         cash: sum((t) => t.cash),
@@ -525,6 +556,7 @@ export class ManifestsService {
       where: { id: tripId },
       select: {
         ...RUNNING_EXPENSES_SELECT,
+        ...EXPENSE_LINES_SELECT,
         direction: true,
         busRentalPrice: true,
         origin: true,
@@ -678,6 +710,48 @@ export class ManifestsService {
     const spent = runningExpenses(trip);
     const hotelCost = trip.hotelBookings.reduce((sum, b) => sum + hotelBookingCost(b), 0) + spent.hotelExtras;
     const tripExpenses = spent.driver + spent.admin + spent.other;
+    // The same spending line by line, with how each was paid, so the inventory can show the cash left after it.
+    const expenseLines: { id: string; date: Date | null; group: string; category: string; description: string | null; source: string; channel: ExpenseChannel; payment: string; amount: number }[] = [];
+    for (const entry of trip.accountEntries) {
+      if (entry.chargedTo !== 'OFFICE' || !(EXPENSE_GROUPS as readonly string[]).includes(entry.category.group)) continue;
+      const paidBy = entry.method ? CHANNEL_BY_COLLECTION[entry.method] : null;
+      expenseLines.push({
+        id: entry.id,
+        date: entry.spentOn,
+        group: GROUP_LABELS[entry.category.group],
+        category: entry.category.name,
+        description: [entry.supplierName, entry.notes].filter(Boolean).join(' — ') || null,
+        source: entry.createdByName ? `حساب الرحلة · ${entry.createdByName}` : 'حساب الرحلة',
+        channel: entry.settlement === 'PAID' && paidBy ? paidBy : 'other',
+        payment: SETTLEMENT_LABELS[entry.settlement] ?? (paidBy ? CHANNEL_LABELS[paidBy] : 'غير محدد'),
+        amount: toHalalas(entry.amount),
+      });
+    }
+    // A custody is cash: what its holder spent came out of it; anything settled without a line is shown as one line.
+    for (const custody of trip.custodies) {
+      const source = `عهدة ${custody.number}${custody.recipientName ? ` · ${custody.recipientName}` : ''}`;
+      let unlisted = toHalalas(custody.spentAmount ?? 0);
+      for (const expense of custody.expenses) {
+        const amount = toHalalas(expense.amount);
+        unlisted -= amount;
+        expenseLines.push({
+          id: expense.id,
+          date: expense.spentOn,
+          group: GROUP_LABELS[expense.category.group] ?? GROUP_LABELS.OTHER,
+          category: expense.category.name,
+          description: [expense.supplierName, expense.notes].filter(Boolean).join(' — ') || null,
+          source,
+          channel: 'cash',
+          payment: 'نقدًا من العهدة',
+          amount,
+        });
+      }
+      if (unlisted > 0) {
+        expenseLines.push({ id: `custody-${custody.number}`, date: custody.settledAt, group: GROUP_LABELS.OTHER, category: 'مصروف عهدة بلا تفصيل', description: null, source, channel: 'cash', payment: 'نقدًا من العهدة', amount: unlisted });
+      }
+    }
+    const expenseBy = { cash: 0, network: 0, transfer: 0, other: 0 };
+    expenseLines.forEach((line) => { expenseBy[line.channel] += line.amount; });
     return {
       rows: (rows as { seatNumber: string | null }[]).sort((a, b) => compareSeats(a.seatNumber, b.seatNumber)),
       places: [...places.values()].map((p) => ({
@@ -696,6 +770,10 @@ export class ManifestsService {
         wallet: toSar(c.wallet),
         total: toSar(c.cash + c.network + c.transfer + c.wallet),
       })),
+      /** The trip expenses line by line (they add up to tripExpenses), each with how it was paid. */
+      expenses: expenseLines.map((line) => ({ ...line, amount: toSar(line.amount) })),
+      /** The trip expenses by how they were paid; other = deferred, prepaid or with no method, not out of the trip's cash. */
+      expensesByChannel: { cash: toSar(expenseBy.cash), network: toSar(expenseBy.network), transfer: toSar(expenseBy.transfer), other: toSar(expenseBy.other) },
       /** Seats sold and their ticket prices per boarding city, in the bus's order; empty unless the trip is a multi-city route. */
       cities: multiCity
         ? [...byCity.values()]
