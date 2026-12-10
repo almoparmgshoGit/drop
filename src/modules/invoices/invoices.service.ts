@@ -207,7 +207,8 @@ export class InvoicesService {
       if (!own || own.marketerId !== seller.id) throw new NotFoundException('لا توجد فاتورة لهذا الحجز');
       return this.buildPrintable(bookingId);
     }
-    await this.collections.assertBookingVisible(actor, bookingId);
+    // Whoever collects may print the receipt of any branch's booking they collected (client note 4).
+    await this.collections.assertBookingCollectible(actor, bookingId);
     return this.buildPrintable(bookingId);
   }
 
@@ -217,7 +218,13 @@ export class InvoicesService {
     if (!booking || booking.userId !== userId) throw new NotFoundException('لا توجد فاتورة لهذا الحجز');
     // The paper boarding code and the branch are for the counter's printout, not the customer's copy.
     // The reason for a manual price is a staff note; the customer sees the amount.
-    const { boardingCode: _code, branchName: _branch, breakdown: { adjustmentReason: _why, ...breakdown }, ...invoice } = await this.buildPrintable(bookingId);
+    const { boardingCode: _code, branchName: _branch, breakdown: { adjustmentReason: _why, ...breakdown }, journey: wholeBooking, ...invoice } = await this.buildPrintable(bookingId);
+    // A round trip's invoice is one amount: the price parts, paid and owed are the whole booking's, never this leg's half.
+    if (wholeBooking) {
+      const { adjustmentReason: _reason, legs: _legs, paid, remaining, ...parts } = wholeBooking;
+      const paymentState = invoice.isCancelled ? 'ملغى' : remaining <= 0 ? 'مكتمل' : paid > 0 ? 'جزئي' : 'غير مدفوع';
+      return { ...invoice, breakdown: parts, paid, remaining, paymentState, journeyLegs: wholeBooking.legs };
+    }
     return { ...invoice, breakdown };
   }
 
@@ -520,12 +527,44 @@ export class InvoicesService {
           .map((row) => row.id)
       : [bookingId];
 
+    // The invoice amount is never shown split in two (client note): a booking whose records share one invoice prints the
+    // price parts, paid and owed of all its records together. Display only: each record keeps its own share for the accounts.
+    const journey =
+      shared && booking.groupReference
+        ? await this.prisma.booking
+            .findMany({
+              where: { groupReference: booking.groupReference, invoicedAmount: { not: null } },
+              select: { ...MONEY_SELECT, subtotal: true, housingAmount: true, discountAmount: true, pointsDiscount: true, priceAdjustment: true, priceAdjustmentReason: true },
+            })
+            .then((rows) => {
+              const add = (pick: (row: (typeof rows)[number]) => number) => sar(rows.reduce((sum, row) => sum + pick(row), 0));
+              const figures = rows.map((row) => netBookingFigures(row));
+              const reasons = [...new Set(rows.map((row) => row.priceAdjustmentReason?.trim()).filter((reason): reason is string => !!reason))];
+              return {
+                legs: rows.length,
+                transport: add((row) => halalas(row.subtotal) - halalas(row.housingAmount)),
+                housing: add((row) => halalas(row.housingAmount)),
+                couponDiscount: add((row) => halalas(row.discountAmount)),
+                pointsDiscount: add((row) => halalas(row.pointsDiscount)),
+                adjustment: add((row) => halalas(row.priceAdjustment)),
+                adjustmentReason: reasons.join(' · ') || null,
+                paid: sar(figures.reduce((sum, row) => sum + row.held, 0)),
+                remaining: sar(figures.reduce((sum, row) => sum + row.remaining, 0)),
+              };
+            })
+        : null;
+
     return {
       journeyBookingIds: journeyBookingIds.includes(bookingId) ? journeyBookingIds : [bookingId],
       number: invoiceNumber(invoice.tripCode, invoice.number),
       /** True when the booking's records share this one invoice: the totals, notes and QR are the whole booking's, `legTotal` this record's. */
       sharedInvoice: shared,
       legTotal: Number(booking.totalPrice),
+      /**
+       * The whole booking's price parts, paid and owed when its records share this invoice (null otherwise): what every
+       * invoice and receipt shows, one transport amount for the way there and back, never a leg's half.
+       */
+      journey,
       reference: booking.bookingReference,
       issuedAt: invoice.issuedAt,
       passengerName: invoice.passengerName,

@@ -1,4 +1,4 @@
-import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, forwardRef, Inject, Injectable, NotFoundException } from '@nestjs/common';
 import { GeneralExpenseCategory, Prisma } from '@prisma/client';
 import { InvoiceLedgerService } from '../../common/services/invoice-ledger.service';
 import { PrismaService } from '../../common/services/prisma.service';
@@ -6,6 +6,7 @@ import { vatInside } from '../../common/utils/invoice.util';
 import { halalas } from '../../common/utils/payment.util';
 import { riyadhDate, riyadhDayRange } from '../../common/utils/time.util';
 import { CashActor, CashService, readInvoiceFiles, UploadedInvoice } from '../cash/cash.service';
+import { TripAccountsService } from '../invoices/trip-accounts.service';
 import { CreateGeneralExpenseDto, GeneralExpensesQuery } from './closings.dto';
 import { assertPeriodOpen } from './period-lock';
 
@@ -33,6 +34,8 @@ export class GeneralExpensesService {
     private prisma: PrismaService,
     private ledger: InvoiceLedgerService,
     private cash: CashService,
+    // trip-accounts reads this file's labels, so the service is reached lazily.
+    @Inject(forwardRef(() => TripAccountsService)) private tripAccounts: TripAccountsService,
   ) {}
 
   async list(query: GeneralExpensesQuery) {
@@ -170,6 +173,8 @@ export class GeneralExpensesService {
           },
           });
         const drawer = box ? await this.cash.generalExpenseMovement(tx, actor, box.drawer, box.branch.name, 'EXPENSE_PAYMENT', dto.amount, expense.id) : null;
+        // Named on a trip, it is that trip's cost: a journey already closed posts the difference.
+        if (expense.tripId) await this.tripAccounts.repostIfClosed(tx, expense.tripId, actor);
         return { ...expense, drawer: drawer?.name ?? null };
       }, TX_OPTIONS);
     } catch (err) {
@@ -183,7 +188,7 @@ export class GeneralExpensesService {
   }
 
   async void(actor: CashActor, id: string, reason: string) {
-    const expense = await this.prisma.generalExpense.findUnique({ where: { id }, select: { spentOn: true, voidedAt: true, amount: true, marketerPayout: { select: { number: true } } } });
+    const expense = await this.prisma.generalExpense.findUnique({ where: { id }, select: { spentOn: true, voidedAt: true, amount: true, tripId: true, marketerPayout: { select: { number: true } } } });
     if (!expense) throw new NotFoundException('هذا المصروف غير موجود');
     if (expense.voidedAt) throw new ConflictException('هذا المصروف ملغى مسبقًا');
     // A marketer payout's commissions must be owed again with it, so it is cancelled from the marketer's statement.
@@ -195,6 +200,8 @@ export class GeneralExpensesService {
         data: { voidedAt: new Date(), voidedByName: actor.name ?? null, voidReason: reason },
       });
       if (voided.count === 0) throw new ConflictException('هذا المصروف ملغى مسبقًا');
+      // A trip's cost taken off after its journey closed: the difference is posted.
+      if (expense.tripId) await this.tripAccounts.repostIfClosed(tx, expense.tripId, actor);
       // Cash that left a box goes back by a reversing entry: into the same box while it is still open today, else the voider's own box.
       const paid = await tx.cashMovement.findFirst({ where: { generalExpenseId: id, type: 'EXPENSE_PAYMENT' }, include: { session: true } });
       if (!paid) return { success: true, drawer: null };

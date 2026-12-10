@@ -1,14 +1,18 @@
-import { Controller, Get, Param, Query, Req } from '@nestjs/common';
+import { Body, Controller, Get, HttpCode, Param, Post, Query, Req } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { RequirePermission } from '../../common/decorators/auth.decorators';
-import { InvoicesQuery, TaxReportQuery } from './invoices.dto';
+import { InvoicesQuery, SendTicketsEmailDto, TaxReportQuery } from './invoices.dto';
 import { InvoicesService } from './invoices.service';
+import { TicketEmailService } from './ticket-email.service';
 
 @ApiTags('Invoices')
 @Controller('invoices')
 @ApiBearerAuth()
 export class InvoicesController {
-  constructor(private invoices: InvoicesService) {}
+  constructor(
+    private invoices: InvoicesService,
+    private ticketEmail: TicketEmailService,
+  ) {}
 
   @Get()
   @RequirePermission('invoices.view')
@@ -65,5 +69,20 @@ export class InvoicesController {
   @ApiOperation({ summary: 'Everything needed to print the invoice of a booking (a marketer: their own bookings only)' })
   printable(@Req() req, @Param('id') id: string) {
     return this.invoices.printable(req.user, id);
+  }
+
+  @Get('bookings/:id/email')
+  @RequirePermission('invoices.view', 'collections.collect', 'marketers.request')
+  @ApiOperation({ summary: 'Whether tickets can be emailed now, and the customer address on file' })
+  emailInfo(@Req() req, @Param('id') id: string) {
+    return this.ticketEmail.prepare(req.user, id);
+  }
+
+  @Post('bookings/:id/email')
+  @HttpCode(200)
+  @RequirePermission('invoices.view', 'collections.collect', 'marketers.request')
+  @ApiOperation({ summary: "Email the whole booking's confirmation and e-tickets to the customer" })
+  sendEmail(@Req() req, @Param('id') id: string, @Body() dto: SendTicketsEmailDto) {
+    return this.ticketEmail.send(req.user, id, dto.to);
   }
 }

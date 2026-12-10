@@ -3,6 +3,8 @@ import { Prisma } from '@prisma/client';
 import { HIDDEN_AUDIT_ACTIONS, auditActionsInSection, describeAuditAction, summarizeAuditDetails } from '../../common/audit-events';
 import { PrismaService } from '../../common/services/prisma.service';
 import { riyadhDayRange } from '../../common/utils/time.util';
+import { halalas } from '../../common/utils/payment.util';
+import { legOwed } from '../../common/utils/journey-money.util';
 
 export type AchievementRange = { from?: string; to?: string };
 
@@ -39,6 +41,9 @@ const EMPTY: AchievementFigures = {
   problemsSolved: 0,
   actions: 0,
 };
+
+/** The most assigned records read at once for «تحصيلات مسندة»; past it the answer says it was cut. */
+const ASSIGNED_CAP = 5000;
 
 /** Sign-ins and session refreshes are not work done, so they stay out of the record. */
 const NOT_ACHIEVEMENTS = [...HIDDEN_AUDIT_ACTIONS, ...auditActionsInSection('الدخول والحساب')];
@@ -150,15 +155,17 @@ export class StaffAchievementsService {
     if (!user) throw new NotFoundException('الموظف غير موجود');
     const { start, end } = this.period(range);
     const where = { userId, action: { notIn: NOT_ACHIEVEMENTS }, createdAt: { gte: start, lt: end } };
-    const [figures, rows, total] = await Promise.all([
+    const [figures, rows, total, assignedCollections] = await Promise.all([
       this.figures(range, [userId]),
       this.prisma.auditLog.findMany({ where, orderBy: { createdAt: 'desc' }, skip: range.skip ?? 0, take: range.limit ?? 50 }),
       this.prisma.auditLog.count({ where }),
+      this.assignedCollections(userId, start, end),
     ]);
     const targets = await this.targets(rows.flatMap((row) => (row.entityId ? [row.entityId] : [])));
     return {
       user: { id: user.id, name: user.name, phone: user.phone, branchName: user.branch?.name ?? null, rankName: user.rank?.name ?? null, jobName: user.rank?.job?.name ?? null },
       figures: figures.get(userId) ?? { ...EMPTY },
+      assignedCollections,
       log: {
         total,
         items: rows.map((row) => ({
@@ -169,6 +176,85 @@ export class StaffAchievementsService {
           summary: summarizeAuditDetails(row.action, row.details),
         })),
       },
+    };
+  }
+
+  /**
+   * «تحصيلات مسندة» (إسناد التحصيل): the bookings whose collection is assigned to the employee, assigned within the period.
+   * A journey of several records is one booking. collected: what came in on them since the assignment (by anyone), of which
+   * byThem the employee took themself; open: what they still owe. assigned = collected + open.
+   */
+  private async assignedCollections(userId: string, start: Date, end: Date) {
+    const records = await this.prisma.booking.findMany({
+      where: {
+        collectionAssigneeId: userId,
+        collectionAssignedAt: { gte: start, lt: end },
+        // A booking edited into a new one (rebook) is counted once, as the new records that carry its assignment.
+        NOT: { status: 'CANCELLED', events: { some: { action: 'REBOOKED' } } },
+      },
+      orderBy: [{ collectionAssignedAt: 'desc' }, { id: 'asc' }],
+      take: ASSIGNED_CAP + 1,
+      select: {
+        id: true,
+        groupReference: true,
+        bookingReference: true,
+        status: true,
+        marketerApproval: true,
+        refundAmount: true,
+        collectionAssignedAt: true,
+        collectionAssignedByName: true,
+        collectionAssignedBy: { select: { name: true } },
+        collectionAssignNote: true,
+        payment: { select: { amount: true, walletAmount: true, status: true } },
+        collections: { select: { amount: true, createdAt: true, createdById: true } },
+        user: { select: { name: true } },
+      },
+    });
+    const sar = (value: number) => Math.round(value) / 100;
+    type Row = { bookingId: string; bookingReference: string; customerName: string | null; assignedAt: Date | null; assignedByName: string | null; note: string | null; cancelled: boolean; collected: number; byThem: number; open: number };
+    const truncated = records.length > ASSIGNED_CAP;
+    const journeys = new Map<string, Row>();
+    for (const record of records.slice(0, ASSIGNED_CAP)) {
+      const key = record.groupReference ?? record.id;
+      const row = journeys.get(key) ?? {
+        bookingId: record.id,
+        bookingReference: record.bookingReference,
+        customerName: record.user?.name ?? null,
+        assignedAt: record.collectionAssignedAt,
+        assignedByName: record.collectionAssignedBy?.name ?? record.collectionAssignedByName,
+        note: record.collectionAssignNote,
+        cancelled: true,
+        collected: 0,
+        byThem: 0,
+        open: 0,
+      };
+      journeys.set(key, row);
+      // A journey reads as cancelled only when every one of its records is.
+      if (record.status !== 'CANCELLED') row.cancelled = false;
+      // Money taken on a record later cancelled or refunded was not kept, so it is not counted as collected.
+      if (record.status !== 'CANCELLED' && !(Number(record.refundAmount ?? 0) > 0)) {
+        const since = record.collectionAssignedAt ?? start;
+        for (const collection of record.collections) {
+          if (collection.createdAt < since) continue;
+          row.collected += halalas(collection.amount);
+          if (collection.createdById === userId) row.byThem += halalas(collection.amount);
+        }
+      }
+      // Still open the way the collection list counts it.
+      if (record.marketerApproval !== 'PENDING') row.open += legOwed(record);
+    }
+    const items = [...journeys.values()];
+    const sum = (field: 'collected' | 'byThem' | 'open') => items.reduce((total, row) => total + row[field], 0);
+    return {
+      bookings: items.length,
+      openBookings: items.filter((row) => row.open > 0).length,
+      assigned: sar(sum('collected') + sum('open')),
+      collected: sar(sum('collected')),
+      byThem: sar(sum('byThem')),
+      open: sar(sum('open')),
+      /** More assigned records in the period than are read at once: the figures cover the most recent ones. */
+      truncated,
+      items: items.slice(0, 50).map((row) => ({ ...row, assigned: sar(row.collected + row.open), collected: sar(row.collected), byThem: sar(row.byThem), open: sar(row.open) })),
     };
   }
 

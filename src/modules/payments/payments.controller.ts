@@ -1,6 +1,6 @@
 import { Body, Controller, Get, Header, Param, Post, Query, Req } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
-import { RequirePermission } from '../../common/decorators/auth.decorators';
+import { RequireExportPermission, RequirePermission } from '../../common/decorators/auth.decorators';
 import { CancellationsService } from './cancellations.service';
 import { CancellationsQuery, ExecuteRefundDto, MoveRefundToWalletDto, PaymentsQuery } from './payments.dto';
 import { PaymentsService } from './payments.service';
@@ -20,6 +20,7 @@ export class PaymentsController {
 
   @Get('export')
   @RequirePermission('payments.view')
+  @RequireExportPermission()
   @Header('Content-Type', 'text/csv; charset=utf-8')
   @Header('Content-Disposition', 'attachment; filename="payments.csv"')
   @ApiOperation({ summary: 'Export the filtered register as CSV' })

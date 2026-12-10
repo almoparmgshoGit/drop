@@ -17,6 +17,7 @@ import { POINT_AREA_SELECT, bookingRoute, cityRank, returnRideRoute } from '../.
 import { allocate, toHalalas, toSar } from '../bookings/bookings.service';
 import { compareSeats } from '../../common/utils/seat-label.util';
 import { RUNNING_EXPENSES_SELECT, runningExpenses } from '../invoices/trip-accounts.service';
+import { EXPENSE_CATEGORY_LABELS } from '../closings/general-expenses.service';
 import { journeyCodeOf } from '../../common/utils/trip-code.util';
 import { PROFILE_ACCOUNT_SELECT, PROFILE_PASSENGER_SELECT, passengerProfiles } from '../../common/utils/passenger-profile.util';
 
@@ -46,13 +47,19 @@ const EXPENSE_LINES_SELECT = {
       category: { select: { group: true, name: true } },
     },
   },
+  // Settled and open custodies alike: an open one's expenses show «قيد التسوية» until it is settled.
   custodies: {
-    where: { status: 'SETTLED' },
     orderBy: { issuedAt: 'asc' },
     select: {
-      number: true, recipientName: true, spentAmount: true, settledAt: true,
+      number: true, status: true, recipientName: true, spentAmount: true, settledAt: true,
       expenses: { where: { voidedAt: null }, orderBy: { spentOn: 'asc' }, select: { id: true, amount: true, spentOn: true, supplierName: true, notes: true, category: { select: { group: true, name: true } } } },
     },
+  },
+  /** Expenses recorded with this trip named on the expenses page or by a posted payment voucher. */
+  generalExpenses: {
+    where: { voidedAt: null },
+    orderBy: { spentOn: 'asc' },
+    select: { id: true, number: true, amount: true, category: true, method: true, spentOn: true, description: true, supplierName: true, createdByName: true, branch: { select: { name: true } } },
   },
 } satisfies Prisma.TripSelect;
 
@@ -85,6 +92,9 @@ const MANIFEST_BOOKING_SELECT = {
   // What is still owed on the booking, for the cashier's sheet; only shown to staff who may see collections.
   payment: { select: { amount: true, walletAmount: true, status: true } },
   collections: { select: { amount: true } },
+  /** إسناد التحصيل: the employee who collects what is still owed, beside it on the sheet. */
+  collectionAssigneeName: true,
+  createdByName: true,
   user: { select: { phone: true, ...PROFILE_ACCOUNT_SELECT } },
   passengers: {
     // A cancelled ticket's passenger is off the bus: no row, no seat, no count.
@@ -211,7 +221,9 @@ export class ManifestsService {
         const route = isReturning && outbound ? returnRideRoute(trip, outbound, booking) : bookingRoute(trip, booking);
         // The booking's balance, the same figures as قيد الدفع; a round trip's way back reads its outbound booking.
         const figures = seesPayments ? paymentFigures(booking.payment, booking.collections) : null;
-        const payment = figures ? { isPaid: figures.isPaid || figures.remaining === 0, received: toSar(figures.received), remaining: toSar(figures.remaining) } : null;
+        const payment = figures
+          ? { isPaid: figures.isPaid || figures.remaining === 0, received: toSar(figures.received), remaining: toSar(figures.remaining), assigneeName: booking.collectionAssigneeName ?? null, responsible: booking.collectionAssigneeName ?? booking.createdByName ?? null }
+          : null;
         return booking.passengers.map((p, idx) => ({
           isReturning,
           /** Per booking, not per passenger; null for staff without collections.view or bookings.view. */
@@ -546,6 +558,8 @@ export class ManifestsService {
         adminExpenses: sum((t) => t.adminExpenses),
         otherExpenses: sum((t) => t.otherExpenses),
         tripExpenses: sum((t) => t.tripExpenses),
+        pendingCustodyExpenses: sum((t) => t.pendingCustodyExpenses),
+        generalExpenses: sum((t) => t.generalExpenses),
         net: sum((t) => t.net),
       },
     };
@@ -585,6 +599,7 @@ export class ManifestsService {
             collections: { select: { amount: true, method: true, createdByName: true } },
             cashMovements: { where: { type: 'BOOKING_REFUND' }, select: { amount: true } },
             createdByName: true,
+            collectionAssigneeName: true,
             roomChoice: true,
             kind: true,
             packageId: true,
@@ -692,6 +707,8 @@ export class ManifestsService {
           place,
           createdBy: booker,
           collectedBy,
+          /** إسناد التحصيل: who is charged with collecting this booking's remaining, if anyone. */
+          collectionAssignee: booking.collectionAssigneeName,
           boardingCity: route.boardingCity,
           dropOffCity: route.dropOffCity,
           notes: passenger.notes,
@@ -706,12 +723,14 @@ export class ManifestsService {
     const collected = totals.cash + totals.network + totals.transfer + totals.wallet;
     const income = collected + totals.retained;
     const busRental = toHalalas(trip.busRentalPrice ?? 0);
-    // The trip's own spending as its account counts it: lines entered on it and settled custodies; a line posted to a hotel joins the hotel cost.
+    // The trip's own spending as its account counts it: lines entered on it, its custodies (open ones by what was entered so far)
+    // and the general expenses named on it; a line posted to a hotel joins the hotel cost.
     const spent = runningExpenses(trip);
     const hotelCost = trip.hotelBookings.reduce((sum, b) => sum + hotelBookingCost(b), 0) + spent.hotelExtras;
     const tripExpenses = spent.driver + spent.admin + spent.other;
     // The same spending line by line, with how each was paid, so the inventory can show the cash left after it.
-    const expenseLines: { id: string; date: Date | null; group: string; category: string; description: string | null; source: string; channel: ExpenseChannel; payment: string; amount: number }[] = [];
+    // pending marks an open custody's expense (قيد التسوية): counted now, final when the custody is settled.
+    const expenseLines: { id: string; date: Date | null; group: string; category: string; description: string | null; source: string; channel: ExpenseChannel; payment: string; amount: number; pending: boolean }[] = [];
     for (const entry of trip.accountEntries) {
       if (entry.chargedTo !== 'OFFICE' || !(EXPENSE_GROUPS as readonly string[]).includes(entry.category.group)) continue;
       const paidBy = entry.method ? CHANNEL_BY_COLLECTION[entry.method] : null;
@@ -725,11 +744,15 @@ export class ManifestsService {
         channel: entry.settlement === 'PAID' && paidBy ? paidBy : 'other',
         payment: SETTLEMENT_LABELS[entry.settlement] ?? (paidBy ? CHANNEL_LABELS[paidBy] : 'غير محدد'),
         amount: toHalalas(entry.amount),
+        pending: false,
       });
     }
-    // A custody is cash: what its holder spent came out of it; anything settled without a line is shown as one line.
+    // A custody is cash: what its holder spent came out of it; anything settled without a line is shown as one line. An open
+    // custody's expenses are shown «قيد التسوية»: once it is settled the same lines count as settled, never both.
     for (const custody of trip.custodies) {
-      const source = `عهدة ${custody.number}${custody.recipientName ? ` · ${custody.recipientName}` : ''}`;
+      const pending = custody.status !== 'SETTLED';
+      const source = `عهدة ${custody.number}${custody.recipientName ? ` · ${custody.recipientName}` : ''}${pending ? ' (قيد التسوية)' : ''}`;
+      const payment = pending ? 'نقدًا من العهدة · قيد التسوية' : 'نقدًا من العهدة';
       let unlisted = toHalalas(custody.spentAmount ?? 0);
       for (const expense of custody.expenses) {
         const amount = toHalalas(expense.amount);
@@ -742,13 +765,30 @@ export class ManifestsService {
           description: [expense.supplierName, expense.notes].filter(Boolean).join(' — ') || null,
           source,
           channel: 'cash',
-          payment: 'نقدًا من العهدة',
+          payment,
           amount,
+          pending,
         });
       }
-      if (unlisted > 0) {
-        expenseLines.push({ id: `custody-${custody.number}`, date: custody.settledAt, group: GROUP_LABELS.OTHER, category: 'مصروف عهدة بلا تفصيل', description: null, source, channel: 'cash', payment: 'نقدًا من العهدة', amount: unlisted });
+      if (!pending && unlisted > 0) {
+        expenseLines.push({ id: `custody-${custody.number}`, date: custody.settledAt, group: GROUP_LABELS.OTHER, category: 'مصروف عهدة بلا تفصيل', description: null, source, channel: 'cash', payment, amount: unlisted, pending: false });
       }
+    }
+    // Recorded on the expenses page or by a posted payment voucher with this trip named: the trip's own cost, under other.
+    for (const expense of trip.generalExpenses) {
+      const paidBy: ExpenseChannel = CHANNEL_BY_COLLECTION[expense.method] ?? 'other';
+      expenseLines.push({
+        id: expense.id,
+        date: expense.spentOn,
+        group: GROUP_LABELS.OTHER,
+        category: EXPENSE_CATEGORY_LABELS[expense.category] ?? 'مصروف',
+        description: [expense.supplierName, expense.description].filter(Boolean).join(' — ') || null,
+        source: `المصروفات رقم ${expense.number}${expense.branch?.name ? ` · ${expense.branch.name}` : ''}`,
+        channel: paidBy,
+        payment: paidBy === 'other' ? 'غير محدد' : CHANNEL_LABELS[paidBy],
+        amount: toHalalas(expense.amount),
+        pending: false,
+      });
     }
     const expenseBy = { cash: 0, network: 0, transfer: 0, other: 0 };
     expenseLines.forEach((line) => { expenseBy[line.channel] += line.amount; });
@@ -794,8 +834,11 @@ export class ManifestsService {
         driverExpenses: toSar(spent.driver),
         adminExpenses: toSar(spent.admin),
         otherExpenses: toSar(spent.other),
-        /** Driver, admin and other expenses together: entered on the trip's account or settled from a custody. */
+        /** Driver, admin and other expenses together: entered on the trip's account, from its custodies (open ones too), or general expenses named on it. */
         tripExpenses: toSar(tripExpenses),
+        /** Of tripExpenses: entered on custodies not settled yet (قيد التسوية), and general expenses named on the trip. */
+        pendingCustodyExpenses: toSar(spent.pendingCustody),
+        generalExpenses: toSar(spent.general),
         net: toSar(income - busRental - hotelCost - tripExpenses),
       },
     };

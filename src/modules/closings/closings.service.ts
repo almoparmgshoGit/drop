@@ -597,7 +597,8 @@ export class ClosingsService {
   private async officesSection(scope: Scope) {
     const [expenses, custodies] = await Promise.all([
       this.prisma.generalExpense.findMany({
-        where: { voidedAt: null, category: { not: 'OFFICE_RENT' }, spentOn: scope.days },
+        // One named on a trip is counted in that trip's account (the trips section), not here.
+        where: { voidedAt: null, tripId: null, category: { not: 'OFFICE_RENT' }, spentOn: scope.days },
         orderBy: { spentOn: 'asc' },
         select: { number: true, category: true, description: true, supplierName: true, spentOn: true, method: true, amount: true, vat: true, branchId: true, branch: { select: { name: true } } },
       }),

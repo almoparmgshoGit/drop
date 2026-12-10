@@ -12,6 +12,7 @@ import { tripSeatLayout } from '../../common/utils/bus-layout.util';
 import { goOnlyBookings, hasOtherLeg, lockTripsWithLinked, releaseLinkedPlaces, releaseLinkedSeats, returnRideOf, reverseSeatsSummary, ridesBack, takeLinkedSeats } from '../../common/utils/linked-seats.util';
 import { passengerWeights } from '../../common/utils/housing-price.util';
 import { paymentFigures } from '../../common/utils/payment.util';
+import { legOwed } from '../../common/utils/journey-money.util';
 import { normalizeSaudiPhone } from '../../common/utils/phone.util';
 import { CustomerLookup, parseCustomerLookup } from '../../common/utils/identity.util';
 import { CustomerLookupService, LOOKUP_RESULT_LIMIT } from '../../common/services/customer-lookup.service';
@@ -132,9 +133,29 @@ export class BookingsAdminService {
     return { AND: [{ OR: [{ branchId: me.branchId }, marketers, ...(city ? [{ trip: cityTripWhere(city) }] : [])] }] };
   }
 
+  /** The branch limit for «المسندة لي»'s summary counts; without a branch, just the bookings assigned to the actor. */
+  private async mineScope(actor: BookingsActor): Promise<Prisma.BookingWhereInput> {
+    try {
+      return await this.branchScope(actor);
+    } catch (error) {
+      if (error instanceof ForbiddenException) return { collectionAssigneeId: actor.userId };
+      throw error;
+    }
+  }
+
   /** The same branch limit, for other tables of bookings (the tickets table). */
   scopeFor(actor: BookingsActor, requested?: string) {
     return this.branchScope(actor, requested);
+  }
+
+  /**
+   * Read-only access to a booking's details: the branch rule of assertVisible, and also whoever the booking's collection is
+   * assigned to (إسناد التحصيل), from any branch. Never used on a route that changes the booking.
+   */
+  async assertReadable(actor: BookingsActor, bookingId: string) {
+    const assigned = await this.prisma.booking.findFirst({ where: { id: bookingId, collectionAssigneeId: actor.userId }, select: { id: true } });
+    if (assigned) return;
+    await this.assertVisible(actor, bookingId);
   }
 
   /** A booking of another branch reads as missing or refused the same way everywhere on these routes. */
@@ -151,12 +172,13 @@ export class BookingsAdminService {
     if (!me?.branchId || (booking.branchId !== me.branchId && !inMyCity && !marketersOwn)) throw new ForbiddenException('هذا الحجز خارج نطاق فرعك');
   }
 
-  private buildWhere(query: AdminBookingsQuery): Prisma.BookingWhereInput {
+  private buildWhere(query: AdminBookingsQuery, actorId?: string): Prisma.BookingWhereInput {
     const where: Prisma.BookingWhereInput = {};
     if (query.status) where.status = query.status;
     if (query.tripId) where.tripId = query.tripId;
     if (query.serviceType) where.serviceType = query.serviceType;
     if (query.kind) where.kind = query.kind;
+    if (query.collectionAssigneeId) where.collectionAssigneeId = query.collectionAssigneeId === 'me' ? actorId ?? '-' : query.collectionAssigneeId; // «المسندة لي»
     if (query.search) {
       where.OR = [
         { bookingReference: { contains: query.search, mode: 'insensitive' } },
@@ -218,11 +240,16 @@ export class BookingsAdminService {
     }
     const page = query.page ?? 1;
     const limit = query.limit ?? 50;
-    const scope = await this.branchScope(actor, query.branchId);
+    // «المسندة لي» reaches the bookings assigned to me from any branch, as on the collection list (mine=1), and works for
+    // staff without a branch too: their summary counts then cover just what is assigned to them.
+    const mineOnly = query.collectionAssigneeId === 'me' && !query.branchId;
+    const branchScope = mineOnly ? await this.mineScope(actor) : await this.branchScope(actor, query.branchId);
+    const scope = mineOnly ? {} : branchScope;
     // A round trip saved as two records is one booking on the list (client rule 2026-12-10): the way back's record joins
     // its outbound's row. A trip's own list (filtered by trip) still shows every record riding that trip.
     const oneRowPerBooking: Prisma.BookingWhereInput = query.tripId ? {} : { NOT: { leg: 'RETURN', groupReference: { not: null }, kind: { in: ROUND_KINDS } } };
-    const where = { AND: [{ ...this.buildWhere(query), ...scope }, oneRowPerBooking] };
+    // Each part stays whole under AND, so the branch limit's own AND never replaces a filter's (the boarding filter's AND).
+    const where: Prisma.BookingWhereInput = { AND: [this.buildWhere(query, actor.userId), scope, oneRowPerBooking] };
     const [items, total, pendingPayment, cancellationRequests] = await Promise.all([
       this.prisma.booking.findMany({
         where,
@@ -232,8 +259,8 @@ export class BookingsAdminService {
         take: limit,
       }),
       this.prisma.booking.count({ where }),
-      this.prisma.booking.count({ where: { ...scope, payment: { status: 'PENDING' }, collections: { none: {} }, status: { not: 'CANCELLED' } } }),
-      this.prisma.booking.count({ where: { ...scope, status: 'PENDING_CANCELLATION_REVIEW' } }),
+      this.prisma.booking.count({ where: { ...branchScope, payment: { status: 'PENDING' }, collections: { none: {} }, status: { not: 'CANCELLED' } } }),
+      this.prisma.booking.count({ where: { ...branchScope, status: 'PENDING_CANCELLATION_REVIEW' } }),
     ]);
     // A booking saved before its kind was stored says nothing of its direction; a leg on another trip in its group makes it a round journey.
     const unnamedGroups = [...new Set(items.filter((item) => !item.kind && item.groupReference).map((item) => item.groupReference as string))];
@@ -358,6 +385,9 @@ export class BookingsAdminService {
         price: toSar(shares[idx]),
         paid: toSar(shares[idx] - owed[idx]),
         remaining: toSar(owed[idx]),
+        /** «المسؤول عن التحصيل»: the employee the remaining is assigned to, else whoever made the booking. */
+        collectionAssigneeName: booking.collectionAssigneeName,
+        responsible: booking.collectionAssigneeName ?? booking.createdByName ?? null,
       }));
     });
     return {
@@ -406,7 +436,7 @@ export class BookingsAdminService {
 
   async exportCsv(actor: BookingsActor, query: AdminBookingsQuery, ip?: string) {
     const actorId = actor.userId;
-    const where = { ...this.buildWhere(query), ...(await this.branchScope(actor, query.branchId)) };
+    const where: Prisma.BookingWhereInput = { AND: [this.buildWhere(query, actor.userId), query.collectionAssigneeId === 'me' && !query.branchId ? {} : await this.branchScope(actor, query.branchId)] };
     const bookings = await this.prisma.booking.findMany({
       where,
       include: LIST_INCLUDE,
@@ -478,6 +508,9 @@ export class BookingsAdminService {
         stayHotel: { select: { id: true, name: true, city: true } },
         // The invoice number the cashier's payments card shows beside each payment.
         invoice: { select: { number: true, tripCode: true } },
+        // إسناد التحصيل: today's names of the assignee and of who assigned it (the copied names stand in for a removed account).
+        collectionAssignee: { select: { name: true } },
+        collectionAssignedBy: { select: { name: true } },
       },
     });
     if (!booking) throw new NotFoundException('Booking not found');
@@ -500,6 +533,7 @@ export class BookingsAdminService {
             bookingReference: true,
             leg: true,
             status: true,
+            marketerApproval: true,
             totalPrice: true,
             trip: { select: { tripCode: true, origin: true, destination: true, departureTime: true } },
             payment: { select: { amount: true, walletAmount: true, status: true } },
@@ -527,6 +561,11 @@ export class BookingsAdminService {
     return {
       ...withRoute(booking),
       journey: journey && { ...journey, paid: toSar(toHalalas(journey.total) - toHalalas(journey.remaining)) },
+      collectionAssigneeName: booking.collectionAssigneeId ? booking.collectionAssignee?.name ?? booking.collectionAssigneeName : null,
+      collectionAssignedByName: booking.collectionAssignedBy?.name ?? booking.collectionAssignedByName,
+      /** What the whole booking (every live record of its journey) still owes, as collection counts it: the assignment card's figure. */
+      // Nothing to collect (or assign) while a record is under cancellation review or a marketer booking awaits approval.
+      collectionRemaining: ((all) => (all.some((row) => row.status === 'PENDING_CANCELLATION_REVIEW' || row.marketerApproval === 'PENDING') ? 0 : toSar(all.reduce((sum, row) => sum + legOwed(row), 0))))(records.length > 1 ? records : [booking]),
       marketerInfo,
       cancelReviewerName: cancelReviewer?.name ?? null,
       invoiceNumber: invoice ? invoiceNumber(invoice.tripCode, invoice.number) : null,

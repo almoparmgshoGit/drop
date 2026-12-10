@@ -12,6 +12,7 @@ import { BusSeatsRow, VEHICLE_TYPES_KEY, VehicleType, resolveBusSingles, typeSin
 import { openTripsWhere } from '../buses/buses.service';
 import { IntegrationsService } from '../../common/services/integrations.service';
 import { RoutingService } from '../../common/services/routing.service';
+import { EMAIL_PATTERN, MailService } from '../../common/services/mail.service';
 import { parseCancellationRules } from '../../common/utils/cancellation-policy.util';
 import { INVOICE_SETTING_DEFAULTS } from '../../common/utils/invoice.util';
 import { Public, RequirePermission, SkipAudit } from '../../common/decorators/auth.decorators';
@@ -366,6 +367,10 @@ class UpdateSettingsDto {
   @IsOptional()
   @IsBoolean()
   appBookingAfterDeparture?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  appShowFixedPackages?: boolean;
 
   @IsOptional()
   @IsBoolean()
@@ -964,6 +969,13 @@ class SettingsService {
   }
 }
 
+class TestEmailDto {
+  @IsString()
+  @MaxLength(254)
+  @Matches(EMAIL_PATTERN, { message: 'عنوان البريد غير صحيح' })
+  to: string;
+}
+
 @ApiTags('Settings')
 @Controller('settings')
 class SettingsController {
@@ -971,6 +983,7 @@ class SettingsController {
     private settings: SettingsService,
     private integrations: IntegrationsService,
     private routing: RoutingService,
+    private mail: MailService,
   ) {}
 
   @Public()
@@ -1052,6 +1065,21 @@ class SettingsController {
   @ApiOperation({ summary: 'Try the saved routing platform with one real request; counts toward its usage' })
   testRouting() {
     return this.routing.test();
+  }
+
+  @Post('integrations/email/test')
+  @HttpCode(200)
+  @RequirePermission('integrations.manage')
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Send one short message through the saved SMTP account' })
+  async testEmail(@Body() dto: TestEmailDto) {
+    await this.mail.send({
+      to: dto.to.trim(),
+      subject: 'رسالة تجريبية من دروب الهجرة',
+      text: 'وصلت هذه الرسالة من لوحة دروب الهجرة: إعدادات البريد تعمل، والتذاكر ستصل إلى العملاء من هذا العنوان.',
+      html: '<div dir="rtl" style="font-family:Tahoma,Arial,sans-serif;font-size:14px;color:#0B1A3A">وصلت هذه الرسالة من لوحة دروب الهجرة: إعدادات البريد تعمل، والتذاكر ستصل إلى العملاء من هذا العنوان.</div>',
+    });
+    return { ok: true, sender: await this.mail.sender() };
   }
 }
 

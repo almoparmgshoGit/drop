@@ -9,10 +9,11 @@ import { PrismaService } from '../../common/services/prisma.service';
 import { randomUUID } from 'crypto';
 import { journeyLegs, legOwed } from '../../common/utils/journey-money.util';
 import { PAID_PAYMENT_STATUSES, paymentFigures } from '../../common/utils/payment.util';
-import { startOfRiyadhDay } from '../../common/utils/time.util';
+import { riyadhDayRange, startOfRiyadhDay } from '../../common/utils/time.util';
 import { toHalalas, toSar } from '../bookings/bookings.service';
 import { CashActor, CashService } from './cash.service';
-import { CollectionPeriod, CollectionStage, CollectionsQuery, CollectPaymentDto } from './collections.dto';
+import { permissionsOf } from '../../common/permissions';
+import { AssignCollectorDto, AssignmentReportQuery, CollectionPeriod, CollectionStage, CollectionsQuery, CollectPaymentDto } from './collections.dto';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const PAGE_SIZE = 50;
@@ -71,6 +72,13 @@ type ListRow = {
   collectedBy: string[];
 };
 
+/** The most assigned records read at once for «المسندة لي» and for the assignment report; past it the answer says it was cut. */
+const ASSIGNED_CAP = 5000;
+const REPORT_CAP = 20_000;
+
+/** Bookings whose collection was assigned to this employee: they see them whatever branch made them. */
+const assignedTo = (userId: string): Prisma.BookingWhereInput => ({ collectionAssigneeId: userId });
+
 /** The legs of one round trip read as a single row: the earliest leg leads, and the money is added up. */
 function mergeJourneys<T extends ListRow>(rows: T[]): T[] {
   const merged: T[] = [];
@@ -115,12 +123,19 @@ export class CollectionsService {
   async list(actor: CashActor, query: CollectionsQuery) {
     const now = new Date();
     // Any cashier collects from any customer: a search reaches every booking (other branches, the app, marketers).
-    const searching = !!query.q?.trim() && !query.branchId;
-    const scope = searching ? {} : await this.branchScope(actor, query.branchId);
+    // «كل الفروع» shows every branch's unpaid bookings to anyone who collects (client note 4: any cashier collects any booking).
+    const everyBranch = !!query.allBranches && !query.branchId && actor.permissions.includes('collections.collect');
+    const searching = (!!query.q?.trim() && !query.branchId) || everyBranch;
+    // «المسندة لي» reaches the bookings assigned to them, whatever branch made them.
+    const mine = !!query.mine;
+    const branchScope = searching || mine ? {} : await this.branchScope(actor, query.branchId);
+    // Whoever a booking's collection was assigned to sees it in their lists, from any branch.
+    const scope: Prisma.BookingWhereInput = mine
+      ? assignedTo(actor.userId)
+      : Object.keys(branchScope).length && !query.branchId ? { OR: [branchScope, assignedTo(actor.userId)] } : branchScope;
     const departure = periodFilter(query.period ?? 'week', now);
     const where: Prisma.BookingWhereInput = {
-      ...scope,
-      AND: [NOT_AWAITING_APPROVAL],
+      AND: [scope, NOT_AWAITING_APPROVAL],
       status: { in: COLLECTIBLE },
       ...(departure && { trip: { departureTime: departure } }),
     };
@@ -135,6 +150,14 @@ export class CollectionsService {
       branchId: true,
       source: true,
       createdByName: true,
+      collectionAssigneeId: true,
+      collectionAssigneeName: true,
+      collectionAssignedByName: true,
+      collectionAssignedAt: true,
+      collectionAssignNote: true,
+      // Today's names of the accounts; the copied names stand in when an account is gone.
+      collectionAssignee: { select: { name: true } },
+      collectionAssignedBy: { select: { name: true } },
       branch: { select: { name: true } },
       user: { select: { phone: true, name: true } },
       trip: { select: { id: true, tripCode: true, departureTime: true, origin: true, destination: true } },
@@ -150,7 +173,7 @@ export class CollectionsService {
         select,
       }),
       this.prisma.booking.findMany({
-        where: { ...scope, AND: [NOT_AWAITING_APPROVAL], status: { in: COLLECTIBLE }, trip: { departureTime: periodFilter('overdue', now) }, payment: { status: { notIn: PAID_PAYMENT_STATUSES } } },
+        where: { AND: [scope, NOT_AWAITING_APPROVAL], status: { in: COLLECTIBLE }, trip: { departureTime: periodFilter('overdue', now) }, payment: { status: { notIn: PAID_PAYMENT_STATUSES } } },
         select: { payment: { select: { amount: true, walletAmount: true, status: true } }, collections: { select: { amount: true } } },
       }),
     ]);
@@ -170,6 +193,7 @@ export class CollectionsService {
         const figures = paymentFigures(booking.payment, booking.collections);
         const passenger = booking.passengers[0];
         const booker = booking.createdByName ?? (booking.source === 'APP' ? 'التطبيق' : booking.branch?.name ?? 'غير محدد');
+        const assigneeName = booking.collectionAssigneeId ? booking.collectionAssignee?.name ?? booking.collectionAssigneeName : null;
         return {
           id: booking.id,
           bookingIds: [booking.id],
@@ -199,12 +223,21 @@ export class CollectionsService {
           hasPaidAnything: figures.received + figures.wallet > 0,
           followUpNote: booking.payment?.followUpNote ?? null,
           createdBy: [booker],
+          /** «إسناد التحصيل»: who was made responsible for collecting it, by whom, when and why. */
+          assigneeId: booking.collectionAssigneeId,
+          assigneeName,
+          assignedByName: booking.collectionAssignedBy?.name ?? booking.collectionAssignedByName,
+          assignedAt: booking.collectionAssignedAt,
+          assignNote: booking.collectionAssignNote,
+          /** «المسؤول عن التحصيل»: the assigned employee, else whoever made the booking. */
+          responsible: assigneeName ?? booker,
           collectedBy: [...new Set(booking.collections.map((row) => row.createdByName ?? 'غير محدد'))],
           searchText: [
             booking.bookingReference,
             booking.groupReference,
             booking.user.name,
             booking.user.phone && phoneDigits(booking.user.phone),
+            assigneeName,
             ...booking.passengers.flatMap((p) => [p.fullName, p.phone && phoneDigits(p.phone)]),
           ].filter(Boolean).join(' ').toLowerCase(),
         };
@@ -394,7 +427,7 @@ export class CollectionsService {
   }
 
   async updateFollowUpNote(actor: CashActor, bookingId: string, note: string) {
-    await this.assertBookingVisible(actor, bookingId);
+    await this.assertBookingCollectible(actor, bookingId);
     await this.prisma.payment.update({ where: { bookingId }, data: { followUpNote: note || null } });
     return { followUpNote: note || null };
   }
@@ -406,6 +439,282 @@ export class CollectionsService {
     if (!me?.branchId || (branchId && branchId !== me.branchId)) throw new ForbiddenException('هذا الفرع خارج نطاق صلاحيتك');
     // A marketer's own booking belongs to no branch: every branch collects it.
     return { OR: [{ branchId: me.branchId }, { branchId: null, marketerId: { not: null } }] };
+  }
+
+  /**
+   * Any cashier collects any booking, whatever branch made it (client note 4), so whoever collects may also print its
+   * receipt and keep its follow-up note. Everyone else keeps the branch limit.
+   */
+  async assertBookingCollectible(actor: CashActor, bookingId: string) {
+    const booking = await this.prisma.booking.findUnique({ where: { id: bookingId }, select: { id: true, collectionAssigneeId: true } });
+    if (!booking) throw new NotFoundException('الحجز غير موجود');
+    // Whoever a booking's collection was assigned to works on it from any branch.
+    if (actor.permissions.includes('collections.collect') || booking.collectionAssigneeId === actor.userId) return;
+    return this.assertBookingVisible(actor, bookingId);
+  }
+
+  // ---------------------------------------------------------------- «إسناد التحصيل» (client note 9)
+
+  /**
+   * «المسندة لي» on the home pages: the journeys whose collection is assigned to the signed-in employee and still owe money,
+   * with the total. The same rows and figures as the collection list with mine=1 over every period (period=all). Open to
+   * any staff member, so an assignee without the collections pages still sees what is theirs.
+   */
+  async assignedToMe(actor: CashActor) {
+    if (actor.role === 'PASSENGER') throw new ForbiddenException('ليست لديك صلاحية لتنفيذ هذا الإجراء');
+    const records = await this.prisma.booking.findMany({
+      where: { AND: [assignedTo(actor.userId), NOT_AWAITING_APPROVAL], status: { in: COLLECTIBLE }, payment: { status: { notIn: PAID_PAYMENT_STATUSES } } },
+      orderBy: [{ collectionAssignedAt: 'desc' }, { id: 'asc' }],
+      take: ASSIGNED_CAP + 1,
+      select: {
+        id: true,
+        groupReference: true,
+        bookingReference: true,
+        collectionAssignedAt: true,
+        collectionAssignedBy: { select: { name: true } },
+        collectionAssignedByName: true,
+        collectionAssignNote: true,
+        payment: { select: { amount: true, walletAmount: true, status: true } },
+        collections: { select: { amount: true } },
+        user: { select: { name: true, phone: true } },
+        trip: { select: { departureTime: true, tripCode: true } },
+      },
+    });
+    type Row = { id: string; reference: string; customerName: string | null; phone: string | null; tripCode: string; departureTime: Date; assignedAt: Date | null; assignedByName: string | null; note: string | null; remaining: number };
+    const truncated = records.length > ASSIGNED_CAP;
+    const journeys = new Map<string, Row>();
+    for (const record of records.slice(0, ASSIGNED_CAP)) {
+      // Each record counts what it still owes, as the list does before it joins a journey's records into one row.
+      const owed = paymentFigures(record.payment, record.collections).remaining;
+      if (owed === 0) continue;
+      const key = record.groupReference ?? record.id;
+      const row = journeys.get(key) ?? {
+        id: record.id,
+        reference: record.bookingReference,
+        customerName: record.user?.name ?? null,
+        phone: record.user?.phone ?? null,
+        tripCode: record.trip.tripCode,
+        departureTime: record.trip.departureTime,
+        assignedAt: record.collectionAssignedAt,
+        assignedByName: record.collectionAssignedBy?.name ?? record.collectionAssignedByName,
+        note: record.collectionAssignNote,
+        remaining: 0,
+      };
+      // The journey's earliest record leads, as on the list.
+      if (record.trip.departureTime < row.departureTime) Object.assign(row, { id: record.id, reference: record.bookingReference, departureTime: record.trip.departureTime, tripCode: record.trip.tripCode });
+      row.remaining += owed;
+      journeys.set(key, row);
+    }
+    const open = [...journeys.values()].sort((a, b) => a.departureTime.getTime() - b.departureTime.getTime());
+    return {
+      count: open.length,
+      remaining: toSar(open.reduce((sum, row) => sum + row.remaining, 0)),
+      items: open.slice(0, 8).map((row) => ({ ...row, remaining: toSar(row.remaining) })),
+      /** More assigned records than are read at once: the figures cover the most recent ones only. */
+      truncated,
+    };
+  }
+
+  /**
+   * «تقرير إسناد التحصيل»: per assigned employee, the journeys assigned in the period, what came in on them since the
+   * assignment (by anyone, and by the assignee), and what is still open, counted like the collection list (legOwed: live,
+   * unpaid records, marketer bookings awaiting approval left out). Money taken on a record that was later cancelled or
+   * refunded is not counted as collected. Scope: the actor's branch (every branch with cash.all_branches), plus whatever
+   * the actor assigned or was assigned, from any branch. Without a branch, only those.
+   */
+  async assignmentReport(actor: CashActor, query: AssignmentReportQuery) {
+    const start = query.from ? riyadhDayRange(query.from)?.start : undefined;
+    const end = query.to ? riyadhDayRange(query.to)?.end : undefined;
+    let branch: Prisma.BookingWhereInput | null;
+    try {
+      branch = await this.branchScope(actor, query.branchId);
+    } catch (error) {
+      if (!(error instanceof ForbiddenException) || query.branchId) throw error;
+      branch = null;
+    }
+    const mineOrByMe: Prisma.BookingWhereInput[] = [{ collectionAssigneeId: actor.userId }, { collectionAssignedById: actor.userId }];
+    const scope: Prisma.BookingWhereInput = branch === null ? { OR: mineOrByMe } : query.branchId || !Object.keys(branch).length ? branch : { OR: [branch, ...mineOrByMe] };
+    const records = await this.prisma.booking.findMany({
+      where: {
+        AND: [scope],
+        collectionAssigneeId: { not: null },
+        // A booking edited into a new one (rebook) is counted once, as the new records that carry its assignment.
+        NOT: { status: 'CANCELLED', events: { some: { action: 'REBOOKED' } } },
+        ...((start || end) && { collectionAssignedAt: { ...(start && { gte: start }), ...(end && { lt: end }) } }),
+      },
+      orderBy: [{ collectionAssignedAt: 'desc' }, { id: 'asc' }],
+      take: REPORT_CAP + 1,
+      select: {
+        id: true,
+        groupReference: true,
+        status: true,
+        marketerApproval: true,
+        refundAmount: true,
+        collectionAssigneeId: true,
+        collectionAssigneeName: true,
+        collectionAssignee: { select: { name: true } },
+        collectionAssignedAt: true,
+        payment: { select: { amount: true, walletAmount: true, status: true } },
+        collections: { select: { amount: true, createdAt: true, createdById: true } },
+      },
+    });
+    type Tally = { userId: string; name: string; journeys: Set<string>; openJourneys: Set<string>; collected: number; byThem: number; open: number };
+    const truncated = records.length > REPORT_CAP;
+    const byUser = new Map<string, Tally>();
+    for (const record of records.slice(0, REPORT_CAP)) {
+      const userId = record.collectionAssigneeId!;
+      const row = byUser.get(userId) ?? { userId, name: record.collectionAssignee?.name ?? record.collectionAssigneeName ?? 'موظف', journeys: new Set<string>(), openJourneys: new Set<string>(), collected: 0, byThem: 0, open: 0 };
+      byUser.set(userId, row);
+      const journey = record.groupReference ?? record.id;
+      row.journeys.add(journey);
+      // A cancelled or refunded record kept none of what was taken on it.
+      const keptMoney = record.status !== 'CANCELLED' && !(Number(record.refundAmount ?? 0) > 0);
+      if (keptMoney) {
+        const since = record.collectionAssignedAt ?? new Date(0);
+        for (const collection of record.collections) {
+          if (collection.createdAt < since) continue;
+          row.collected += toHalalas(collection.amount);
+          if (collection.createdById === userId) row.byThem += toHalalas(collection.amount);
+        }
+      }
+      const owed = record.marketerApproval === 'PENDING' ? 0 : legOwed(record);
+      row.open += owed;
+      if (owed > 0) row.openJourneys.add(journey);
+    }
+    const items = [...byUser.values()]
+      .map((row) => ({ userId: row.userId, name: row.name, bookings: row.journeys.size, openBookings: row.openJourneys.size, assigned: toSar(row.collected + row.open), collected: toSar(row.collected), byThem: toSar(row.byThem), open: toSar(row.open) }))
+      .sort((a, b) => b.open - a.open || b.assigned - a.assigned);
+    const sum = (field: 'assigned' | 'collected' | 'byThem' | 'open') => items.reduce((total, row) => total + toHalalas(row[field]), 0);
+    return {
+      items,
+      totals: { bookings: items.reduce((t, r) => t + r.bookings, 0), openBookings: items.reduce((t, r) => t + r.openBookings, 0), assigned: toSar(sum('assigned')), collected: toSar(sum('collected')), byThem: toSar(sum('byThem')), open: toSar(sum('open')) },
+      /** More records than are read at once: the figures cover the most recent assignments; narrow the period for the rest. */
+      truncated,
+    };
+  }
+
+  /** Who a collection can be assigned to: active staff (not blocked, not suspended or terminated, not an inactive driver) who collect, or an admin. */
+  async assignableEmployees(onlyId?: string) {
+    const users = await this.prisma.user.findMany({
+      where: {
+        ...(onlyId && { id: onlyId }),
+        role: { not: 'PASSENGER' },
+        blockedAt: null,
+        AND: [
+          { OR: [{ employeeProfile: { is: null } }, { employeeProfile: { is: { status: 'ACTIVE' } } }] },
+          { OR: [{ driverProfile: { is: null } }, { driverProfile: { is: { isActive: true } } }] },
+        ],
+      },
+      orderBy: { name: 'asc' },
+      select: {
+        id: true,
+        name: true,
+        phone: true,
+        role: true,
+        extraPermissions: true,
+        revokedPermissions: true,
+        canSupervise: true,
+        canDrive: true,
+        rank: { select: { permissions: true } },
+        branch: { select: { name: true } },
+      },
+    });
+    return users
+      .filter((user) => user.role === 'ADMIN' || permissionsOf(user).includes('collections.collect'))
+      .map((user) => ({ id: user.id, name: user.name ?? user.phone, branchName: user.branch?.name ?? null }));
+  }
+
+  /**
+   * Makes an employee responsible for collecting a booking's remaining, because whoever made it did not collect it (or
+   * changes or clears that). Set on every record of the journey, as its money is one total. No money moves: whoever
+   * collects still takes it into their own box. Each change is kept in the booking's history.
+   *
+   * Anyone with collections.assign may assign any branch's booking (the same reach collections.collect has to collect it),
+   * so the button is offered on every row they see. Bookings.updatedAt is left as it was: an assignment is not an edit of
+   * the booking, and must not make an open edit form report a conflict.
+   */
+  async assignCollector(actor: CashActor, bookingId: string, dto: AssignCollectorDto) {
+    const userId = dto.userId?.trim() || null;
+    const note = dto.note?.trim() || null;
+    const assignee = userId ? (await this.assignableEmployees(userId))[0] ?? null : null;
+    if (userId && !assignee) throw new BadRequestException('اختر موظفًا نشطًا له صلاحية التحصيل');
+
+    return this.prisma.$transaction(async (tx) => {
+      // Rows locked in the journey's departure order, the same order a collection takes them in, so the two never deadlock.
+      const found = await journeyLegs(tx, bookingId);
+      if (found.length === 0) throw new NotFoundException('الحجز غير موجود');
+      for (const leg of found) await this.events.lock(tx, leg.id);
+      const legs = await journeyLegs(tx, bookingId);
+      const ids = legs.map((leg) => leg.id);
+      const records = await tx.booking.findMany({
+        where: { id: { in: ids } },
+        select: { id: true, bookingReference: true, status: true, marketerApproval: true, collectionAssigneeId: true, collectionAssigneeName: true, collectionAssignNote: true, user: { select: { name: true, phone: true } } },
+      });
+      const byId = new Map(records.map((row) => [row.id, row]));
+      const lead = byId.get(legs[0].id)!;
+
+      const current = records.find((row) => row.collectionAssigneeId)?.collectionAssigneeId ?? null;
+      const sameEverywhere = records.every((row) => row.collectionAssigneeId === current);
+      // Clearing what was never assigned changes nothing and leaves no history.
+      if (!assignee && !current) return { assigneeId: null, assigneeName: null, note: null };
+      const sameAssignee = !!assignee && assignee.id === current && sameEverywhere;
+      if (sameAssignee && records.every((row) => (row.collectionAssignNote ?? null) === note)) {
+        return { assigneeId: assignee.id, assigneeName: assignee.name, note };
+      }
+
+      // The same rules as the collection list: nothing for a record under cancellation review or a marketer booking awaiting approval.
+      if (records.some((row) => row.status === 'PENDING_CANCELLATION_REVIEW')) throw new ConflictException('هذا الحجز بانتظار مراجعة الإلغاء');
+      if (records.some((row) => row.marketerApproval === 'PENDING')) throw new ConflictException('حجز المسوّق ينتظر موافقة الكاشير قبل التحصيل');
+      const owed = legs.reduce((sum, leg) => sum + legOwed(leg), 0);
+      // A booking already paid keeps its last assignment as history; there is nothing left to assign.
+      if (owed === 0) throw new ConflictException('لا يوجد مبلغ مستحق على هذا الحجز');
+
+      if (sameAssignee) {
+        // Only the reason changed: who assigned it and when stay as they were.
+        await tx.$executeRaw`UPDATE "Booking" SET "collectionAssignNote" = ${note} WHERE "id" IN (${Prisma.join(ids)})`;
+      } else {
+        await tx.$executeRaw`
+          UPDATE "Booking" SET
+            "collectionAssigneeId" = ${assignee?.id ?? null},
+            "collectionAssigneeName" = ${assignee?.name ?? null},
+            "collectionAssignedById" = ${actor.userId},
+            "collectionAssignedByName" = ${actor.name ?? null},
+            -- The database clock, in UTC like every DateTime Prisma writes to a TIMESTAMP(3) column.
+            "collectionAssignedAt" = (now() AT TIME ZONE 'UTC')::timestamp(3),
+            "collectionAssignNote" = ${note}
+          WHERE "id" IN (${Prisma.join(ids)})`;
+      }
+      for (const id of ids) {
+        const before = byId.get(id);
+        await this.events.record(tx, {
+          bookingId: id,
+          action: 'COLLECTION_ASSIGNED',
+          actorId: actor.userId,
+          before: { assignee: before?.collectionAssigneeName ?? null, note: before?.collectionAssignNote ?? null },
+          after: { assignee: assignee?.name ?? null, note, remaining: toSar(owed) },
+        });
+      }
+      if (assignee && !sameAssignee && assignee.id !== actor.userId) {
+        await this.notifications.toUser(tx, 'STAFF_COLLECTION_ASSIGNED', assignee.id, {
+          bookingReference: lead.bookingReference,
+          customerName: lead.user.name ?? '',
+          customerPhone: lead.user.phone ?? '',
+          remainingAmount: formatSar(toSar(owed)),
+          assignedBy: actor.name ?? '',
+          assignNote: note ?? '',
+        });
+      }
+      // Whoever had it hears it moved away from them, on a reassignment or when it is cleared.
+      if (current && current !== (assignee?.id ?? null) && current !== actor.userId) {
+        await this.notifications.toUser(tx, 'STAFF_COLLECTION_UNASSIGNED', current, {
+          bookingReference: lead.bookingReference,
+          customerName: lead.user.name ?? '',
+          assignedBy: actor.name ?? '',
+          assignNote: note ?? '',
+        });
+      }
+      return { assigneeId: assignee?.id ?? null, assigneeName: assignee?.name ?? null, note };
+    }, TX_OPTIONS);
   }
 
   async assertBookingVisible(actor: CashActor, bookingId: string) {

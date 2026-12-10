@@ -77,7 +77,8 @@ export class FinancialIndicatorsService {
       this.ledger.vatRate(this.prisma),
       this.accounts.list({ view: 'month', date: from, from, to }),
       this.accounts.list({ view: 'month', date: previous.from, from: previous.from, to: previous.to }),
-      this.prisma.generalExpense.findMany({ where: { voidedAt: null, spentOn: days }, select: { category: true, amount: true } }),
+      // One named on a trip is inside that journey's costs (COGS), like a trip custody.
+      this.prisma.generalExpense.findMany({ where: { voidedAt: null, tripId: null, spentOn: days }, select: { category: true, amount: true } }),
       this.prisma.custody.findMany({ where: { tripId: null, status: 'SETTLED', settledAt: range }, select: { spentAmount: true } }),
       this.fixed.monthsExpense(months),
       this.prisma.payrollRun.findMany({ where: { month: { in: months }, status: { not: 'DRAFT' } }, select: { lines: { select: { gross: true, gosiEmployer: true } } } }),

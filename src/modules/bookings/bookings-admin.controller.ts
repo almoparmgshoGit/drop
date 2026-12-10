@@ -1,6 +1,6 @@
 import { Body, Controller, Get, Header, Param, Patch, Post, Query, Req } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
-import { RequirePermission } from '../../common/decorators/auth.decorators';
+import { RequireExportPermission, RequirePermission } from '../../common/decorators/auth.decorators';
 import { TicketCompensationService } from '../../common/services/ticket-compensation.service';
 import { BookingsAdminService } from './bookings-admin.service';
 import { AdminTicketsQuery } from './ticket-list.dto';
@@ -65,6 +65,7 @@ export class BookingsAdminController {
 
   @Get('search/export')
   @RequirePermission('bookings.export')
+  @RequireExportPermission()
   @Header('Content-Type', 'text/csv; charset=utf-8')
   @Header('Content-Disposition', 'attachment; filename="quick-search.csv"')
   @ApiOperation({ summary: 'Export the quick search results as CSV (audited)' })
@@ -74,6 +75,7 @@ export class BookingsAdminController {
 
   @Get('export')
   @RequirePermission('bookings.export')
+  @RequireExportPermission()
   @Header('Content-Type', 'text/csv; charset=utf-8')
   @Header('Content-Disposition', 'attachment; filename="bookings.csv"')
   @ApiOperation({ summary: 'Export filtered bookings as CSV (Admin only, audited)' })
@@ -82,10 +84,12 @@ export class BookingsAdminController {
   }
 
   @Get(':id')
-  @RequirePermission('bookings.view')
+  @RequirePermission('bookings.view', 'collections.collect')
   @ApiOperation({ summary: 'Full booking details with its history' })
   async details(@Req() req, @Param('id') id: string) {
-    await this.admin.assertVisible(req.user, id);
+    // Any cashier collects any branch's booking (client note 4), so they may read it; changing it keeps the branch limit.
+    // The assignee of its collection reads it too (assertReadable); every route that changes it keeps assertVisible.
+    if (!req.user.permissions?.includes('collections.collect')) await this.admin.assertReadable(req.user, id);
     return this.admin.details(id);
   }
 

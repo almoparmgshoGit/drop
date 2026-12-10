@@ -17,6 +17,8 @@ export type BookingEventAction =
   | 'NOTE'
   | 'CREW_NOTICE'
   | 'PAYMENT_COLLECTED'
+  /** «إسناد التحصيل»: who is responsible for collecting the journey's remaining was set, changed or cleared. */
+  | 'COLLECTION_ASSIGNED'
   | 'CANCELLATION_REQUESTED'
   | 'CANCELLATION_REJECTED'
   | 'CANCELLED'

@@ -94,6 +94,7 @@ export const PERMISSION_GROUPS = [
       { key: 'custody.settle', label: 'تسوية العهد بالفواتير والمرتجع' },
       { key: 'collections.view', label: 'عرض الحجوزات التي عليها متبقٍ وأرقام التحصيل' },
       { key: 'collections.collect', label: 'تسجيل دفعات التحصيل على الحجوزات' },
+      { key: 'collections.assign', label: 'إسناد التحصيل لموظف' },
       { key: 'cash.all_branches', label: 'الوصول إلى صناديق وتحصيلات وفواتير كل الفروع واستلام تنبيهات فروقات الصندوق' },
     ],
   },
@@ -118,7 +119,10 @@ export const PERMISSION_GROUPS = [
   },
   {
     title: 'التقارير',
-    items: [{ key: 'analytics.view', label: 'عرض التقارير المالية والتشغيلية وإحصائيات التطبيق' }],
+    items: [
+      { key: 'analytics.view', label: 'عرض التقارير المالية والتشغيلية وإحصائيات التطبيق' },
+      { key: 'analytics.export', label: 'تصدير وتنزيل التقارير والكشوف وطباعتها (Excel وPDF وCSV): التقارير وكشوف الحساب والتقفيل وأداء الفروع والمدفوعات والضريبة والمسوّقين والحضور وتصدير الحجوزات (لمنع تسرب التقارير؛ مدير النظام يملكها دائمًا)' },
+    ],
   },
   {
     title: 'الفواتير وحساب الرحلات',

@@ -82,6 +82,8 @@ const TRIP_SELECT = {
 } satisfies Prisma.TripSelect;
 
 const RIDER_SELECT = {
+  /** إسناد التحصيل: the employee charged with collecting what the booking still owes. */
+  collectionAssigneeName: true,
   id: true,
   tripId: true,
   updatedAt: true,
@@ -535,6 +537,8 @@ export class OperationsService {
             absent: placed.get(p.id)?.absent ?? false,
             /** What the booking still owes, shown once on its first passenger so a point's total is not counted twice. */
             remaining: index === 0 ? toSar(owedBy.get(booking.id) ?? 0) : 0,
+            /** إسناد التحصيل: who is charged with collecting that remaining, on the same first passenger. */
+            collectionAssignee: index === 0 && owedBy.get(booking.id) ? booking.collectionAssigneeName : null,
           })),
       )
       .sort((a, b) => compareSeats(a.seatNumber, b.seatNumber));
@@ -556,6 +560,8 @@ export class OperationsService {
           phone: booking.passengers[0]?.phone ?? booking.user.phone,
           seats: seats.length ? seats.join('، ') : seatLabel(null),
           remaining,
+          /** إسناد التحصيل: the employee charged with collecting it, if any. */
+          collectionAssignee: booking.collectionAssigneeName,
           cash: crew.filter((row) => row.method === 'CASH').reduce((sum, row) => sum + Number(row.amount), 0),
           card: crew.filter((row) => row.method !== 'CASH').reduce((sum, row) => sum + Number(row.amount), 0),
           handed: crew.filter((row) => row.method === 'CASH').every((row) => !!row.handedAt),

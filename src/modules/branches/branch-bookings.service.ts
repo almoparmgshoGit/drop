@@ -131,6 +131,8 @@ function describeLastChange(action: string, before: any, after: any): string {
       return 'تعديل الحجز';
     case 'REBOOKED':
       return 'استُبدل بحجز معدَّل';
+    case 'COLLECTION_ASSIGNED':
+      return 'إسناد التحصيل';
     default:
       return 'تحديث';
   }
@@ -1247,6 +1249,23 @@ export class BranchBookingsService {
         before: { references: edit.references },
         after: { carried: toSar(shares[index]) },
       });
+    }
+    // إسناد التحصيل: the edited booking's collection stays with the same employee, so the new version carries the assignment.
+    const assigned = await tx.booking.findFirst({
+      where: { id: { in: edit.bookingIds }, collectionAssigneeId: { not: null } },
+      select: { collectionAssigneeId: true, collectionAssigneeName: true, collectionAssignedById: true, collectionAssignedByName: true, collectionAssignedAt: true, collectionAssignNote: true },
+    });
+    if (assigned) {
+      await tx.booking.updateMany({ where: { id: { in: newIds } }, data: assigned });
+      for (const id of newIds) {
+        await this.events.record(tx, {
+          bookingId: id,
+          action: 'COLLECTION_ASSIGNED',
+          actorId: actor.userId,
+          before: { assignee: null },
+          after: { assignee: assigned.collectionAssigneeName, note: assigned.collectionAssignNote, carriedFrom: edit.references },
+        });
+      }
     }
     for (const id of edit.bookingIds) {
       await this.events.record(tx, { bookingId: id, action: 'REBOOKED', actorId: actor.userId, reason: edit.reason, after: { references: newRefs, bookingIds: newIds } });

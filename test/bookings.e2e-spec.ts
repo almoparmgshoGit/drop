@@ -31,6 +31,8 @@ describe('Trips, bookings & tickets (e2e)', () => {
     await resetDatabase(prisma);
     const staff = await createStaff(prisma, 'ADMIN');
     admin = await loginStaff(app, staff.phone);
+    // Fixed packages are hidden from customers by default (appShowFixedPackages); these tests sell them in the app.
+    await prisma.setting.upsert({ where: { key: 'appShowFixedPackages' }, create: { key: 'appShowFixedPackages', value: 'true' }, update: { value: 'true' } });
   });
 
   afterAll(async () => {

@@ -66,6 +66,7 @@ const VARIABLES = {
   voidReason: { label: 'سبب الإلغاء', example: 'الفاتورة غير واضحة' },
   branchName: { label: 'اسم الفرع', example: 'فرع الحدائق' },
   assignedBy: { label: 'اسم الموظف المحوِّل', example: 'سارة أحمد' },
+  assignNote: { label: 'ملاحظة إسناد التحصيل (تختفي إن كانت فارغة)', example: 'العميل يدفع عند الصعود' },
   businessDate: { label: 'تاريخ الصندوق', example: '2026-10-24' },
   differenceAmount: { label: 'فرق الإقفال بالإشارة', example: '-20 ر.س' },
   carriedAmount: { label: 'رصيد آخر إقفال', example: '1810 ر.س' },
@@ -105,7 +106,7 @@ const VARIABLES = {
 export type NotificationVariable = keyof typeof VARIABLES;
 
 /** Most gaps read better as a dash, but a note nobody wrote should simply not be there. */
-const OPTIONAL_VARIABLES: NotificationVariable[] = ['reviewNote', 'reportStatus', 'updateNote', 'decisionNote'];
+const OPTIONAL_VARIABLES: NotificationVariable[] = ['reviewNote', 'reportStatus', 'updateNote', 'decisionNote', 'assignNote'];
 export type NotificationAudience = 'PASSENGER' | 'STAFF';
 export const MESSAGE_LANGUAGES = ['ar', 'en', 'ur'] as const;
 export type MessageLanguage = (typeof MESSAGE_LANGUAGES)[number];
@@ -1486,6 +1487,32 @@ export const NOTIFICATION_CATALOG = {
     translations: {
       en: { title: 'A chat was transferred to you', body: '{{assignedBy}} transferred the chat with {{customerName}} to you. You will find it in Conversations.' },
       ur: { title: 'ایک چیٹ آپ کو منتقل کی گئی', body: '{{assignedBy}} نے کسٹمر {{customerName}} کی چیٹ آپ کو منتقل کی ہے۔ یہ آپ کو گفتگو میں ملے گی۔' },
+    },
+  },
+  STAFF_COLLECTION_ASSIGNED: {
+    audience: 'STAFF',
+    group: 'المكتب',
+    label: 'إسناد تحصيل حجز إليك',
+    trigger: 'عند إسناد تحصيل متبقي حجز إلى موظف (صفحة المتبقي والتحصيل)',
+    title: 'أُسند إليك تحصيل الحجز {{bookingReference}}',
+    body: 'أسند {{assignedBy}} إليك تحصيل متبقي الحجز {{bookingReference}} للعميل {{customerName}} ({{customerPhone}}): {{remainingAmount}}. {{assignNote}}',
+    variables: ['userName', 'assignedBy', 'bookingReference', 'customerName', 'customerPhone', 'remainingAmount', 'assignNote'],
+    translations: {
+      en: { title: 'Collection of booking {{bookingReference}} was assigned to you', body: '{{assignedBy}} assigned you to collect the remaining {{remainingAmount}} of booking {{bookingReference}} for {{customerName}} ({{customerPhone}}). {{assignNote}}' },
+      ur: { title: 'بکنگ {{bookingReference}} کی وصولی آپ کو سونپی گئی', body: '{{assignedBy}} نے {{customerName}} ({{customerPhone}}) کی بکنگ {{bookingReference}} کی بقایا رقم {{remainingAmount}} کی وصولی آپ کو سونپی ہے۔ {{assignNote}}' },
+    },
+  },
+  STAFF_COLLECTION_UNASSIGNED: {
+    audience: 'STAFF',
+    group: 'المكتب',
+    label: 'نقل تحصيل حجز منك',
+    trigger: 'عند نقل تحصيل حجز كان مسندًا إليك إلى موظف آخر أو إلغاء الإسناد',
+    title: 'لم يعد تحصيل الحجز {{bookingReference}} مسندًا إليك',
+    body: 'نقل {{assignedBy}} تحصيل متبقي الحجز {{bookingReference}} للعميل {{customerName}} منك. {{assignNote}}',
+    variables: ['userName', 'assignedBy', 'bookingReference', 'customerName', 'assignNote'],
+    translations: {
+      en: { title: 'Collection of booking {{bookingReference}} is no longer assigned to you', body: '{{assignedBy}} moved the collection of booking {{bookingReference}} for {{customerName}} away from you. {{assignNote}}' },
+      ur: { title: 'بکنگ {{bookingReference}} کی وصولی اب آپ کے ذمے نہیں', body: '{{assignedBy}} نے {{customerName}} کی بکنگ {{bookingReference}} کی وصولی آپ سے منتقل کر دی ہے۔ {{assignNote}}' },
     },
   },
   COMPLAINT_ASSIGNED: {

@@ -349,6 +349,7 @@ export class StatementDocsService {
         rent: r.rental,
         driver: r.driverExpense,
         delegation: r.delegationExpense,
+        tripDeductions: r.tripDeductions ?? 0,
         expenses: r.expenses,
         due: r.due,
       })),
@@ -358,6 +359,10 @@ export class StatementDocsService {
         rent: s.rental,
         driver: round(totals.driver),
         delegation: round(totals.delegation),
+        /** Trip-account lines posted to the bus company, taken off the rent (inside expenses). */
+        tripDeductions: s.tripDeductions ?? 0,
+        /** The office's running account to date: opening balance + every finished trip − every payment. */
+        accountBalance: statement.account?.balance ?? null,
         expenses: s.expenses,
         netDue: s.due,
         paid: s.paid,

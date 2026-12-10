@@ -27,6 +27,9 @@ type Leg = Prisma.BookingGetPayload<{ select: typeof LEG_SELECT }>;
 export const legOwed = (leg: Pick<Leg, 'status' | 'payment' | 'collections'>) =>
   (JOURNEY_OWING_STATUSES as readonly string[]).includes(leg.status) ? paymentFigures(leg.payment, leg.collections).remaining : 0;
 
+/** Earliest trip first, then by id: a fixed order, so every action locks a journey's rows in the same order. */
+const byDeparture = (a: Leg, b: Leg) => a.trip.departureTime.getTime() - b.trip.departureTime.getTime() || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+
 /** Every live record of the booking's journey, earliest trip first; just the booking itself when it has no group. */
 export async function journeyLegs(db: Db, bookingId: string): Promise<Leg[]> {
   const booking = await db.booking.findUnique({ where: { id: bookingId }, select: LEG_SELECT });
@@ -34,7 +37,7 @@ export async function journeyLegs(db: Db, bookingId: string): Promise<Leg[]> {
   if (!booking.groupReference) return [booking];
   const legs = await db.booking.findMany({ where: { groupReference: booking.groupReference, status: { not: 'CANCELLED' } }, select: LEG_SELECT });
   if (!legs.some((leg) => leg.id === booking.id)) legs.push(booking);
-  return legs.sort((a, b) => a.trip.departureTime.getTime() - b.trip.departureTime.getTime());
+  return legs.sort(byDeparture);
 }
 
 /**
@@ -52,7 +55,7 @@ export async function journeyOwedByBooking(db: Db, bookingIds: string[]) {
   for (const booking of own) {
     const legs = booking.groupReference ? byGroup.get(booking.groupReference) ?? [booking] : [booking];
     const all = legs.some((leg) => leg.id === booking.id) ? legs : [...legs, booking];
-    all.sort((a, b) => a.trip.departureTime.getTime() - b.trip.departureTime.getTime());
+    all.sort(byDeparture);
     result.set(booking.id, { owed: all.reduce((sum, leg) => sum + legOwed(leg), 0), legIds: all.map((leg) => leg.id) });
   }
   return result;

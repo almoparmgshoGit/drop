@@ -35,6 +35,13 @@ export class InvoicesQuery {
   page?: number;
 }
 
+export class SendTicketsEmailDto {
+  @IsString()
+  @Length(5, 254)
+  @Matches(/^\s*[^\s@<>"]+@[^\s@<>"]+\.[^\s@<>"]{2,}\s*$/, { message: 'عنوان البريد غير صحيح' })
+  to: string;
+}
+
 export class TaxReportQuery {
   @ValidateIf((query) => !query.quarter || query.month !== undefined)
   @Matches(MONTH, { message: 'الشهر غير صحيح' })

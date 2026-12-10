@@ -150,7 +150,8 @@ export class SettlementService {
             },
           })
         : [],
-      this.prisma.generalExpense.findMany({ where: { voidedAt: null, spentOn: days }, select: { category: true, amount: true, branchId: true } }),
+      // One named on a trip is that trip's cost, reaching the columns through its posted profit.
+      this.prisma.generalExpense.findMany({ where: { voidedAt: null, tripId: null, spentOn: days }, select: { category: true, amount: true, branchId: true } }),
       this.prisma.custody.findMany({ where: { tripId: null, status: 'SETTLED', settledAt: range }, select: { branchId: true, spentAmount: true } }),
       this.fixed.monthsExpense(months),
       this.prisma.payrollRun.findMany({ where: { month: { in: months }, status: { not: 'DRAFT' } }, select: { lines: { select: { branchName: true, gross: true, gosiEmployer: true } } } }),

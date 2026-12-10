@@ -10,6 +10,7 @@ import { CashActor, CashService, readInvoiceFiles, UploadedInvoice } from '../ca
 import { assertPeriodOpen } from '../closings/period-lock';
 import { EXPENSE_CATEGORY_LABELS } from '../closings/general-expenses.service';
 import { HotelsService } from '../hotels/hotels.service';
+import { TripAccountsService } from '../invoices/trip-accounts.service';
 import { CompaniesService } from './companies.service';
 import { BalanceQuery, NextCodeQuery, VoucherFormDto, VouchersQuery } from './finance-vouchers.dto';
 import {
@@ -65,6 +66,7 @@ export class FinanceVouchersService {
     private hotels: HotelsService,
     private busAccounts: BusAccountsService,
     private companies: CompaniesService,
+    private tripAccounts: TripAccountsService,
   ) {}
 
   // ---------------------------------------------------------------- access
@@ -165,8 +167,8 @@ export class FinanceVouchersService {
       return statement.monthly.find((row) => row.month === month)?.remaining ?? null;
     }
     if (partyType === 'BUS_OFFICE') {
-      const statement = await this.busAccounts.statement(partyId, { month });
-      return statement.monthly.find((row: { month: string }) => row.month === month)?.remaining ?? null;
+      // The office's running account (opening balance + finished trips − every payment), whatever month the voucher is for.
+      return this.busAccounts.officeBalance(partyId);
     }
     return null;
   }
@@ -284,7 +286,8 @@ export class FinanceVouchersService {
       postTarget = dto.postTarget ?? (dto.partyType === 'HOTEL' ? 'HOTEL' : dto.partyType === 'BUS_OFFICE' ? 'BUS' : 'OFFICE');
       if (postTarget === 'HOTEL' && dto.partyType !== 'HOTEL') throw new BadRequestException('الترحيل على الفندق يكون لسند صرف لفندق مسجّل');
       if (postTarget === 'BUS' && dto.partyType !== 'BUS_OFFICE') throw new BadRequestException('الترحيل على الباصات يكون لسند صرف لمكتب باصات مسجّل');
-      if (postTarget === 'HOTEL' || postTarget === 'BUS') statementMonth = dto.statementMonth ?? dto.date.slice(0, 7);
+      // A bus office paid on its running account has no statement month: it is posted on account (see post).
+      if (postTarget === 'HOTEL' || (postTarget === 'BUS' && !dto.onAccount)) statementMonth = dto.statementMonth ?? dto.date.slice(0, 7);
       expenseCategory = postTarget === 'OFFICE' ? (dto.expenseCategory ?? 'OTHER') : postTarget === 'OTHER' ? 'OTHER' : null;
       if (!draft) {
         const { voucherAttachmentAbove } = await this.settings.numbers('voucherAttachmentAbove');
@@ -480,6 +483,8 @@ export class FinanceVouchersService {
         paidAt: day,
         reference: voucher.code,
         notes: `${voucher.code} · ${voucher.description}`.slice(0, 300),
+        // A bus office voucher without a statement month was made on the office's running account.
+        onAccount: voucher.postTarget === 'BUS' && !voucher.statementMonth,
       };
       const created =
         voucher.postTarget === 'HOTEL'
@@ -525,6 +530,8 @@ export class FinanceVouchersService {
           },
         });
         await tx.financeVoucher.update({ where: { id }, data: { generalExpenseId: expense.id } });
+        // Named on a trip, it is that trip's cost (جرد الرحلة and its profit): a journey already closed posts the difference.
+        if (expense.tripId) await this.tripAccounts.repostIfClosed(tx, expense.tripId, actor);
       }
     }, TX_OPTIONS);
     return { code: voucher.code };
@@ -547,10 +554,11 @@ export class FinanceVouchersService {
       const reverseReason = `إلغاء ${voucher.code}: ${reason}`.slice(0, 300);
 
       if (voucher.generalExpenseId) {
-        const expense = await tx.generalExpense.findUnique({ where: { id: voucher.generalExpenseId }, select: { spentOn: true } });
+        const expense = await tx.generalExpense.findUnique({ where: { id: voucher.generalExpenseId }, select: { spentOn: true, tripId: true } });
         if (expense) {
           await assertPeriodOpen(tx, dayOf(expense.spentOn));
           await tx.generalExpense.updateMany({ where: { id: voucher.generalExpenseId, voidedAt: null }, data: { voidedAt: new Date(), voidedByName: actor.name ?? null, voidReason: reverseReason } });
+          if (expense.tripId) await this.tripAccounts.repostIfClosed(tx, expense.tripId, actor);
         }
       }
       if (voucher.hotelPaymentId) await tx.hotelPayment.updateMany({ where: { id: voucher.hotelPaymentId, voidedAt: null }, data: { voidedAt: new Date(), voidReason: reverseReason } });
@@ -696,6 +704,8 @@ export class FinanceVouchersService {
       tripId: voucher.tripId,
       tripCode: voucher.tripCode,
       statementMonth: voucher.statementMonth,
+      /** A bus office payment on its running account rather than against a month. */
+      onAccount: voucher.postTarget === 'BUS' && !voucher.statementMonth,
       balanceBefore: before,
       balanceAfter: after,
       needsApproval: voucher.needsApproval,

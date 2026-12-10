@@ -40,11 +40,20 @@ const finishedTrip = (): Prisma.TripWhereInput => ({
  * A round trip is one bill: its way back is not a line of its own when it rides a bus of the same office, it is added to
  * its way there's line, in the way there's month. A way back whose way there is another office's (or cancelled) stays alone.
  */
-const fetchTrips = async (db: Prisma.TransactionClient, officeId: string, departureTime: { gte: Date; lt: Date }) => {
+/**
+ * Lines posted on a trip's account to the bus company (BUS_COMPANY): paid by the company on the office's behalf, so they come
+ * out of the rent here as the trip's account takes them out of its expenses (insideBill). An income line is never one.
+ */
+const OFFICE_DEDUCTIONS = {
+  where: { voidedAt: null, chargedTo: 'BUS_COMPANY' as const, category: { group: { not: 'INCOME' as const } } },
+  select: { amount: true, notes: true, supplierName: true, category: { select: { name: true } } },
+};
+
+const fetchTrips = async (db: Prisma.TransactionClient, officeId: string, departureTime?: { gte: Date; lt: Date }) => {
   const trips = await db.trip.findMany({
     where: {
       bus: { officeId },
-      departureTime,
+      ...(departureTime && { departureTime }),
       ...finishedTrip(),
       NOT: { reverseOf: { is: { tripStatus: { not: 'CANCELLED' }, bus: { is: { officeId } } } } },
     },
@@ -58,10 +67,14 @@ const fetchTrips = async (db: Prisma.TransactionClient, officeId: string, depart
       tripStatus: true,
       busRentalPrice: true,
       busCost: true,
+      accountEntries: OFFICE_DEDUCTIONS,
       financeClosedAt: true,
       reverseOf: { select: { financeClosedAt: true } },
       reverseTrip: {
-        select: { id: true, tripCode: true, departureTime: true, tripStatus: true, busRentalPrice: true, busCost: true, bus: { select: { officeId: true, plateNumber: true } } },
+        select: {
+          id: true, tripCode: true, departureTime: true, tripStatus: true, busRentalPrice: true, busCost: true, accountEntries: OFFICE_DEDUCTIONS,
+          bus: { select: { officeId: true, plateNumber: true } },
+        },
       },
       bus: { select: { id: true, plateNumber: true } },
       drivers: { orderBy: { isPrimary: 'desc' }, select: { user: { select: { name: true, phone: true } } } },
@@ -73,13 +86,20 @@ const fetchTrips = async (db: Prisma.TransactionClient, officeId: string, depart
   });
 };
 
-type LegCost = { busRentalPrice: Prisma.Decimal | null; busCost: { driverExpense: Prisma.Decimal; delegationExpense: Prisma.Decimal } | null };
+type LegCost = {
+  busRentalPrice: Prisma.Decimal | null;
+  busCost: { driverExpense: Prisma.Decimal; delegationExpense: Prisma.Decimal } | null;
+  accountEntries: { amount: Prisma.Decimal }[];
+};
 
+/** A line's money in halalas; expenses is everything taken off the rent: the driver and delegation expenses and the trip-account lines posted to the office. */
 const dueOf = (legs: LegCost[]) => {
   const rental = legs.reduce((sum, leg) => sum + toHalalas(leg.busRentalPrice ?? 0), 0);
   const driverExpense = legs.reduce((sum, leg) => sum + toHalalas(leg.busCost?.driverExpense ?? 0), 0);
   const delegationExpense = legs.reduce((sum, leg) => sum + toHalalas(leg.busCost?.delegationExpense ?? 0), 0);
-  return { rental, driverExpense, delegationExpense, expenses: driverExpense + delegationExpense, due: rental - driverExpense - delegationExpense };
+  const tripDeductions = legs.reduce((sum, leg) => sum + leg.accountEntries.reduce((total, entry) => total + toHalalas(entry.amount), 0), 0);
+  const expenses = driverExpense + delegationExpense + tripDeductions;
+  return { rental, driverExpense, delegationExpense, tripDeductions, expenses, due: rental - expenses };
 };
 
 @Injectable()
@@ -150,20 +170,24 @@ export class BusAccountsService {
     }
     const months = monthsBetween(from.slice(0, 7), to.slice(0, 7));
     const month = months[months.length - 1];
-    const [monthTrips, payments, buses] = await Promise.all([
+    const [monthTrips, payments, buses, account] = await Promise.all([
       fetchTrips(this.prisma, id, { gte: riyadhMonthRange(months[0]).gte, lt: riyadhMonthRange(month).lt }),
       this.prisma.busOfficePayment.findMany({ where: { officeId: id, month: { in: months } }, orderBy: { paidAt: 'asc' } }),
       this.prisma.bus.findMany({ where: { officeId: id }, select: { id: true, plateNumber: true }, orderBy: { plateNumber: 'asc' } }),
+      this.runningAccount(this.prisma, id, office.openingBalance),
     ]);
     const trips = monthTrips.filter((trip) => trip.departureTime >= period.gte && trip.departureTime < period.lt);
+    // A month's paid and remaining are its own payments; one paid on the running account is listed with the month it was paid in.
     const monthly = months.map((key) => {
       const due = monthTrips.filter((trip) => riyadhMonth(trip.departureTime) === key).reduce((sum, trip) => sum + dueOf(trip.legs).due, 0);
-      const paidInMonth = payments.filter((p) => p.month === key && !p.voidedAt).reduce((sum, p) => sum + toHalalas(p.amount), 0);
-      return { month: key, due: toSar(due), paid: toSar(paidInMonth), remaining: toSar(due - paidInMonth) };
+      const standing = payments.filter((p) => p.month === key && !p.voidedAt);
+      const paidInMonth = standing.filter((p) => !p.onAccount).reduce((sum, p) => sum + toHalalas(p.amount), 0);
+      const onAccount = standing.filter((p) => p.onAccount).reduce((sum, p) => sum + toHalalas(p.amount), 0);
+      return { month: key, due: toSar(due), paid: toSar(paidInMonth), remaining: toSar(due - paidInMonth), onAccount: toSar(onAccount) };
     });
 
     const rateOf = new Map(office.rates.map((rate) => [routeKey(rate.origin, rate.destination), Number(rate.price)]));
-    const totals = { rental: 0, driverExpense: 0, delegationExpense: 0, expenses: 0, due: 0 };
+    const totals = { rental: 0, driverExpense: 0, delegationExpense: 0, tripDeductions: 0, expenses: 0, due: 0 };
     const rows = trips.map((trip) => {
       const amounts = dueOf(trip.legs);
       const { back } = trip;
@@ -184,6 +208,11 @@ export class BusAccountsService {
         rental: toSar(amounts.rental),
         driverExpense: toSar(amounts.driverExpense),
         delegationExpense: toSar(amounts.delegationExpense),
+        /** Lines on the trip's account posted to the bus company (paid on its behalf), taken off the rent. */
+        tripDeductions: toSar(amounts.tripDeductions),
+        tripDeductionLines: trip.legs.flatMap((leg) =>
+          leg.accountEntries.map((entry) => ({ tripCode: leg.tripCode, category: entry.category.name, description: [entry.supplierName, entry.notes].filter(Boolean).join(' — ') || null, amount: Number(entry.amount) })),
+        ),
         expenses: toSar(amounts.expenses),
         due: toSar(amounts.due),
         notes: [trip.busCost?.notes, back?.busCost?.notes].filter(Boolean).join(' · ') || null,
@@ -208,13 +237,41 @@ export class BusAccountsService {
       summary: {
         trips: rows.length,
         rental: toSar(totals.rental),
+        tripDeductions: toSar(totals.tripDeductions),
         expenses: toSar(totals.expenses),
         due: toSar(totals.due),
         paid: toSar(paid),
+        /** Of paid: what was paid on the running account rather than against a month. */
+        onAccountPaid: toSar(payments.filter((p) => !p.voidedAt && p.onAccount).reduce((sum, p) => sum + toHalalas(p.amount), 0)),
         remaining: toSar(totals.due - paid),
         missingRental: rows.filter((r) => r.rentalMissing).map((r) => r.tripCode),
       },
+      /** The office's running account to date, across every month: opening balance + every finished trip's due − every payment. */
+      account,
     };
+  }
+
+  /**
+   * An office's running account, in riyals: its opening balance, plus what every finished trip of its buses is owed (the same
+   * lines as the statement), less every payment not voided, month-linked or on account. Positive: the company owes the office.
+   */
+  async runningAccount(db: Prisma.TransactionClient, officeId: string, openingBalance: Prisma.Decimal) {
+    const [trips, paid] = await Promise.all([
+      fetchTrips(db, officeId),
+      db.busOfficePayment.aggregate({ where: { officeId, voidedAt: null }, _sum: { amount: true } }),
+    ]);
+    const opening = toHalalas(openingBalance);
+    const due = trips.reduce((sum, trip) => sum + dueOf(trip.legs).due, 0);
+    const payments = toHalalas(paid._sum.amount ?? 0);
+    return { openingBalance: toSar(opening), due: toSar(due), paid: toSar(payments), balance: toSar(opening + due - payments), trips: trips.length };
+  }
+
+  /** The running balance alone (for the vouchers form's «الرصيد قبل السند»). */
+  async officeBalance(officeId: string) {
+    const office = await this.prisma.busOffice.findUnique({ where: { id: officeId }, select: { openingBalance: true } });
+    if (!office) return null;
+    await fillContractRent(this.prisma, { bus: { officeId } });
+    return (await this.runningAccount(this.prisma, officeId, office.openingBalance)).balance;
   }
 
   /**
@@ -300,19 +357,24 @@ export class BusAccountsService {
       const [office] = await tx.$queryRaw<{ id: string }[]>`SELECT "id" FROM "BusOffice" WHERE "id" = ${officeId} FOR UPDATE`;
       if (!office) throw new NotFoundException('مكتب الباصات غير موجود');
 
-      const [trips, active] = await Promise.all([
-        fetchMonthTrips(tx, officeId, dto.month),
-        tx.busOfficePayment.findMany({ where: { officeId, month: dto.month, voidedAt: null }, select: { amount: true } }),
-      ]);
-      const due = trips.reduce((sum, trip) => sum + dueOf(trip.legs).due, 0);
-      const paid = active.reduce((sum, p) => sum + toHalalas(p.amount), 0);
-      if (toHalalas(dto.amount) > due - paid) {
-        throw new ConflictException(`المبلغ يتجاوز المتبقي لهذا الشهر (${toSar(Math.max(0, due - paid))} ر.س)`);
+      // On the running account (an advance, a lump sum) a payment is not capped by one month's remaining; it sits in the month it was paid.
+      const onAccount = !!dto.onAccount;
+      if (!onAccount) {
+        const [trips, active] = await Promise.all([
+          fetchMonthTrips(tx, officeId, dto.month),
+          tx.busOfficePayment.findMany({ where: { officeId, month: dto.month, voidedAt: null, onAccount: false }, select: { amount: true } }),
+        ]);
+        const due = trips.reduce((sum, trip) => sum + dueOf(trip.legs).due, 0);
+        const paid = active.reduce((sum, p) => sum + toHalalas(p.amount), 0);
+        if (toHalalas(dto.amount) > due - paid) {
+          throw new ConflictException(`المبلغ يتجاوز المتبقي لهذا الشهر (${toSar(Math.max(0, due - paid))} ر.س). للدفعة المقدمة أو الدفعة على الحساب اختر «على الحساب»`);
+        }
       }
       return tx.busOfficePayment.create({
         data: {
           officeId,
-          month: dto.month,
+          onAccount,
+          month: onAccount ? dto.paidAt.slice(0, 7) : dto.month,
           amount: dto.amount,
           method: dto.method,
           paidAt,

@@ -114,15 +114,17 @@ const ADMIN_TRIP_INCLUDE = {
   routePrices: true,
   itineraryStops: { orderBy: { sortOrder: 'asc' } },
   images: true,
-  bus: true,
+  // With its office's name, for the trips list's optional «الباص» column.
+  bus: { include: { office: { select: { id: true, name: true } } } },
   // The fixed packages the trip leaves on (a trip may be on several), each with its trip back.
   ...departuresWith({ id: true, name: true, nights: true, status: true }),
   services: { include: { service: true } },
   visits: { orderBy: { sortOrder: 'asc' } },
   accommodations: true,
-  hotelBookings: { where: { status: 'CONFIRMED' }, orderBy: { number: 'asc' }, select: { hotelId: true } },
+  hotelBookings: { where: { status: 'CONFIRMED' }, orderBy: { number: 'asc' }, select: { hotelId: true, hotel: { select: { name: true } } } },
   // The way back's rent, so the outbound's form edits both legs' rent in one place.
-  reverseTrip: { select: { id: true, tripCode: true, tripStatus: true, busId: true, busRentalPrice: true, busRentManual: true } },
+  // Its departure and arrival also show in the trips list's row details.
+  reverseTrip: { select: { id: true, tripCode: true, tripStatus: true, departureTime: true, arrivalTime: true, busId: true, busRentalPrice: true, busRentManual: true } },
   reverseOf: { select: { id: true, tripCode: true, departureTime: true, direction: true, busRentRoundTotal: true } },
   drivers: { include: { user: STAFF_USER_SELECT } },
   supervisors: { include: { user: STAFF_USER_SELECT } },
@@ -1371,6 +1373,8 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
     // A package's trips leave the app when the bus sets off; any other trip stays while a point ahead of the bus is open,
     // unless the settings stop the app's sales at departure.
     const afterDeparture = await this.appSettings.flag('appBookingAfterDeparture');
+    // A fixed package's trips as the package sells them: not offered while the settings hide fixed packages from customers.
+    if (filters.packageId && !(await this.appSettings.flag('appShowFixedPackages'))) return [];
     const enRoute = !filters.packageId && afterDeparture;
     const where = appTripWhere(filters, { enRoute, showClosed: enRoute });
     if (filters.busType) where.busType = filters.busType;
@@ -1779,6 +1783,8 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
 
   /** A trip's page; with packageId, as that fixed package sells it, otherwise as an ordinary trip even when it is on a package. */
   async getTripById(id: string, from?: string, packageId?: string, to?: string) {
+    // Sold as a fixed package only while the settings show fixed packages to customers.
+    if (packageId && !(await this.appSettings.flag('appShowFixedPackages'))) throw new NotFoundException('Trip not found');
     const found = await this.prisma.trip.findFirst({
       where: { id, tripStatus: 'PUBLISHED', channelApp: true, liveStatus: { in: ['NOT_STARTED', 'ON_ROAD', 'AT_POINT', 'STOPPED'] }, ...(packageId && onSalePackage(packageId)) },
       include: { ...PUBLIC_TRIP_INCLUDE, statusUpdates: APP_SALES_STATUS_UPDATES },

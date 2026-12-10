@@ -157,7 +157,7 @@ const LOADERS: Record<AuditRecordType, Loader> = {
     const { passengers, trip, branch, coupon, stayHotel, collections, ...booking } = row;
     const values = scalars(booking, [
       'userId', 'tripId', 'branchId', 'couponId', 'stayHotelId', 'customPackageId', 'boardingPointId',
-      'createdById', 'priceAdjustedById', 'cancelReviewedById', 'loyaltyPlan', 'loyaltySettledAt', 'lateAlertAt', 'stoppedAlertAt',
+      'createdById', 'collectionAssigneeId', 'collectionAssignedById', 'priceAdjustedById', 'cancelReviewedById', 'loyaltyPlan', 'loyaltySettledAt', 'lateAlertAt', 'stoppedAlertAt',
     ]);
     values.tripCode = trip?.tripCode ?? null;
     values.branchName = branch?.name ?? null;
@@ -380,6 +380,10 @@ const TYPE_LABELS: Partial<Record<AuditRecordType, Record<string, string>>> = {
     stayCheckOut: 'خروج السكن',
     stayNights: 'عدد الليالي',
     createdByName: 'سجّله',
+    collectionAssigneeName: 'المسؤول عن التحصيل',
+    collectionAssignedByName: 'أسند التحصيل',
+    collectionAssignedAt: 'وقت إسناد التحصيل',
+    collectionAssignNote: 'ملاحظة إسناد التحصيل',
     subtotal: 'المبلغ قبل الخصم',
     discountAmount: 'الخصم',
     walletAmount: 'المدفوع من المحفظة',

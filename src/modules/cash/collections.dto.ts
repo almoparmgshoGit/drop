@@ -1,6 +1,6 @@
 import { CollectionMethod } from '@prisma/client';
 import { Transform, Type } from 'class-transformer';
-import { ArrayMaxSize, IsArray, IsEnum, IsIn, IsInt, IsNumber, IsOptional, IsString, Length, Max, MaxLength, Min, ValidateIf } from 'class-validator';
+import { ArrayMaxSize, Validate, ValidatorConstraint, ValidatorConstraintInterface, ValidationArguments, IsArray, IsEnum, IsIn, IsInt, IsNumber, IsOptional, IsString, Length, Max, MaxLength, Min, ValidateIf } from 'class-validator';
 
 const trimmed = () => Transform(({ value }) => (typeof value === 'string' ? value.trim() : value));
 
@@ -10,6 +10,38 @@ export const COLLECTION_STATES = ['all', 'unpaid', 'partial'] as const;
 export type CollectionState = (typeof COLLECTION_STATES)[number];
 export const COLLECTION_STAGES = ['all', 'overdue', 'dueToday', 'unpaid', 'partial'] as const;
 export type CollectionStage = (typeof COLLECTION_STAGES)[number];
+
+@ValidatorConstraint({ name: 'notBeforeFrom' })
+class NotBeforeFrom implements ValidatorConstraintInterface {
+  validate(to: string, args: ValidationArguments) {
+    const from = (args.object as { from?: string }).from;
+    return !from || !to || from <= to;
+  }
+  defaultMessage() {
+    return 'بداية الفترة بعد نهايتها';
+  }
+}
+
+/** A real calendar day as YYYY-MM-DD: 2026-02-30 is refused, not rolled over or dropped. */
+@ValidatorConstraint({ name: 'calendarDay' })
+class CalendarDay implements ValidatorConstraintInterface {
+  validate(value: unknown) {
+    if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+    const day = new Date(`${value}T00:00:00.000Z`);
+    return !Number.isNaN(day.getTime()) && day.toISOString().slice(0, 10) === value;
+  }
+  defaultMessage() {
+    return 'صيغة التاريخ غير صحيحة';
+  }
+}
+
+/** «تقرير إسناد التحصيل»: assignments made between from and to (Riyadh days, both included; either may be left open). */
+export class AssignmentReportQuery {
+  @IsOptional() @Validate(CalendarDay) from?: string;
+  /** Not before from (YYYY-MM-DD strings compare as dates). */
+  @IsOptional() @Validate(CalendarDay) @Validate(NotBeforeFrom) to?: string;
+  @IsOptional() @IsString() @MaxLength(60) branchId?: string;
+}
 
 export class CollectionsQuery {
   @IsOptional()
@@ -43,6 +75,16 @@ export class CollectionsQuery {
   @IsOptional()
   @IsIn(COLLECTION_STAGES)
   stage?: CollectionStage;
+
+  /** Every branch's bookings, not only the cashier's own (any cashier collects any booking). */
+  @IsOptional()
+  @IsIn(['1', 'true'])
+  allBranches?: string;
+
+  /** «المسندة لي»: only the bookings whose collection was assigned to the signed-in employee. */
+  @IsOptional()
+  @IsIn(['1', 'true'])
+  mine?: string;
 }
 
 export class CollectPaymentDto {
@@ -85,6 +127,20 @@ export class CollectPaymentDto {
   @IsString({ each: true })
   @Length(1, 60, { each: true })
   alsoBookingIds?: string[];
+}
+
+/** «إسناد التحصيل»: who is responsible for collecting the journey's remaining; empty clears it. */
+export class AssignCollectorDto {
+  @IsOptional()
+  @IsString()
+  @Length(0, 60)
+  userId?: string | null;
+
+  @IsOptional()
+  @trimmed()
+  @IsString()
+  @MaxLength(200)
+  note?: string;
 }
 
 export class FollowUpNoteDto {

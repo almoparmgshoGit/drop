@@ -276,6 +276,13 @@ export class CreateBusOfficeDto {
   @MaxLength(500)
   notes?: string;
 
+  /** The running account's start: positive when the company owed the office, negative when the office owed the company. */
+  @IsOptional()
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(-10000000)
+  @Max(10000000)
+  openingBalance?: number;
+
   @IsOptional()
   @IsArray()
   @ArrayMaxSize(50)
@@ -362,6 +369,11 @@ export class CreateOfficePaymentDto {
   @IsString()
   @MaxLength(300)
   notes?: string;
+
+  /** Paid on the office's running account (an advance, a lump sum): not checked against one month's remaining. */
+  @IsOptional()
+  @IsBoolean()
+  onAccount?: boolean;
 }
 
 export class VoidOfficePaymentDto {

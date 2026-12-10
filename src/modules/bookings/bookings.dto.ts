@@ -414,6 +414,12 @@ export class AdminBookingsQuery {
   @Matches(/^(currentMonth|\d{4}-\d{2}-\d{2})$/)
   from?: string;
 
+  /** «المسؤول عن التحصيل»: only bookings whose collection is assigned to this employee (إسناد التحصيل). */
+  @IsOptional()
+  @IsString()
+  @MaxLength(60)
+  collectionAssigneeId?: string;
+
   /** The last trip departure day included, YYYY-MM-DD (Riyadh). */
   @IsOptional()
   @Matches(/^\d{4}-\d{2}-\d{2}$/)

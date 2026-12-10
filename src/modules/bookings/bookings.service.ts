@@ -320,8 +320,16 @@ export class BookingsService {
     );
   }
 
+  /** Fixed packages are sold to customers (app and website) only while the settings' appShowFixedPackages is on. */
+  private async assertFixedPackagesForCustomers() {
+    if (!(await this.appSettings.flag('appShowFixedPackages'))) {
+      throw new BadRequestException('باقات الشركة الثابتة غير متاحة للحجز حاليًا، يمكنك تصميم باقتك بنفسك');
+    }
+  }
+
   /** The seats of a trip; with packageId, as that fixed package sells it (its price and group size), otherwise as an ordinary trip. */
   async getSeatMap(userId: string, tripId: string, packageId?: string, pair: { from?: string; to?: string } = {}) {
+    if (packageId) await this.assertFixedPackagesForCustomers();
     const now = new Date();
     const found = await this.prisma.trip.findFirst({
       where: { id: tripId, tripStatus: 'PUBLISHED', channelApp: true, salesClosedAt: null, liveStatus: { in: ['NOT_STARTED', 'ON_ROAD', 'AT_POINT'] } },
@@ -372,6 +380,7 @@ export class BookingsService {
   async holdSeats(userId: string, dto: HoldSeatsDto) {
     const seats = normalizeSeats(dto.seats);
     await this.appSettings.assertBookingsOpen();
+    if (dto.packageId) await this.assertFixedPackagesForCustomers();
     const holdMinutes = await this.appSettings.number('holdMinutes');
     const afterDeparture = await this.appSettings.flag('appBookingAfterDeparture');
     return this.prisma.$transaction(async (tx) => {
@@ -432,6 +441,7 @@ export class BookingsService {
     }
 
     if (dto.packageId && dto.customPackageId) throw new BadRequestException('اختر باقة واحدة');
+    if (dto.packageId) await this.assertFixedPackagesForCustomers();
     const found = await db.trip.findMany({
       where: { id: { in: tripIds } },
       include: {

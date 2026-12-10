@@ -128,6 +128,11 @@ export const FLAG_SETTINGS = {
   /** Once the bus sets off, the app keeps selling from the boarding points ahead of it. Off: the app stops at departure. */
   appBookingAfterDeparture: true,
   /**
+   * The company's fixed packages are offered to customers in the app and on the website. Off by default: customers see only
+   * the package they build (صمم باقتك); the panel, branches and the cashier sell fixed packages either way.
+   */
+  appShowFixedPackages: false,
+  /**
    * The panel and branches (never the app) may book past what the trip's state allows: after it set off (until its account
    * is closed), before its booking opening day, after sales were closed by hand. All off by default: the old rules.
    */

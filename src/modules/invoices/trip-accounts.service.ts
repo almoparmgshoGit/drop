@@ -6,6 +6,7 @@ import { vatInside } from '../../common/utils/invoice.util';
 import { halalas, hotelBookingCost, hotelCostByType, netBookingFigures } from '../../common/utils/payment.util';
 import { riyadhDate, riyadhDayRange, riyadhDaysRange, riyadhMonthRange } from '../../common/utils/time.util';
 import { journeyCodeOf } from '../../common/utils/trip-code.util';
+import { legOwed } from '../../common/utils/journey-money.util';
 import { fillContractRent } from '../../common/utils/contract-rent.util';
 import { CashActor, CashService, readInvoiceFiles, UploadedInvoice } from '../cash/cash.service';
 import { incomeView } from '../cash/crew-money.service';
@@ -41,6 +42,13 @@ const ACCOUNT_SELECT = {
       refundAmount: true,
       payment: { select: { amount: true, walletAmount: true, status: true } },
       collections: { select: { amount: true } },
+      /** إسناد التحصيل: who is charged with collecting what the booking still owes (the trips list's «المتبقي للتحصيل»). */
+      id: true,
+      groupReference: true,
+      collectionAssigneeId: true,
+      marketerApproval: true,
+      collectionAssigneeName: true,
+      collectionAssignee: { select: { name: true } },
       externalRefunded: true,
       cashMovements: { where: { type: 'BOOKING_REFUND' as const }, select: { amount: true } },
       _count: { select: { passengers: { where: { cancelled: false } } } },
@@ -64,10 +72,11 @@ const ACCOUNT_SELECT = {
     },
   },
   accountEntries: { where: { voidedAt: null }, select: { amount: true, chargedTo: true, settlement: true, category: { select: { group: true } } } },
+  // Settled custodies count by what was spent; an open one by the expenses its holder entered so far (قيد التسوية).
   custodies: {
-    where: { status: 'SETTLED' as const },
     select: {
       number: true,
+      status: true,
       purpose: true,
       spentAmount: true,
       recipientName: true,
@@ -75,6 +84,8 @@ const ACCOUNT_SELECT = {
       expenses: { where: { voidedAt: null }, select: { amount: true, category: { select: { group: true } } } },
     },
   },
+  /** Expenses recorded on the expenses page or by a posted payment voucher with this trip named: the trip's own costs. */
+  generalExpenses: { where: { voidedAt: null }, select: { amount: true } },
   /** Income the crew recorded on the bus (extra luggage and the like): revenue from the moment it is recorded, cash or card. */
   incomes: { where: { voidedAt: null }, select: { amount: true } },
 } satisfies Prisma.TripSelect;
@@ -203,15 +214,18 @@ export const RUNNING_EXPENSES_SELECT = {
   tripStatus: true,
   accountEntries: { where: { voidedAt: null }, select: { amount: true, chargedTo: true, settlement: true, category: { select: { group: true } } } },
   custodies: {
-    where: { status: 'SETTLED' as const },
-    select: { spentAmount: true, expenses: { where: { voidedAt: null }, select: { amount: true, category: { select: { group: true } } } } },
+    select: { status: true, spentAmount: true, expenses: { where: { voidedAt: null }, select: { amount: true, category: { select: { group: true } } } } },
   },
+  generalExpenses: { where: { voidedAt: null }, select: { amount: true } },
 } satisfies Prisma.TripSelect;
 
 /**
- * A trip's own spending in halalas beyond the bus rent and the hotel bills, as its account counts it: the lines entered on
- * it (those inside the rent or a prepaid hotel bill left out) and its settled custodies, by column. hotelExtras are lines
- * posted to a hotel (a fine, an extra); enteredIncome is the income lines entered on the account.
+ * A trip's own spending in halalas beyond the bus rent and the hotel bills, as its account and its inventory (جرد الرحلة)
+ * count it: the lines entered on it (those inside the rent or a prepaid hotel bill left out), its custodies (a settled one by
+ * what was spent, an open one by the expenses entered on it so far, «قيد التسوية»), and the general expenses recorded with
+ * this trip named (the expenses page, posted payment vouchers), by column. Every expense sits in exactly one of these
+ * sources, so nothing counts twice. hotelExtras are lines posted to a hotel (a fine, an extra); enteredIncome is the income
+ * lines entered on the account; pendingCustody and general are the parts of the columns from open custodies and general expenses.
  */
 export function runningExpenses(trip: Prisma.TripGetPayload<{ select: typeof RUNNING_EXPENSES_SELECT }>) {
   const live = trip.tripStatus !== TripStatus.CANCELLED;
@@ -220,24 +234,32 @@ export function runningExpenses(trip: Prisma.TripGetPayload<{ select: typeof RUN
     counted.filter((entry) => entry.chargedTo === 'OFFICE' && entry.category.group === group).reduce((sum, entry) => sum + halalas(entry.amount), 0);
   const hotelExtras = counted.filter((entry) => entry.chargedTo === 'HOTEL' && entry.category.group !== 'INCOME').reduce((sum, entry) => sum + halalas(entry.amount), 0);
   // A settled custody spreads over the columns of its expenses; whatever was settled without a line stays under other.
+  // An open custody counts only the expenses entered on it: what it will finally spend is known at its settlement.
   const fromCustody = { DRIVER: 0, ADMIN: 0, OTHER: 0 };
+  let pendingCustody = 0;
   for (const row of trip.custodies) {
+    const settled = row.status === 'SETTLED';
     let unlisted = halalas(row.spentAmount ?? 0);
     for (const expense of row.expenses) {
       const amount = halalas(expense.amount);
       unlisted -= amount;
+      if (!settled) pendingCustody += amount;
       const group = expense.category.group;
       if (group === 'DRIVER' || group === 'ADMIN') fromCustody[group] += amount;
       else fromCustody.OTHER += amount;
     }
-    fromCustody.OTHER += Math.max(0, unlisted);
+    if (settled) fromCustody.OTHER += Math.max(0, unlisted);
   }
+  // A general expense named on the trip has no driver/admin column of its own: it sits under other.
+  const general = trip.generalExpenses.reduce((sum, row) => sum + halalas(row.amount), 0);
   return {
     driver: entered('DRIVER') + fromCustody.DRIVER,
     admin: entered('ADMIN') + fromCustody.ADMIN,
-    other: entered('OTHER') + fromCustody.OTHER,
+    other: entered('OTHER') + fromCustody.OTHER + general,
     hotelExtras,
     enteredIncome: entered('INCOME'),
+    pendingCustody,
+    general,
   };
 }
 
@@ -297,10 +319,33 @@ function journeyFigures(legs: AccountTrip[]): Figures {
   };
 }
 
+/**
+ * What each assigned employee still has to collect on these legs (إسناد التحصيل), largest first. Grouped by the employee's
+ * account, and a journey of several records on these legs counts as one booking.
+ */
+function assignedRemaining(legs: AccountTrip[]) {
+  const byUser = new Map<string, { name: string; journeys: Set<string>; remaining: number }>();
+  for (const leg of legs) {
+    for (const booking of leg.bookings) {
+      if (!booking.collectionAssigneeId) continue;
+      // Counted as the collection list counts it: live unpaid records only, no cancellation review, no marketer booking awaiting approval.
+      const owed = booking.marketerApproval === 'PENDING' ? 0 : legOwed(booking);
+      if (owed <= 0) continue;
+      const row = byUser.get(booking.collectionAssigneeId) ?? { name: booking.collectionAssignee?.name ?? booking.collectionAssigneeName ?? 'موظف', journeys: new Set<string>(), remaining: 0 };
+      row.journeys.add(booking.groupReference ?? booking.id);
+      row.remaining += owed;
+      byUser.set(booking.collectionAssigneeId, row);
+    }
+  }
+  return [...byUser.values()]
+    .sort((x, y) => y.remaining - x.remaining)
+    .map((row) => ({ name: row.name, bookings: row.journeys.size, remaining: sar(row.remaining) }));
+}
+
 /** A way back counts once it ran or sold; one cancelled with nothing on it is left out of the journey. */
 function legsOf(trip: AccountTrip & { reverseTrip: AccountTrip | null }) {
   const back = trip.reverseTrip;
-  const counts = back && (back.tripStatus !== 'CANCELLED' || back.bookings.length > 0 || back.accountEntries.length > 0 || back.custodies.length > 0 || back.incomes.length > 0);
+  const counts = back && (back.tripStatus !== 'CANCELLED' || back.bookings.length > 0 || back.accountEntries.length > 0 || back.custodies.length > 0 || back.generalExpenses.length > 0 || back.incomes.length > 0);
   return counts ? [trip, back] : [trip];
 }
 
@@ -329,6 +374,7 @@ const ON_ACCOUNTS_PAGE: Prisma.TripWhereInput = {
     { tripStatus: { in: ['PUBLISHED', 'COMPLETED'] } },
     { tripStatus: 'CANCELLED', accountEntries: { some: { voidedAt: null } } },
     { tripStatus: 'CANCELLED', custodies: { some: { status: 'SETTLED' } } },
+    { tripStatus: 'CANCELLED', generalExpenses: { some: { voidedAt: null } } },
     { tripStatus: 'CANCELLED', reverseTrip: { tripStatus: { in: ['PUBLISHED', 'COMPLETED'] } } },
   ],
 };
@@ -482,7 +528,8 @@ export class TripAccountsService {
     });
     const profitOf = (figures: Figures) => {
       const paid = figures.collected + figures.otherIncome;
-      return { collected: sar(figures.collected), expenses: sar(figures.expenses), profit: sar(paid - figures.expenses) };
+      // remaining: what its bookings still owe (المتبقي للتحصيل), for the trips list's optional column.
+      return { collected: sar(figures.collected), remaining: sar(figures.remaining), expenses: sar(figures.expenses), profit: sar(paid - figures.expenses) };
     };
     const collectors = await this.collectorsByTrip(trips.flatMap((trip) => legsOf(trip).map((leg) => leg.id)));
     // The journey's profit sits on its way there; the way back shows its own share and which journey it belongs to.
@@ -494,11 +541,12 @@ export class TripAccountsService {
           journeyCode: journeyCodeOf(trip),
           isJourney: legs.length > 1,
           collectors: mergeCollectors(legs.flatMap((leg) => collectors.get(leg.id) ?? [])),
+          assigned: assignedRemaining(legs),
         };
         const back = legs[1];
         return [
           [trip.id, journey],
-          ...(back ? [[back.id, { ...profitOf(accountFigures(back)), journeyCode: journeyCodeOf(trip), partOfTripId: trip.id, collectors: collectors.get(back.id) ?? [] }]] : []),
+          ...(back ? [[back.id, { ...profitOf(accountFigures(back)), journeyCode: journeyCodeOf(trip), partOfTripId: trip.id, collectors: collectors.get(back.id) ?? [], assigned: assignedRemaining([back]) }]] : []),
         ];
       }),
     );
@@ -582,7 +630,7 @@ export class TripAccountsService {
         include: { category: { select: { name: true, group: true } }, attachments: { select: { id: true, fileName: true, size: true }, orderBy: { createdAt: 'asc' } } },
       }),
       this.ledger.vatRate(this.prisma),
-      // Recorded on the expenses page with this trip named: shown here for reference, they stay general expenses outside the profit.
+      // Recorded on the expenses page (or by a posted payment voucher) with this trip named: the trip's own costs, inside its «أخرى» and its profit.
       this.prisma.generalExpense.findMany({
         where: { tripId: id, voidedAt: null },
         orderBy: [{ spentOn: 'desc' }, { number: 'desc' }],
@@ -651,7 +699,9 @@ export class TripAccountsService {
         amount: Number(row.amount),
         spentOn: row.spentOn.toISOString().slice(0, 10),
       })),
-      custodies: trip.custodies.map((row) => ({ number: row.number, purpose: row.purpose, recipientName: row.recipientName, settledAt: row.settledAt, spent: Number(row.spentAmount ?? 0) })),
+      custodies: trip.custodies
+        .filter((row) => row.status === 'SETTLED')
+        .map((row) => ({ number: row.number, purpose: row.purpose, recipientName: row.recipientName, settledAt: row.settledAt, spent: Number(row.spentAmount ?? 0) })),
       crewIncomes: crewIncomes.map(incomeView),
       entries: entries.map((entry) => ({
         id: entry.id,
@@ -886,6 +936,17 @@ export class TripAccountsService {
     }
     if (rows.length) await tx.tripProfitPosting.createMany({ data: rows });
     return { kind, net: sar(rows.reduce((sum, row) => sum + halalas(row.net as number), 0)), columns: rows.length };
+  }
+
+  /**
+   * A general expense named on a trip (the expenses page, a posted payment voucher) is one of its costs, so recording or voiding
+   * one after the journey's account was closed posts the difference to the branches, as a rent change after closing does.
+   * Run inside the transaction that records or voids it.
+   */
+  async repostIfClosed(tx: Prisma.TransactionClient, tripId: string, actor: { name?: string | null }) {
+    const trip = await tx.trip.findUnique({ where: { id: tripId }, select: { id: true, financeClosedAt: true, reverseOf: { select: { id: true, financeClosedAt: true } } } });
+    const outbound = trip?.reverseOf ?? trip;
+    if (outbound?.financeClosedAt) await this.postProfit(tx, outbound.id, { at: new Date(), byName: actor.name ?? null });
   }
 
   /**

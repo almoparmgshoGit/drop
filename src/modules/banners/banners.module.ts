@@ -6,6 +6,7 @@ import { ArrayMaxSize, IsArray, IsBoolean, IsDateString, IsEnum, IsIn, IsInt, Is
 import { BannerReward, BannerTarget, HomeBanner, Prisma } from '@prisma/client';
 import { PrismaService } from '../../common/services/prisma.service';
 import { BannerRewardsService } from '../../common/services/banner-rewards.service';
+import { AppSettingsService } from '../../common/services/app-settings.service';
 import { RequirePermission, SkipAudit } from '../../common/decorators/auth.decorators';
 import { AudienceFiltersDto } from '../messaging/campaigns.dto';
 import { aggregateAudience, assertAudienceFilters, AudienceFilters, audienceWhere } from '../messaging/audience.util';
@@ -90,6 +91,7 @@ class BannersService {
     private prisma: PrismaService,
     private rewards: BannerRewardsService,
     private campaigns: CampaignsService,
+    private appSettings: AppSettingsService,
   ) {}
 
   async getAll() {
@@ -189,6 +191,8 @@ class BannersService {
       return trip && trip.tripStatus === 'PUBLISHED' && trip.departureTime > now ? { trip, packageIds: [] as string[] } : null;
     }
     if (banner.target === 'PACKAGE' || banner.target === 'PACKAGES') {
+      // Fixed packages hidden from customers in the settings: the banner leading to them is held back too.
+      if (!(await this.appSettings.flag('appShowFixedPackages'))) return null;
       const packages = await this.prisma.package.findMany({ where: { id: { in: banner.packageIds }, status: 'PUBLISHED' }, select: { id: true } });
       return packages.length ? { trip: null, packageIds: packages.map((row) => row.id) } : null;
     }

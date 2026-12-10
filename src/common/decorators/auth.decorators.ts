@@ -10,3 +10,6 @@ export const Public = () => SetMetadata(IS_PUBLIC_KEY, true);
 export const SkipAudit = () => SetMetadata(SKIP_AUDIT_KEY, true);
 /** Holding any one of the listed permissions opens the route. */
 export const RequirePermission = (...permissions: Permission[]) => SetMetadata(PERMISSIONS_KEY, permissions);
+export const EXPORT_PERMISSION_KEY = 'requiresExport';
+/** On top of the route's own permission: files of reports and statements leave the system only with the export permission. */
+export const RequireExportPermission = () => SetMetadata(EXPORT_PERMISSION_KEY, true);

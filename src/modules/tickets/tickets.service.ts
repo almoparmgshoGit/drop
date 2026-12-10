@@ -138,6 +138,8 @@ const RIDE_STATE_SELECT = {
   compensation: { select: { id: true } },
   payment: { select: { amount: true, walletAmount: true, status: true } },
   collections: { select: { amount: true } },
+  /** إسناد التحصيل: the office employee charged with collecting the balance, shown beside an owing booking. */
+  collectionAssigneeName: true,
 } satisfies Prisma.BookingSelect;
 
 /**
@@ -149,7 +151,7 @@ function rideHold(booking: Prisma.BookingGetPayload<{ select: typeof RIDE_STATE_
   if (booking.status === 'PENDING_CANCELLATION_REVIEW') return { hold: 'CANCELLATION_PENDING' as const, remaining: 0 };
   // The whole booking's balance (its return and stay too) when known: a booking is owed and collected as one total.
   const remaining = journeyOwed ?? paymentFigures(booking.payment, booking.collections).remaining;
-  if (booking.status === 'PENDING' || remaining > 0) return { hold: 'NOT_PAID' as const, remaining: remaining / 100 };
+  if (booking.status === 'PENDING' || remaining > 0) return { hold: 'NOT_PAID' as const, remaining: remaining / 100, collectionAssignee: booking.collectionAssigneeName ?? null };
   return { hold: null, remaining: 0 };
 }
 

@@ -35,6 +35,16 @@ describe('Packages shown to customers', () => {
     await prisma.trip.deleteMany();
     await prisma.package.deleteMany();
     admin = await loginStaff(app, (await createStaff(prisma, 'ADMIN')).phone);
+    // Fixed packages are hidden from customers by default (appShowFixedPackages); these tests sell them in the app.
+    await prisma.setting.upsert({ where: { key: 'appShowFixedPackages' }, create: { key: 'appShowFixedPackages', value: 'true' }, update: { value: 'true' } });
+  });
+
+  it('offers no fixed package to customers while the settings hide them', async () => {
+    const pkg = await makePackage();
+    await makeTrip(pkg.id, 5);
+    await prisma.setting.update({ where: { key: 'appShowFixedPackages' }, data: { value: 'false' } });
+    expect(await search()).toEqual([]);
+    await request(http()).get(`${API}/packages/${pkg.id}`).expect(404);
   });
 
   it('hides a package with no trip assigned', async () => {

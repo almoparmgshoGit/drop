@@ -23,6 +23,8 @@ describe('Package group prices and crew on the same day', () => {
     ({ app, prisma } = await createTestApp());
     await resetDatabase(prisma);
     admin = await loginStaff(app, (await createStaff(prisma, 'ADMIN')).phone);
+    // Fixed packages are hidden from customers by default (appShowFixedPackages); these tests sell them in the app.
+    await prisma.setting.upsert({ where: { key: 'appShowFixedPackages' }, create: { key: 'appShowFixedPackages', value: 'true' }, update: { value: 'true' } });
     customer = await loginPassenger(app);
   });
 

@@ -5,6 +5,7 @@ import { formatRiyadhTime, riyadhDate, riyadhDayRange } from '../../common/utils
 import { seatPricing } from '../../common/utils/dynamic-pricing.util';
 import { assertTripFitsPackage, packageWindowProblem } from '../../common/utils/package-window.util';
 import { RoomAllocationService } from '../../common/services/room-allocation.service';
+import { AppSettingsService } from '../../common/services/app-settings.service';
 import { normalizeRepeat, repeatHitsDay, type PackageRepeatRule } from '../../common/utils/package-repeat.util';
 import { PACKAGE_MAX_PERSONS, PackagePrices, packagePriceTiers, soldAs } from '../../common/utils/package-price.util';
 import { appTripWhere, bookingTypeWhere, PUBLIC_TRIP_INCLUDE, toPublicTrip } from '../trips/trips.service';
@@ -141,7 +142,13 @@ export class PackagesService {
   constructor(
     private prisma: PrismaService,
     private rooms: RoomAllocationService,
+    private appSettings: AppSettingsService,
   ) {}
+
+  /** Whether customers (app and website) are offered the company's fixed packages; the panel and branches sell them either way. */
+  private fixedPackagesForCustomers() {
+    return this.appSettings.flag('appShowFixedPackages');
+  }
 
   /** Packages the customer builds on the searched route: no trips of their own, so they show whenever they are published and in date. */
   async getCustomPackages(search: PackageSearchQuery = {}) {
@@ -325,6 +332,8 @@ export class PackagesService {
   }
 
   async getPublishedPackages(search: PackageSearchQuery = {}) {
+    // Switched off in the settings, customers are offered only the package they build (صمم باقتك).
+    if (!(await this.fixedPackagesForCustomers())) return [];
     const packages = await this.prisma.package.findMany({
       ...publicPackageArgs(appTripWhere(search)),
       orderBy: { createdAt: 'desc' },
@@ -334,6 +343,7 @@ export class PackagesService {
 
   /** The next day this route has a package trip with seats, for when the chosen day has none. */
   async getNextAvailableDate(search: Pick<PackageSearchQuery, 'origin' | 'destination'> & { after?: string }) {
+    if (!(await this.fixedPackagesForCustomers())) return { departureTime: null };
     const where = appTripWhere({ origin: search.origin, destination: search.destination });
     const after = search.after ? riyadhDayRange(search.after)?.end : undefined;
     const trip = await this.prisma.trip.findFirst({
@@ -350,6 +360,7 @@ export class PackagesService {
   }
 
   async getPublishedPackageById(id: string) {
+    if (!(await this.fixedPackagesForCustomers())) throw new NotFoundException('Package not found');
     const args = publicPackageArgs(appTripWhere({}));
     const pkg = await this.prisma.package.findFirst({ ...args, where: { ...args.where, id } });
     if (!pkg) throw new NotFoundException('Package not found');
@@ -389,7 +400,7 @@ export class PackagesService {
       },
       orderBy: { createdAt: 'desc' },
     });
-    const now = new Date();
+    const [now, shownToCustomers] = [new Date(), await this.fixedPackagesForCustomers()];
     return packages.map(({ _count, departures, ...pkg }) => {
       // Each departure as the page has always read it: the outbound, with the trip back this package set for it.
       const trips = departures.map(({ trip: { packageDepartures, ...trip }, returnTrip }) => ({
@@ -402,7 +413,12 @@ export class PackagesService {
         trips,
         // Bookings sold as the package: a built package's or a fixed package's.
         _count: { bookings: _count.bookings + _count.fixedBookings },
-        appProblem: pkg.kind === 'FIXED' ? fixedPackageAppProblem({ ...pkg, trips }, now) : null,
+        appProblem:
+          pkg.kind !== 'FIXED'
+            ? null
+            : shownToCustomers
+              ? fixedPackageAppProblem({ ...pkg, trips }, now)
+              : 'الباقات الثابتة مخفية عن العملاء: فعّل «إظهار الباقات الثابتة للعملاء في التطبيق والموقع» من الإعدادات، ويبقى بيعها من اللوحة والفروع',
       };
     });
   }

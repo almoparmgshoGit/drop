@@ -102,6 +102,12 @@ export class VoucherFormDto {
   @Matches(MONTH, { message: 'شهر الكشف غير صحيح' })
   statementMonth?: string;
 
+  /** A payment to a bus office on its running account (an advance, a lump sum) rather than against one month's statement. */
+  @IsOptional()
+  @multipartBoolean()
+  @IsBoolean()
+  onAccount?: boolean;
+
   /** A payment voucher kept to finish later (حفظ كمسودة). */
   @IsOptional()
   @multipartBoolean()

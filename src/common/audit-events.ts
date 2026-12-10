@@ -121,6 +121,7 @@ export const AUDIT_EVENTS: Record<string, Event> = {
 
   'POST /collections/bookings/:id': on('collections', 'تسجيل دفعة تحصيل على حجز'),
   'PATCH /collections/bookings/:id/note': on('collections', 'تعديل ملاحظة المتابعة على حجز'),
+  'POST /collections/bookings/:id/assign': on('collections', 'إسناد تحصيل حجز لموظف أو تغييره أو إلغاؤه'),
 
   'POST /hotels': on('hotels', 'إضافة فندق'),
   'PATCH /hotels/:id': on('hotels', 'تعديل فندق'),
@@ -394,6 +395,7 @@ export const SETTING_LABELS: Record<string, string> = {
   waitlistOfferMinutes: 'مهلة المقاعد المعروضة من قائمة الانتظار',
   waitlistEnabled: 'قائمة الانتظار في التطبيق',
   appBookingAfterDeparture: 'الحجز من التطبيق بعد انطلاق الرحلة',
+  appShowFixedPackages: 'إظهار الباقات الثابتة للعملاء في التطبيق والموقع',
   panelBookingAfterDeparture: 'الحجز من اللوحة بعد انطلاق الرحلة',
   panelBookingBeforeOpening: 'الحجز من اللوحة قبل موعد فتح الحجز',
   panelBookingAfterSalesClosed: 'الحجز من اللوحة بعد إغلاق الحجز',
