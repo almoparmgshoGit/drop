@@ -1,6 +1,6 @@
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { Prisma } from '@prisma/client';
+import { BookingKind, Prisma } from '@prisma/client';
 import { PrismaService } from '../../common/services/prisma.service';
 import { BookingEventsService } from '../../common/services/booking-events.service';
 import { lockBookingWithTrip } from '../../common/services/booking-cancellation.service';
@@ -31,6 +31,8 @@ const EDIT_TX_OPTIONS = { maxWait: 10_000, timeout: 30_000 };
 const EXPORT_LIMIT = 5000;
 const SEARCH_LIMIT = 100;
 const PAID_STATUSES = ['COMPLETED', 'SIMULATED'];
+/** Kinds whose booking rides there and back: saved from the panel as an outbound record and a way-back record. */
+const ROUND_KINDS: BookingKind[] = ['TRANSPORT_ROUND', 'PACKAGE_ROUND_STAY', 'PACKAGE_ROUND_NO_STAY'];
 
 // Signed tokens are what a passenger scans to board, so they never leave through the panel endpoints.
 const TICKET_SELECT = {
@@ -217,7 +219,10 @@ export class BookingsAdminService {
     const page = query.page ?? 1;
     const limit = query.limit ?? 50;
     const scope = await this.branchScope(actor, query.branchId);
-    const where = { ...this.buildWhere(query), ...scope };
+    // A round trip saved as two records is one booking on the list (client rule 2026-12-10): the way back's record joins
+    // its outbound's row. A trip's own list (filtered by trip) still shows every record riding that trip.
+    const oneRowPerBooking: Prisma.BookingWhereInput = query.tripId ? {} : { NOT: { leg: 'RETURN', groupReference: { not: null }, kind: { in: ROUND_KINDS } } };
+    const where = { AND: [{ ...this.buildWhere(query), ...scope }, oneRowPerBooking] };
     const [items, total, pendingPayment, cancellationRequests] = await Promise.all([
       this.prisma.booking.findMany({
         where,
@@ -244,9 +249,49 @@ export class BookingsAdminService {
       if (!row.groupReference) continue;
       tripsOfGroup.set(row.groupReference, (tripsOfGroup.get(row.groupReference) ?? new Set()).add(row.tripId));
     }
+    // The way-back records of the round trips on this page, merged into their outbound's row: one number line, one
+    // amount, one payment state.
+    const roundGroups = query.tripId ? [] : [...new Set(items.filter((item) => item.groupReference && item.kind && ROUND_KINDS.includes(item.kind)).map((item) => item.groupReference as string))];
+    const backLegs = roundGroups.length
+      ? await this.prisma.booking.findMany({
+          where: { groupReference: { in: roundGroups }, leg: 'RETURN' },
+          select: {
+            id: true,
+            groupReference: true,
+            bookingReference: true,
+            status: true,
+            totalPrice: true,
+            walletAmount: true,
+            trip: { select: { tripCode: true, departureTime: true } },
+            payment: { select: { amount: true, walletAmount: true, status: true, method: true } },
+            collections: { select: { amount: true, createdByName: true } },
+          },
+        })
+      : [];
+    const backOf = new Map(backLegs.map((row) => [row.groupReference as string, row]));
+    const merged = (item: (typeof items)[number]) => {
+      const back = item.groupReference ? backOf.get(item.groupReference) : undefined;
+      if (!back || back.id === item.id) return item;
+      const add = (a: Prisma.Decimal | number | null | undefined, b: Prisma.Decimal | number | null | undefined) => toSar(toHalalas(a ?? 0) + toHalalas(b ?? 0));
+      const bothPaid = PAID_STATUSES.includes(item.payment?.status ?? '') && (back.status === 'CANCELLED' || PAID_STATUSES.includes(back.payment?.status ?? ''));
+      return {
+        ...item,
+        totalPrice: back.status === 'CANCELLED' ? item.totalPrice : add(item.totalPrice, back.totalPrice),
+        walletAmount: add(item.walletAmount, back.walletAmount),
+        collections: [...(item.collections ?? []), ...back.collections],
+        payment: item.payment && {
+          ...item.payment,
+          amount: add(item.payment.amount, back.payment?.amount),
+          walletAmount: add(item.payment.walletAmount, back.payment?.walletAmount),
+          status: bothPaid ? item.payment.status : item.payment.status === 'PENDING' || PAID_STATUSES.includes(item.payment.status) ? 'PENDING' : item.payment.status,
+        },
+        /** The way back of this booking, shown in the same row. */
+        returnLeg: { id: back.id, bookingReference: back.bookingReference, tripCode: back.trip.tripCode, departureTime: back.trip.departureTime, status: back.status },
+      };
+    };
     return {
       items: items.map((item) => ({
-        ...withRoute(item),
+        ...withRoute(merged(item)),
         goOnly: goOnly.has(item.id),
         roundJourney: !!item.groupReference && (tripsOfGroup.get(item.groupReference)?.size ?? 0) > 1,
       })),
@@ -446,8 +491,36 @@ export class BookingsAdminService {
     const cancelReviewer = booking.cancelReviewedById ? await this.prisma.user.findUnique({ where: { id: booking.cancelReviewedById }, select: { name: true } }) : null;
     // The marketer and employee who brought it, its commission and the net after it (the customer's price never carries it).
     const marketerInfo = booking.marketerId ? await bookingMarketerInfo(this.prisma, booking.id) : null;
+    // A booking saved as several records (outbound and return) is one booking: its page shows all of them and their total.
+    const records = booking.groupReference
+      ? await this.prisma.booking.findMany({
+          where: { groupReference: booking.groupReference },
+          select: {
+            id: true,
+            bookingReference: true,
+            leg: true,
+            status: true,
+            totalPrice: true,
+            trip: { select: { tripCode: true, origin: true, destination: true, departureTime: true } },
+            payment: { select: { amount: true, walletAmount: true, status: true } },
+            collections: { select: { amount: true } },
+          },
+        })
+      : [];
+    const live = records.filter((row) => row.status !== 'CANCELLED');
+    const journey =
+      records.length > 1
+        ? {
+            legs: [...records]
+              .sort((a, b) => a.trip.departureTime.getTime() - b.trip.departureTime.getTime())
+              .map((row) => ({ id: row.id, bookingReference: row.bookingReference, leg: row.leg, status: row.status, tripCode: row.trip.tripCode, origin: row.trip.origin, destination: row.trip.destination, departureTime: row.trip.departureTime, total: Number(row.totalPrice) })),
+            total: toSar(live.reduce((sum, row) => sum + toHalalas(row.totalPrice), 0)),
+            remaining: toSar(live.reduce((sum, row) => sum + paymentFigures(row.payment, row.collections).remaining, 0)),
+          }
+        : null;
     return {
       ...withRoute(booking),
+      journey: journey && { ...journey, paid: toSar(toHalalas(journey.total) - toHalalas(journey.remaining)) },
       marketerInfo,
       cancelReviewerName: cancelReviewer?.name ?? null,
       invoiceNumber: booking.invoice ? invoiceNumber(booking.invoice.tripCode, booking.invoice.number) : null,
