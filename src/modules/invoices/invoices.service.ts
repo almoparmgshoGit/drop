@@ -487,7 +487,21 @@ export class InvoicesService {
     const vat = Number(invoice.vat);
     const roomType = passengers.find((p) => p.hotelRoom)?.hotelRoom?.type ?? booking.roomChoice;
 
+    // Every record of this booking (outbound, return, package legs), earliest first, so a print is always of the whole
+    // booking whichever record it was opened from (client rule 2026-12-10: never one leg alone).
+    const journeyBookingIds = booking.groupReference
+      ? (
+          await this.prisma.booking.findMany({
+            where: { groupReference: booking.groupReference, invoice: { isNot: null } },
+            select: { id: true, trip: { select: { departureTime: true } } },
+          })
+        )
+          .sort((a, b) => a.trip.departureTime.getTime() - b.trip.departureTime.getTime())
+          .map((row) => row.id)
+      : [bookingId];
+
     return {
+      journeyBookingIds: journeyBookingIds.includes(bookingId) ? journeyBookingIds : [bookingId],
       number: invoiceNumber(invoice.tripCode, invoice.number),
       reference: booking.bookingReference,
       issuedAt: invoice.issuedAt,
