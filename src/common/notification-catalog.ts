@@ -323,6 +323,32 @@ export const NOTIFICATION_CATALOG = {
       ur: { title: 'منسوخی کی درخواست قبول نہیں ہو سکی', body: 'بکنگ {{bookingReference}} کی منسوخی کی درخواست قبول نہیں ہو سکی، اور آپ کی بکنگ بدستور کنفرم ہے۔ {{reviewNote}}' },
     },
   },
+  BOOKING_EDIT_REQUEST_DONE: {
+    audience: 'PASSENGER',
+    group: 'الحجوزات',
+    label: 'تنفيذ طلب تعديل الحجز',
+    trigger: 'عند تنفيذ الموظف طلب تعديل الحجز المرسل من الموقع',
+    title: 'تم تعديل حجزك',
+    body: 'تم تنفيذ طلب تعديل الحجز {{bookingReference}}، وتجد الحجز المعدّل في حجوزاتك. {{reviewNote}}',
+    variables: [...BOOKING, 'reviewNote'],
+    translations: {
+      en: { title: 'Your booking was changed', body: 'Your request to change booking {{bookingReference}} has been completed; find the updated booking in your bookings. {{reviewNote}}' },
+      ur: { title: 'آپ کی بکنگ تبدیل ہو گئی', body: 'بکنگ {{bookingReference}} میں تبدیلی کی درخواست مکمل ہو گئی، تبدیل شدہ بکنگ آپ کی بکنگز میں موجود ہے۔ {{reviewNote}}' },
+    },
+  },
+  BOOKING_EDIT_REQUEST_REJECTED: {
+    audience: 'PASSENGER',
+    group: 'الحجوزات',
+    label: 'رفض طلب تعديل الحجز',
+    trigger: 'عند رفض الموظف طلب تعديل الحجز المرسل من الموقع',
+    title: 'تعذر تعديل حجزك',
+    body: 'تعذر تنفيذ طلب تعديل الحجز {{bookingReference}}، وحجزك باقٍ كما هو. {{reviewNote}}',
+    variables: [...BOOKING, 'reviewNote'],
+    translations: {
+      en: { title: 'Booking change not possible', body: 'We could not complete your request to change booking {{bookingReference}}; your booking stays as it was. {{reviewNote}}' },
+      ur: { title: 'بکنگ میں تبدیلی ممکن نہیں', body: 'بکنگ {{bookingReference}} میں تبدیلی کی درخواست مکمل نہیں ہو سکی، آپ کی بکنگ پہلے جیسی ہے۔ {{reviewNote}}' },
+    },
+  },
   BOOKING_CANCELLED: {
     audience: 'PASSENGER',
     group: 'الإلغاء والاسترداد',
@@ -1015,6 +1041,32 @@ export const NOTIFICATION_CATALOG = {
     translations: {
       en: { title: 'Cancellation request awaiting review', body: '{{customerName}} requested to cancel booking {{bookingReference}} on trip {{tripCode}}. Reason: {{cancelReason}}.' },
       ur: { title: 'منسوخی کی درخواست جائزے کی منتظر', body: '{{customerName}} نے سفر {{tripCode}} پر بکنگ {{bookingReference}} کی منسوخی کی درخواست کی ہے۔ وجہ: {{cancelReason}}۔' },
+    },
+  },
+  STAFF_BOOKING_EDIT_REQUEST: {
+    audience: 'STAFF',
+    group: 'المكتب',
+    label: 'طلب تعديل حجز من الموقع',
+    trigger: 'عند طلب عميل من الموقع نقل حجزه إلى موعد آخر (لمن يملك طلبات تعديل الحجز)',
+    title: 'طلب تعديل حجز بانتظار التنفيذ',
+    body: 'طلب {{customerName}} من الموقع تعديل الحجز {{bookingReference}} على رحلة {{tripCode}}. تجده في «طلبات تعديل الحجز».',
+    variables: STAFF_BOOKING,
+    translations: {
+      en: { title: 'Booking change request waiting', body: '{{customerName}} asked on the website to change booking {{bookingReference}} on trip {{tripCode}}.' },
+      ur: { title: 'بکنگ میں تبدیلی کی درخواست', body: '{{customerName}} نے ویب سائٹ سے سفر {{tripCode}} پر بکنگ {{bookingReference}} میں تبدیلی کی درخواست کی ہے۔' },
+    },
+  },
+  STAFF_CONTACT_MESSAGE: {
+    audience: 'STAFF',
+    group: 'المحادثات',
+    label: 'رسالة جديدة من «تواصل معنا»',
+    trigger: 'عند إرسال زائر الموقع رسالة من صفحة تواصل معنا (لمن يملك رسائل الموقع)',
+    title: 'رسالة جديدة من الموقع: {{customerName}}',
+    body: 'كتب {{customerName}} ({{customerPhone}}) من صفحة تواصل معنا: {{message}}',
+    variables: ['userName', 'customerName', 'customerPhone', 'message'],
+    translations: {
+      en: { title: 'New website message: {{customerName}}', body: '{{customerName}} ({{customerPhone}}) wrote from the contact page: {{message}}' },
+      ur: { title: 'ویب سائٹ سے نیا پیغام: {{customerName}}', body: '{{customerName}} ({{customerPhone}}) نے رابطہ صفحے سے لکھا: {{message}}' },
     },
   },
   STAFF_REFUND_PENDING: {

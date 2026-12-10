@@ -486,7 +486,7 @@ const TYPE_LABELS: Partial<Record<AuditRecordType, Record<string, string>>> = {
   },
   rank: { permissions: 'الصلاحيات', jobName: 'الوظيفة', tripAllowance: 'بدل الرحلة' },
   jobType: { tripRole: 'الدور في الرحلات' },
-  branch: { code: 'رمز الفرع', workingHours: 'ساعات العمل', managerName: 'مدير الفرع' },
+  branch: { code: 'رمز الفرع', workingHours: 'ساعات العمل', managerName: 'مدير الفرع', lat: 'خط العرض', lng: 'خط الطول', mapUrl: 'رابط الخريطة' },
   cashSession: {
     businessDate: 'يوم العمل',
     openingBalance: 'رصيد الافتتاح',

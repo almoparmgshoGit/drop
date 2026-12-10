@@ -1838,7 +1838,9 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
         const total = new Prisma.Decimal(dto.busRentRoundTotal);
         return { busRentManual: true, busRentRoundTotal: total, busRentalPrice: outboundShare(total) };
       }
-      return { busRentManual: true, busRentRoundTotal: null, busRentalPrice: dto.busRentalPrice == null ? null : new Prisma.Decimal(dto.busRentalPrice) };
+      // An empty box is not a price of its own: the trip goes back to its bus's settings.
+      if (dto.busRentalPrice == null) return { busRentManual: false };
+      return { busRentManual: true, busRentRoundTotal: null, busRentalPrice: new Prisma.Decimal(dto.busRentalPrice) };
     }
     if (dto.busRentalPrice === undefined || dto.busRentalPrice === null) return {};
     if (existing?.busRentalPrice?.equals(dto.busRentalPrice)) return {};

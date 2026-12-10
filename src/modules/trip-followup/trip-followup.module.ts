@@ -1,8 +1,8 @@
-import { Body, Controller, Get, Module, Param, Post, Req } from '@nestjs/common';
+import { Body, Controller, Get, HttpCode, Module, Param, Post, Req } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
 import { Public, RequirePermission, SkipAudit } from '../../common/decorators/auth.decorators';
-import { RateTripDto } from './trip-followup.dto';
+import { RateTripDto, TrackingLookupDto } from './trip-followup.dto';
 import { TripFollowupService } from './trip-followup.service';
 import { TripRemindersService } from './trip-reminders.service';
 
@@ -18,6 +18,16 @@ class TripFollowupController {
   @ApiOperation({ summary: 'The owner\'s public tracking link for the trip behind a booking, to share with family' })
   shareLink(@Req() req, @Param('bookingId') bookingId: string) {
     return this.followup.shareLink(req.user.userId, bookingId);
+  }
+
+  @Public()
+  @Post('public/tracking/lookup')
+  @HttpCode(200)
+  @SkipAudit()
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
+  @ApiOperation({ summary: 'The website\'s tracking by booking number: the reference and the last 4 digits of a phone on it give the public tracking token' })
+  lookup(@Body() dto: TrackingLookupDto) {
+    return this.followup.lookupToken(dto.reference, dto.phoneLast4);
   }
 
   @Public()

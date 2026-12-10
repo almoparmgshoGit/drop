@@ -11,7 +11,8 @@ import { join } from 'path';
  */
 export const CASHIER_UPDATES_PATH = 'cx-0b31ab4b8629543f9d5db084';
 
-const DEV_ORIGINS = ['http://localhost:3000', 'http://localhost:8081'];
+// 3002 is the customer website (durob-web). In production CORS_ORIGINS must list the website's domain too.
+const DEV_ORIGINS = ['http://localhost:3000', 'http://localhost:3002', 'http://localhost:8081'];
 
 export function configureApp(app: INestApplication) {
   const config = app.get(ConfigService);

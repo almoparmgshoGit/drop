@@ -125,7 +125,8 @@ export async function syncTripRent(db: Prisma.TransactionClient, where: Prisma.T
   for (const trip of trips.filter((row) => !row.reverseOfTripId)) {
     let rent = trip.busRentalPrice;
     let total = trip.busRentRoundTotal;
-    if (!trip.busRentManual) {
+    // A rent marked typed but left empty has nothing of its own to keep: it follows the settings like any other.
+    if (!trip.busRentManual || (rent === null && total === null)) {
       const { oneWay, roundTrip } = quote(trip);
       const goesBack = trip.direction === 'ROUND_TRIP' || trip.reverseEnabled || !!trip.reverseTrip;
       total = goesBack && roundTrip ? roundTrip : null;
@@ -133,9 +134,10 @@ export async function syncTripRent(db: Prisma.TransactionClient, where: Prisma.T
     } else if (total) {
       rent = outboundShare(total);
     }
-    outbounds.set(trip.id, { busId: trip.busId, busRentManual: trip.busRentManual, busRentRoundTotal: total });
-    if (same(rent, trip.busRentalPrice) && same(total, trip.busRentRoundTotal)) continue;
-    await db.trip.update({ where: { id: trip.id }, data: { busRentalPrice: rent, busRentRoundTotal: total } });
+    const manual = trip.busRentManual && !(trip.busRentalPrice === null && trip.busRentRoundTotal === null);
+    outbounds.set(trip.id, { busId: trip.busId, busRentManual: manual, busRentRoundTotal: total });
+    if (same(rent, trip.busRentalPrice) && same(total, trip.busRentRoundTotal) && manual === trip.busRentManual) continue;
+    await db.trip.update({ where: { id: trip.id }, data: { busRentalPrice: rent, busRentRoundTotal: total, busRentManual: manual } });
     changed += 1;
   }
   for (const trip of trips.filter((row) => row.reverseOfTripId)) {
@@ -147,8 +149,9 @@ export async function syncTripRent(db: Prisma.TransactionClient, where: Prisma.T
     if (split) {
       rent = returnShare(split);
       manual = false;
-    } else if (!trip.busRentManual) {
+    } else if (!trip.busRentManual || rent === null) {
       rent = quote(trip).oneWay;
+      manual = false;
     }
     if (same(rent, trip.busRentalPrice) && manual === trip.busRentManual && trip.busRentRoundTotal === null) continue;
     await db.trip.update({ where: { id: trip.id }, data: { busRentalPrice: rent, busRentManual: manual, busRentRoundTotal: null } });

@@ -84,6 +84,43 @@ export class TripFollowupService {
   }
 
   /**
+   * The website's «تتبع رحلتك» without signing in: the booking (or group) reference and the last four digits of the
+   * customer's phone or any traveller's on it give the same token the owner's share link carries. A wrong number and a
+   * wrong phone get the same answer, so the form says nothing about which bookings exist.
+   */
+  async lookupToken(reference: string, phoneLast4: string) {
+    const notFound = () => new NotFoundException({ statusCode: 404, error: 'Not Found', message: 'لم نجد حجزاً بهذا الرقم. تحقق من رقم الحجز وآخر 4 أرقام من الجوال.' });
+    const ref = reference.trim();
+    const bookings = await this.prisma.booking.findMany({
+      where: { OR: [{ bookingReference: { equals: ref, mode: 'insensitive' } }, { groupReference: { equals: ref, mode: 'insensitive' } }] },
+      take: 10,
+      select: {
+        id: true,
+        status: true,
+        user: { select: { phone: true } },
+        passengers: { select: { phone: true } },
+        trip: { select: { departureTime: true, arrivalTime: true, estimatedArrivalAt: true } },
+      },
+    });
+    const digits = (phone: string | null | undefined) => (phone ?? '').replace(/\D/g, '');
+    const matching = bookings.filter((booking) => [booking.user.phone, ...booking.passengers.map((p) => p.phone)].some((phone) => digits(phone).length >= 4 && digits(phone).endsWith(phoneLast4)));
+    if (matching.length === 0) throw notFound();
+    const live = matching.filter((booking) => SHAREABLE_STATUSES.includes(booking.status));
+    if (live.length === 0) {
+      if (matching.some((booking) => booking.status === 'CANCELLED')) throw new ConflictException({ statusCode: 409, error: 'Conflict', message: 'الحجز ملغي.' });
+      // Waiting for payment: there is nothing to follow yet.
+      throw notFound();
+    }
+    // In a group, the leg still ahead or under way first (the outbound before the way back), else the latest.
+    const now = Date.now();
+    const byDeparture = [...live].sort((a, b) => a.trip.departureTime.getTime() - b.trip.departureTime.getTime());
+    const chosen = byDeparture.find((booking) => (booking.trip.estimatedArrivalAt ?? booking.trip.arrivalTime).getTime() >= now) ?? byDeparture[byDeparture.length - 1];
+    const token = await ensureTrackingToken(this.prisma, chosen.id);
+    if (!token) throw notFound();
+    return { token };
+  }
+
+  /**
    * What anyone holding the link sees: the trip's route and the bus on the map, and nothing about who is travelling.
    * It stops answering once the trip is over (arrived, or past its arrival plus the usual tracking grace) or cancelled.
    */

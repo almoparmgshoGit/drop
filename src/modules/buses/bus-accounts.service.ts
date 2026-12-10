@@ -4,7 +4,7 @@ import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../common/services/prisma.service';
 import { riyadhDaysRange, riyadhMonth, riyadhMonthRange } from '../../common/utils/time.util';
 import { toHalalas, toSar } from '../bookings/bookings.service';
-import { fillContractRent, routeKey, syncTripRent } from '../../common/utils/contract-rent.util';
+import { fillContractRent, outboundShare, returnShare, routeKey, syncTripRent } from '../../common/utils/contract-rent.util';
 import { CreateBusOfficeDto, CreateOfficePaymentDto, UpdateBusOfficeDto, UpdateTripCostDto } from './buses.dto';
 import { TripAccountsService } from '../invoices/trip-accounts.service';
 
@@ -36,9 +36,18 @@ const fetchMonthTrips = (db: Prisma.TransactionClient, officeId: string, month: 
 const finishedTrip = (): Prisma.TripWhereInput => ({
   OR: [{ tripStatus: 'COMPLETED' }, { tripStatus: 'PUBLISHED', executedAt: { not: null }, arrivalTime: { lt: new Date() } }],
 });
-const fetchTrips = (db: Prisma.TransactionClient, officeId: string, departureTime: { gte: Date; lt: Date }) =>
-  db.trip.findMany({
-    where: { bus: { officeId }, departureTime, ...finishedTrip() },
+/**
+ * A round trip is one bill: its way back is not a line of its own when it rides a bus of the same office, it is added to
+ * its way there's line, in the way there's month. A way back whose way there is another office's (or cancelled) stays alone.
+ */
+const fetchTrips = async (db: Prisma.TransactionClient, officeId: string, departureTime: { gte: Date; lt: Date }) => {
+  const trips = await db.trip.findMany({
+    where: {
+      bus: { officeId },
+      departureTime,
+      ...finishedTrip(),
+      NOT: { reverseOf: { is: { tripStatus: { not: 'CANCELLED' }, bus: { is: { officeId } } } } },
+    },
     orderBy: { departureTime: 'asc' },
     select: {
       id: true,
@@ -51,15 +60,25 @@ const fetchTrips = (db: Prisma.TransactionClient, officeId: string, departureTim
       busCost: true,
       financeClosedAt: true,
       reverseOf: { select: { financeClosedAt: true } },
+      reverseTrip: {
+        select: { id: true, tripCode: true, departureTime: true, tripStatus: true, busRentalPrice: true, busCost: true, bus: { select: { officeId: true, plateNumber: true } } },
+      },
       bus: { select: { id: true, plateNumber: true } },
       drivers: { orderBy: { isPrimary: 'desc' }, select: { user: { select: { name: true, phone: true } } } },
     },
   });
+  return trips.map((trip) => {
+    const back = trip.reverseTrip && trip.reverseTrip.tripStatus !== 'CANCELLED' && trip.reverseTrip.bus?.officeId === officeId ? trip.reverseTrip : null;
+    return { ...trip, back, legs: back ? [trip, back] : [trip] };
+  });
+};
 
-const dueOf = (trip: { busRentalPrice: Prisma.Decimal | null; busCost: { driverExpense: Prisma.Decimal; delegationExpense: Prisma.Decimal } | null }) => {
-  const rental = toHalalas(trip.busRentalPrice ?? 0);
-  const driverExpense = toHalalas(trip.busCost?.driverExpense ?? 0);
-  const delegationExpense = toHalalas(trip.busCost?.delegationExpense ?? 0);
+type LegCost = { busRentalPrice: Prisma.Decimal | null; busCost: { driverExpense: Prisma.Decimal; delegationExpense: Prisma.Decimal } | null };
+
+const dueOf = (legs: LegCost[]) => {
+  const rental = legs.reduce((sum, leg) => sum + toHalalas(leg.busRentalPrice ?? 0), 0);
+  const driverExpense = legs.reduce((sum, leg) => sum + toHalalas(leg.busCost?.driverExpense ?? 0), 0);
+  const delegationExpense = legs.reduce((sum, leg) => sum + toHalalas(leg.busCost?.delegationExpense ?? 0), 0);
   return { rental, driverExpense, delegationExpense, expenses: driverExpense + delegationExpense, due: rental - driverExpense - delegationExpense };
 };
 
@@ -138,7 +157,7 @@ export class BusAccountsService {
     ]);
     const trips = monthTrips.filter((trip) => trip.departureTime >= period.gte && trip.departureTime < period.lt);
     const monthly = months.map((key) => {
-      const due = monthTrips.filter((trip) => riyadhMonth(trip.departureTime) === key).reduce((sum, trip) => sum + dueOf(trip).due, 0);
+      const due = monthTrips.filter((trip) => riyadhMonth(trip.departureTime) === key).reduce((sum, trip) => sum + dueOf(trip.legs).due, 0);
       const paidInMonth = payments.filter((p) => p.month === key && !p.voidedAt).reduce((sum, p) => sum + toHalalas(p.amount), 0);
       return { month: key, due: toSar(due), paid: toSar(paidInMonth), remaining: toSar(due - paidInMonth) };
     });
@@ -146,7 +165,8 @@ export class BusAccountsService {
     const rateOf = new Map(office.rates.map((rate) => [routeKey(rate.origin, rate.destination), Number(rate.price)]));
     const totals = { rental: 0, driverExpense: 0, delegationExpense: 0, expenses: 0, due: 0 };
     const rows = trips.map((trip) => {
-      const amounts = dueOf(trip);
+      const amounts = dueOf(trip.legs);
+      const { back } = trip;
       (Object.keys(totals) as (keyof typeof totals)[]).forEach((key) => { totals[key] += amounts[key]; });
       return {
         tripId: trip.id,
@@ -156,14 +176,17 @@ export class BusAccountsService {
         origin: trip.origin,
         destination: trip.destination,
         busPlate: trip.bus?.plateNumber ?? null,
-        rentalMissing: trip.busRentalPrice === null,
-        suggestedRental: rateOf.get(routeKey(trip.origin, trip.destination)) ?? null,
+        rentalMissing: trip.legs.some((leg) => leg.busRentalPrice === null),
+        // A round trip's line offers the route's price both ways.
+        suggestedRental: rateOf.has(routeKey(trip.origin, trip.destination)) ? rateOf.get(routeKey(trip.origin, trip.destination))! * trip.legs.length : null,
+        /** A round trip billed as one line: its way back, added to this line. */
+        returnTrip: back ? { tripId: back.id, tripCode: back.tripCode, departureTime: back.departureTime, busPlate: back.bus?.plateNumber ?? null } : null,
         rental: toSar(amounts.rental),
         driverExpense: toSar(amounts.driverExpense),
         delegationExpense: toSar(amounts.delegationExpense),
         expenses: toSar(amounts.expenses),
         due: toSar(amounts.due),
-        notes: trip.busCost?.notes ?? null,
+        notes: [trip.busCost?.notes, back?.busCost?.notes].filter(Boolean).join(' · ') || null,
         // The trip's account was closed: its rent changes only by the owner, posting the difference to the branches.
         financeClosed: !!(trip.financeClosedAt || trip.reverseOf?.financeClosedAt),
       };
@@ -199,11 +222,15 @@ export class BusAccountsService {
    * once. Once the trip's account is closed only the owner changes the rent, and the difference in profit is posted to the
    * branches as an adjustment, the same as closing again after a reopen.
    */
-  async updateTripCost(actor: { name?: string | null; permissions?: string[] }, tripId: string, { busRentalPrice, ...cost }: UpdateTripCostDto) {
+  async updateTripCost(actor: { name?: string | null; permissions?: string[] }, tripId: string, { busRentalPrice, wholeJourney, ...cost }: UpdateTripCostDto) {
     const trip = await this.prisma.trip.findUnique({ where: { id: tripId }, select: { tripStatus: true, bus: { select: { officeId: true } } } });
     if (!trip) throw new NotFoundException('Trip not found');
     if (!trip.bus?.officeId) throw new ConflictException('باص هذه الرحلة لا يتبع مكتب باصات');
     if (trip.tripStatus === 'CANCELLED') throw new ConflictException('هذه الرحلة ملغاة');
+
+    // A round trip's line: the rent typed is the whole journey's, shared between the legs as one bill.
+    const back = wholeJourney ? await this.prisma.trip.findUnique({ where: { reverseOfTripId: tripId }, select: { id: true, busRentalPrice: true, busCost: { select: { tripId: true } } } }) : null;
+    if (back) return this.updateJourneyCost(actor, tripId, back, busRentalPrice, cost);
 
     await this.prisma.$transaction(async (tx) => {
       if (busRentalPrice !== undefined) {
@@ -231,6 +258,39 @@ export class BusAccountsService {
     return { success: true };
   }
 
+  /**
+   * The rent and expenses of a round trip billed as one line: the rent becomes the journey's round-trip total (the way there
+   * takes half and the way back the rest, as the trip form's «سعر ذهاب وعودة» does), and the expenses sit on the way there.
+   */
+  private async updateJourneyCost(
+    actor: { name?: string | null; permissions?: string[] },
+    tripId: string,
+    back: { id: string; busRentalPrice: Prisma.Decimal | null; busCost: { tripId: string } | null },
+    busRentalPrice: number | undefined,
+    cost: Omit<UpdateTripCostDto, 'busRentalPrice' | 'wholeJourney'>,
+  ) {
+    await this.prisma.$transaction(async (tx) => {
+      if (busRentalPrice !== undefined) {
+        const current = await tx.trip.findUniqueOrThrow({ where: { id: tripId }, select: { busRentalPrice: true, financeClosedAt: true } });
+        const total = new Prisma.Decimal(busRentalPrice);
+        const before = (current.busRentalPrice ?? new Prisma.Decimal(0)).add(back.busRentalPrice ?? 0);
+        const changed = current.busRentalPrice === null || back.busRentalPrice === null || !before.equals(total);
+        const closed = !!current.financeClosedAt;
+        const byOwner = !!actor.permissions?.includes('owner.confirm');
+        if (changed && !(closed && byOwner)) await assertTripAccountOpen(tx, tripId, 'تعديل إيجار الباص');
+        if (changed) {
+          await tx.trip.update({ where: { id: tripId }, data: { busRentalPrice: outboundShare(total), busRentManual: true, busRentRoundTotal: total } });
+          await tx.trip.update({ where: { id: back.id }, data: { busRentalPrice: returnShare(total), busRentManual: false, busRentRoundTotal: null } });
+          if (closed) await this.tripAccounts.postProfit(tx, tripId, { at: new Date(), byName: actor.name ?? null });
+        }
+      }
+      await tx.tripBusCost.upsert({ where: { tripId }, create: { tripId, ...cost }, update: cost });
+      // The line's expenses now sit on the way there alone, so they are not counted twice.
+      if (back.busCost) await tx.tripBusCost.update({ where: { tripId: back.id }, data: { driverExpense: 0, delegationExpense: 0, notes: null } });
+    }, TX_OPTIONS);
+    return { success: true };
+  }
+
   async addPayment(actorId: string, officeId: string, dto: CreateOfficePaymentDto) {
     const paidAt = new Date(`${dto.paidAt}T00:00:00.000Z`);
     if (paidAt.toISOString().slice(0, 10) !== dto.paidAt) throw new BadRequestException('تاريخ السداد غير صحيح');
@@ -244,7 +304,7 @@ export class BusAccountsService {
         fetchMonthTrips(tx, officeId, dto.month),
         tx.busOfficePayment.findMany({ where: { officeId, month: dto.month, voidedAt: null }, select: { amount: true } }),
       ]);
-      const due = trips.reduce((sum, trip) => sum + dueOf(trip).due, 0);
+      const due = trips.reduce((sum, trip) => sum + dueOf(trip.legs).due, 0);
       const paid = active.reduce((sum, p) => sum + toHalalas(p.amount), 0);
       if (toHalalas(dto.amount) > due - paid) {
         throw new ConflictException(`المبلغ يتجاوز المتبقي لهذا الشهر (${toSar(Math.max(0, due - paid))} ر.س)`);

@@ -67,6 +67,7 @@ import { TripFollowupModule } from './modules/trip-followup/trip-followup.module
 import { ClosingsModule } from './modules/closings/closings.module';
 import { BulkModule } from './modules/bulk/bulk.module';
 import { StaysModule } from './modules/stays/stays.module';
+import { WebsiteModule } from './modules/website/website.module';
 
 @Module({
   imports: [
@@ -136,6 +137,7 @@ import { StaysModule } from './modules/stays/stays.module';
     ClosingsModule,
     BulkModule,
     StaysModule,
+    WebsiteModule,
   ],
   providers: [
     { provide: APP_GUARD, useClass: ThrottlerGuard },

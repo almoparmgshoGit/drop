@@ -109,8 +109,8 @@ export const RESET_GROUPS: Group[] = [
   {
     key: 'complaints',
     title: 'الشكاوى والبلاغات',
-    description: 'شكاوى العملاء ورسائلها ومرفقاتها، وشكاوى الفنادق، وبلاغات طاقم الرحلات بتحديثاتها ومرفقاتها.',
-    roots: [{ table: 'CustomerComplaint' }, { table: 'HotelComplaint' }, { table: 'TripReport' }],
+    description: 'شكاوى العملاء ورسائلها ومرفقاتها، وشكاوى الفنادق، وبلاغات طاقم الرحلات بتحديثاتها ومرفقاتها، ورسائل «تواصل معنا» من الموقع.',
+    roots: [{ table: 'CustomerComplaint' }, { table: 'HotelComplaint' }, { table: 'TripReport' }, { table: 'ContactMessage' }],
   },
   {
     key: 'hr',
@@ -188,6 +188,7 @@ const TABLE_LABELS: Record<string, string> = {
   Booking: 'الحجوزات', BookingPassenger: 'ركاب الحجوزات', Ticket: 'التذاكر', Payment: 'المدفوعات', PaymentTransaction: 'عمليات الدفع',
   BookingEvent: 'سجل الحجوزات', BookingCollection: 'التحصيلات', BookingNumberCounter: 'عداد أرقام الحجوزات', Invoice: 'الفواتير',
   CreditNote: 'الإشعارات الدائنة', DebitNote: 'الإشعارات المدينة', ZatcaDocument: 'مستندات الفوترة الإلكترونية', TicketCompensation: 'التعويضات', TripRating: 'تقييمات الرحلات',
+  BookingEditRequest: 'طلبات تعديل الحجز', ContactMessage: 'رسائل الموقع',
   WaitlistEntry: 'قوائم الانتظار', Trip: 'الرحلات', TripImage: 'صور الرحلات', TripService: 'خدمات الرحلات', Seat: 'المقاعد',
   BoardingPoint: 'نقاط الصعود', ItineraryStop: 'محطات المسار', TripDriver: 'سائقو الرحلات', TripSupervisor: 'مشرفو الرحلات',
   TripVisit: 'المزارات', Accommodation: 'السكن', TripBusCost: 'تكاليف الحافلات', TripLocation: 'سجل التتبع', TripStatusUpdate: 'تحديثات الحالة',

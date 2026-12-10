@@ -49,6 +49,31 @@ class BranchDetailsDto {
   @MaxLength(120)
   workingHours?: string | null;
 
+  /** Where the branch is, for the website's map. Empty clears it. */
+  @IsOptional()
+  @Transform(({ value }) => (value === '' ? null : typeof value === 'string' ? Number(value) : value))
+  @ValidateIf((dto) => dto.lat !== null)
+  @IsNumber({}, { message: 'خط العرض غير صحيح' })
+  @Min(-90)
+  @Max(90)
+  lat?: number | null;
+
+  @IsOptional()
+  @Transform(({ value }) => (value === '' ? null : typeof value === 'string' ? Number(value) : value))
+  @ValidateIf((dto) => dto.lng !== null)
+  @IsNumber({}, { message: 'خط الطول غير صحيح' })
+  @Min(-180)
+  @Max(180)
+  lng?: number | null;
+
+  @IsOptional()
+  @blankToNull()
+  @ValidateIf((dto) => dto.mapUrl !== null)
+  @IsString()
+  @MaxLength(500)
+  @Matches(/^https?:\/\//, { message: 'رابط الخريطة يبدأ بـ https://' })
+  mapUrl?: string | null;
+
   @IsOptional()
   @blankToNull()
   @IsString()

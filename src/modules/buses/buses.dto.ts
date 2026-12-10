@@ -329,6 +329,11 @@ export class UpdateTripCostDto {
   @IsString()
   @MaxLength(300)
   notes?: string;
+
+  /** On a round trip's line: busRentalPrice is the whole journey's rent (split between the two legs) and the expenses are the line's. */
+  @IsOptional()
+  @IsBoolean()
+  wholeJourney?: boolean;
 }
 
 export class CreateOfficePaymentDto {

@@ -339,7 +339,9 @@ export class StatementDocsService {
         tripId: r.tripId,
         tripCode: r.tripCode,
         date: r.departureTime,
-        direction: returning.has(r.tripId) ? 'RETURN' : 'OUTBOUND',
+        // A round trip is one line, its way back added to it.
+        direction: r.returnTrip ? 'ROUND' : returning.has(r.tripId) ? 'RETURN' : 'OUTBOUND',
+        returnTripCode: r.returnTrip?.tripCode ?? null,
         origin: r.origin,
         destination: r.destination,
         plate: r.busPlate,

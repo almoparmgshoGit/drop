@@ -776,6 +776,8 @@ model Trip {
   waitlistEntries            WaitlistEntry[]
   ratings                    TripRating[]
   marketerHoldRequests       MarketerHoldRequest[]
+  /// Website requests to move a booking onto this trip.
+  editRequestsTo             BookingEditRequest[]
 
   @@index([origin, destination, departureTime])
   @@index([seriesId])
@@ -1440,6 +1442,8 @@ model Booking {
   trackingToken          String?              @unique
   /// One per leg it rode: the outbound, and on a round trip the way back on its reverse.
   ratings                TripRating[]
+  /// The customer's requests from the website to move this booking to another date; staff complete them with the rebook.
+  editRequests           BookingEditRequest[]
 
   @@index([marketerApproval])
   @@index([userId])
@@ -2258,6 +2262,10 @@ model Branch {
   phone                String?
   whatsapp             String?
   workingHours         String?
+  /// Where the branch is, for the website's branches map; mapUrl is a link to it on a maps site.
+  lat                  Float?
+  lng                  Float?
+  mapUrl               String?
   notes                String?
   managerId            String?
   manager              User?                 @relation("BranchManager", fields: [managerId], references: [id], onDelete: SetNull)
@@ -5244,4 +5252,79 @@ model AttendanceCorrection {
   createdAt DateTime         @default(now())
 
   @@index([recordId])
+}
+
+// ─── Customer website ───
+
+enum BookingEditRequestStatus {
+  PENDING
+  DONE
+  REJECTED
+}
+
+/// A customer's request from the website to move a booking to another trip (date) and seats. Nothing changes on the booking
+/// until staff complete it with the panel's rebook (تعديل الحجز) and mark it DONE, or refuse it as REJECTED.
+model BookingEditRequest {
+  id              String                   @id @default(uuid())
+  bookingId       String
+  booking         Booking                  @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  userId          String
+  newTripId       String
+  newTrip         Trip                     @relation(fields: [newTripId], references: [id], onDelete: Cascade)
+  seats           String[]                 @default([])
+  note            String?
+  status          BookingEditRequestStatus @default(PENDING)
+  /// The seat price change for all travellers as estimated when asked; staff settle the real amount in the rebook.
+  priceDifference Decimal                  @default(0) @db.Decimal(10, 2)
+  /// Staff's answer, shown to the customer.
+  staffNote       String?
+  resolvedById    String?
+  resolvedByName  String?
+  resolvedAt      DateTime?
+  createdAt       DateTime                 @default(now())
+  updatedAt       DateTime                 @updatedAt
+
+  @@index([status, createdAt])
+  @@index([bookingId])
+  @@index([newTripId])
+}
+
+/// A question and answer on the website's FAQ page; only published ones are shown, in sortOrder.
+model FaqItem {
+  id          String   @id @default(uuid())
+  category    String
+  question    String
+  answer      String
+  sortOrder   Int      @default(0)
+  isPublished Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@index([isPublished, sortOrder])
+}
+
+enum ContactMessageStatus {
+  NEW
+  HANDLED
+}
+
+/// A message from the website's contact form. Linked to the customer when they were signed in.
+model ContactMessage {
+  id            String               @id @default(uuid())
+  number        Int                  @unique @default(autoincrement())
+  name          String
+  phone         String
+  subject       String
+  message       String
+  userId        String?
+  status        ContactMessageStatus @default(NEW)
+  staffNote     String?
+  handledById   String?
+  handledByName String?
+  handledAt     DateTime?
+  createdAt     DateTime             @default(now())
+  updatedAt     DateTime             @updatedAt
+
+  @@index([status, createdAt])
+  @@index([userId])
 }

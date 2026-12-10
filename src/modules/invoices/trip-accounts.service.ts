@@ -6,6 +6,7 @@ import { vatInside } from '../../common/utils/invoice.util';
 import { halalas, hotelBookingCost, hotelCostByType, netBookingFigures } from '../../common/utils/payment.util';
 import { riyadhDate, riyadhDayRange, riyadhDaysRange, riyadhMonthRange } from '../../common/utils/time.util';
 import { journeyCodeOf } from '../../common/utils/trip-code.util';
+import { fillContractRent } from '../../common/utils/contract-rent.util';
 import { CashActor, CashService, readInvoiceFiles, UploadedInvoice } from '../cash/cash.service';
 import { incomeView } from '../cash/crew-money.service';
 import { EXPENSE_CATEGORY_LABELS } from '../closings/general-expenses.service';
@@ -387,6 +388,8 @@ export class TripAccountsService {
   }
 
   async list(query: TripAccountsQuery) {
+    // A trip whose bus has a price for its route shows that rent here without anyone entering it on the account.
+    await fillContractRent(this.prisma, { busId: { not: null } });
     const view = query.view ?? 'trip';
     const date = query.date ?? riyadhDate(new Date());
     const range = view === 'trip' ? null : view === 'month' && query.from && query.to ? daysRange(query.from, query.to) : viewRange(view, date);
@@ -552,6 +555,7 @@ export class TripAccountsService {
   }
 
   async detail(id: string) {
+    await fillContractRent(this.prisma, { OR: [{ id }, { reverseOfTripId: id }] });
     const trip = await this.prisma.trip.findUnique({
       where: { id },
       select: {
