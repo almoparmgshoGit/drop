@@ -83,7 +83,7 @@ function cleanFilters(filters?: AudienceFilters | null): AudienceFilters {
   return Object.fromEntries(kept) as AudienceFilters;
 }
 
-const TRIP_SELECT = { id: true, tripCode: true, origin: true, destination: true, departureTime: true, tripStatus: true, packageId: true } as const;
+const TRIP_SELECT = { id: true, tripCode: true, origin: true, destination: true, departureTime: true, tripStatus: true } as const;
 
 @Injectable()
 class BannersService {
