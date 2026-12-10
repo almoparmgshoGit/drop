@@ -17,6 +17,7 @@ import { bookingHasStay } from '../../common/utils/booking-types.util';
 import { CREW_WINDOW_SELECT, CrewWindowSettings, crewWindow } from '../../common/utils/crew-window.util';
 import { formatRiyadhDate, formatRiyadhTime } from '../../common/utils/time.util';
 import { returningBookingIds } from '../../common/utils/linked-seats.util';
+import { journeyLegs, journeyOwedByBooking, legOwed } from '../../common/utils/journey-money.util';
 import { paymentFigures } from '../../common/utils/payment.util';
 import { TICKET_BOARDING_TRIP_SELECT, ticketBoarding } from '../../common/utils/ticket-boarding.util';
 import { inTravelOrder } from '../../common/utils/trip-route.util';
@@ -143,10 +144,11 @@ const RIDE_STATE_SELECT = {
  * Why a listed passenger will be refused at the door, the same order the scanner checks in, so the crew knows before scanning.
  * A compensated ticket is settled and paid out: that passenger is not expected on the bus at all.
  */
-function rideHold(booking: Prisma.BookingGetPayload<{ select: typeof RIDE_STATE_SELECT }>) {
+function rideHold(booking: Prisma.BookingGetPayload<{ select: typeof RIDE_STATE_SELECT }>, journeyOwed?: number) {
   if (booking.compensation) return { hold: 'COMPENSATED' as const, remaining: 0 };
   if (booking.status === 'PENDING_CANCELLATION_REVIEW') return { hold: 'CANCELLATION_PENDING' as const, remaining: 0 };
-  const remaining = paymentFigures(booking.payment, booking.collections).remaining;
+  // The whole booking's balance (its return and stay too) when known: a booking is owed and collected as one total.
+  const remaining = journeyOwed ?? paymentFigures(booking.payment, booking.collections).remaining;
   if (booking.status === 'PENDING' || remaining > 0) return { hold: 'NOT_PAID' as const, remaining: remaining / 100 };
   return { hold: null, remaining: 0 };
 }
@@ -171,6 +173,7 @@ const OFFLINE_TICKET_SELECT = {
   boardedOffline: true,
   returnBoardedAt: true,
   returnBoardedOffline: true,
+  bookingId: true,
   passenger: { select: { fullName: true, seatNumber: true } },
   booking: { select: { bookingReference: true, groupReference: true, source: true, boardingPointName: true, boardingPointTime: true, boardingCity: true, dropOffCity: true, ...RIDE_STATE_SELECT } },
 } satisfies Prisma.TicketSelect;
@@ -686,6 +689,8 @@ export class TicketsService {
       },
     });
     const returning = await this.returningTickets(tripId);
+    const journeys = await journeyOwedByBooking(this.prisma, [...tickets, ...returning].map((ticket) => ticket.bookingId));
+    const owedOf = (bookingId: string) => journeys.get(bookingId)?.owed;
     const profileOf = (ticket: (typeof tickets)[number]) =>
       passengerProfiles(ticket.booking.passengers, ticket.booking.user).get(ticket.passengerId ?? '') ?? { gender: null, nationality: null };
     const { multiCity, isReturn, cityOrder, citiesOf, sheetCity } = await this.crewRoute(tripId, trip);
@@ -718,7 +723,7 @@ export class TicketsService {
         // For the crew's collection on the bus: the booking it is paid against, and its total.
         bookingId: ticket.bookingId,
         bookingTotal: Number(ticket.booking.totalPrice),
-        ...rideHold(ticket.booking),
+        ...rideHold(ticket.booking, owedOf(ticket.bookingId)),
       }))
       .concat(
         returning.map((ticket) => ({
@@ -746,7 +751,7 @@ export class TicketsService {
           bookingPassengers: 1,
           bookingId: ticket.bookingId,
           bookingTotal: Number(ticket.booking.totalPrice),
-          ...rideHold(ticket.booking),
+          ...rideHold(ticket.booking, owedOf(ticket.bookingId)),
         })),
       )
       .sort((a, b) => (multiCity ? sheetCity(a) - sheetCity(b) : 0) || compareSeats(a.seatNumber, b.seatNumber));
@@ -854,8 +859,9 @@ export class TicketsService {
     // The same cities as the passenger list, so the offline copy reads city by city too.
     const { multiCity, isReturn, cityOrder, citiesOf, sheetCity } = await this.crewRoute(tripId, trip);
 
+    const journeys = await journeyOwedByBooking(this.prisma, [...own, ...returning].map((ticket) => ticket.bookingId));
     const toEntry = (ticket: (typeof own)[number], isReturning: boolean) => {
-      const { hold } = rideHold(ticket.booking);
+      const { hold, remaining } = rideHold(ticket.booking, journeys.get(ticket.bookingId)?.owed);
       return {
         ...citiesOf(ticket.booking, isReturning),
         ticketNumber: ticket.ticketNumber,
@@ -872,7 +878,7 @@ export class TicketsService {
         ticketStatus: ticket.status,
         hold,
         // Riyals, as on the manifest.
-        remaining: paymentFigures(ticket.booking.payment, ticket.booking.collections).remaining / 100,
+        remaining,
         tokenHash: offlineHash(ticket.signedToken),
         // One printed barcode boards everyone on a branch ticket.
         paperHash: ticket.booking.source === 'BRANCH' ? offlineHash(signPaperCode(paperReferenceOf(ticket.booking), secret)) : null,
@@ -1006,7 +1012,8 @@ export class TicketsService {
       // so for those the money decides, and the trip's creator chose whether owing it keeps the passenger off.
       if (ticket.booking.status === 'PENDING') return { result: 'NOT_PAID' as const, ticket: details };
       const alreadyAboard = isReturning ? !!ticket.returnBoardedAt : ticket.isBoarded;
-      const owed = paymentFigures(ticket.booking.payment, ticket.booking.collections).remaining;
+      // What the whole booking still owes (its return and stay too): a booking is paid and collected as one total.
+      const owed = (await journeyLegs(tx, ticket.bookingId)).reduce((sum, leg) => sum + legOwed(leg), 0);
       if (owed > 0 && !alreadyAboard) {
         const owing = { ...details, remaining: owed / 100 };
         const scanned = await tx.trip.findUnique({ where: { id: tripId }, select: { unpaidBoarding: true } });

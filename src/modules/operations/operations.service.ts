@@ -9,7 +9,7 @@ import { RealtimeService } from '../../common/services/realtime.service';
 import { SmsService } from '../../common/services/sms.service';
 import { cityTripWhere, servedCity } from '../../common/utils/branch-city.util';
 import { returningBookingIds } from '../../common/utils/linked-seats.util';
-import { paymentFigures } from '../../common/utils/payment.util';
+import { journeyLegs, journeyOwedByBooking, legOwed } from '../../common/utils/journey-money.util';
 import { compareSeats, seatLabel } from '../../common/utils/seat-label.util';
 import { inTravelOrder, minutesAfterDeparture } from '../../common/utils/trip-route.util';
 import { TRIP_STATUS_SELECT, tripStatusActions, tripStatusView } from '../../common/utils/trip-status.util';
@@ -109,7 +109,8 @@ type Person = { id: string; name: string; phone: string | null };
 /** How long before a point's boarding time its passengers are asked to be there, as the boarding sheet prints it. */
 const GATHER_BEFORE_MINUTES = 30;
 type PointStage = 'done' | 'now' | 'next';
-type Rider = { booking: RiderBooking; returning: boolean };
+/** owed: what the rider's whole booking (all its records: outbound, return, stay) still owes, in halalas; legIds: those records. */
+type Rider = { booking: RiderBooking; returning: boolean; owed: number; legIds: string[] };
 
 const clockMinus = (time: string, minutes: number) => {
   const match = /^(\d{1,2}):(\d{2})$/.exec(time.trim());
@@ -146,7 +147,7 @@ function boardByPoint(trip: OpsTripRow, riders: Rider[], now: Date) {
   const placed = new Map<string, { pointId: string | null; absent: boolean }>();
   /** bookingId → halalas still owed, for the owner's row. */
   const owedBy = new Map<string, number>();
-  for (const { booking, returning } of riders) {
+  for (const { booking, returning, owed } of riders) {
     const point = returning ? ordered[0] ?? null : pointOfBooking(ordered, booking);
     const index = point ? ordered.indexOf(point) : -1;
     const passed = point ? stageOf(index) === 'done' : departed;
@@ -161,7 +162,7 @@ function boardByPoint(trip: OpsTripRow, riders: Rider[], now: Date) {
       placed.set(p.id, { pointId: point?.id ?? null, absent });
     }
     if (!returning && (OWING as readonly string[]).includes(booking.status)) {
-      const remaining = paymentFigures(booking.payment, booking.collections).remaining;
+      const remaining = owed;
       if (remaining > 0) {
         row.owed += remaining;
         row.owing += 1;
@@ -257,13 +258,19 @@ export class OperationsService {
   private async ridersOf(trips: Pick<OpsTripRow, 'id' | 'reverseOfTripId' | 'tripStatus'>[]) {
     const ids = trips.map((trip) => trip.id);
     const own = await this.prisma.booking.findMany({ where: { tripId: { in: ids }, status: { in: [...TRAVELLING] } }, select: RIDER_SELECT });
-    const byTrip = new Map<string, { booking: RiderBooking; returning: boolean }[]>(ids.map((id) => [id, []]));
-    for (const booking of own) byTrip.get(booking.tripId)!.push({ booking, returning: false });
+    const byTrip = new Map<string, Rider[]>(ids.map((id) => [id, []]));
+    for (const booking of own) byTrip.get(booking.tripId)!.push({ booking, returning: false, owed: 0, legIds: [booking.id] });
     for (const trip of trips.filter((row) => row.reverseOfTripId && ['PUBLISHED', 'COMPLETED'].includes(row.tripStatus))) {
       const bookingIds = await returningBookingIds(this.prisma, trip.reverseOfTripId!);
       if (bookingIds.length === 0) continue;
       const riders = await this.prisma.booking.findMany({ where: { id: { in: bookingIds } }, select: RIDER_SELECT });
-      for (const booking of riders) byTrip.get(trip.id)!.push({ booking, returning: true });
+      for (const booking of riders) byTrip.get(trip.id)!.push({ booking, returning: true, owed: 0, legIds: [booking.id] });
+    }
+    // Each booking is owed as one total over all its records (outbound, return, stay), never leg by leg.
+    const journeys = await journeyOwedByBooking(this.prisma, [...byTrip.values()].flat().map((rider) => rider.booking.id));
+    for (const rider of [...byTrip.values()].flat()) {
+      const journey = journeys.get(rider.booking.id);
+      if (journey) Object.assign(rider, journey);
     }
     return byTrip;
   }
@@ -318,7 +325,7 @@ export class OperationsService {
   }
 
   /** One trip as the room shows it: its state, who rides, money still owed and what needs attention. */
-  private describeTrip(trip: OpsTripRow, riders: { booking: RiderBooking; returning: boolean }[], extra: { openIncidents: number; crewCash: number; crewCard: number; readyWindowMinutes?: number }, now: Date) {
+  private describeTrip(trip: OpsTripRow, riders: Rider[], extra: { openIncidents: number; crewCash: number; crewCard: number; readyWindowMinutes?: number }, now: Date) {
     const view = tripStatusView(trip, now);
     const tickets = riders.flatMap(({ booking, returning }) =>
       booking.passengers.filter((p) => p.ticket?.status !== 'CANCELLED').map((p) => (returning ? !!p.ticket?.returnBoardedAt : !!p.ticket?.isBoarded)),
@@ -370,7 +377,7 @@ export class OperationsService {
 
     const owed = riders
       .filter(({ returning, booking }) => !returning && (OWING as readonly string[]).includes(booking.status))
-      .reduce((sum, { booking }) => sum + paymentFigures(booking.payment, booking.collections).remaining, 0);
+      .reduce((sum, { owed }) => sum + owed, 0);
     const byPoint = boardByPoint(trip, riders, now);
     const custodian = this.custodianOf(trip);
     const drivers = trip.drivers.map((row) => row.user);
@@ -537,9 +544,10 @@ export class OperationsService {
     for (const row of crewRows) crewByBooking.set(row.bookingId, [...(crewByBooking.get(row.bookingId) ?? []), row]);
     const payRows = riders
       .filter(({ returning, booking }) => !returning && (OWING as readonly string[]).includes(booking.status))
-      .map(({ booking }) => {
-        const remaining = toSar(paymentFigures(booking.payment, booking.collections).remaining);
-        const crew = crewByBooking.get(booking.id) ?? [];
+      .map(({ booking, owed, legIds }) => {
+        // The whole booking's balance, and what the crew took for any of its records (a payment covering the return too).
+        const remaining = toSar(owed);
+        const crew = legIds.flatMap((id) => crewByBooking.get(id) ?? []);
         const seats = booking.passengers.map((p) => p.seatNumber).filter(Boolean).sort((a, b) => compareSeats(a, b));
         return {
           bookingId: booking.id,
@@ -786,14 +794,14 @@ export class OperationsService {
     const cashActor = { ...actor, name };
     const result = await this.prisma.$transaction(
       async (tx) => {
-        const booking = await tx.booking.findUnique({ where: { id: dto.bookingId }, include: { payment: true, collections: { select: { amount: true } } } });
+        const booking = await tx.booking.findUnique({ where: { id: dto.bookingId }, select: { id: true, tripId: true } });
         if (!booking || booking.tripId !== tripId) throw new NotFoundException('الحجز ليس على هذه الرحلة');
-        const remaining = paymentFigures(booking.payment, booking.collections).remaining;
+        // The whole booking (its return, package legs and stay) is owed and collected as one total.
+        const remaining = (await journeyLegs(tx, booking.id)).reduce((sum, leg) => sum + legOwed(leg), 0);
         if (remaining === 0) throw new ConflictException('لا يوجد مبلغ مستحق على هذا الحجز');
         const amount = dto.amount !== undefined ? Math.round(dto.amount * 100) : remaining;
         if (amount <= 0 || amount > remaining) throw new BadRequestException(`المستحق على الحجز ${toSar(remaining)} ر.س`);
-        const collection = await this.collections.collectInTx(tx, cashActor, {
-          bookingId: booking.id,
+        const shares = await this.collections.collectJourneyInTx(tx, cashActor, booking.id, {
           method: dto.method,
           amount: toSar(amount),
           crewCustody: dto.method === 'CASH',
@@ -801,21 +809,26 @@ export class OperationsService {
           idempotencyKey: dto.idempotencyKey ?? randomUUID(),
         });
         // A repeated submit finds the collection it already made, and the crew row with it.
-        const existing = await tx.crewCollection.findUnique({ where: { collectionId: collection.id } });
+        const existing = await tx.crewCollection.findUnique({ where: { collectionId: shares[0].collection.id } });
         if (existing) return existing;
-        return tx.crewCollection.create({
-          data: {
-            tripId,
-            bookingId: booking.id,
-            collectionId: collection.id,
-            holderId: holder.id,
-            holderName: holder.name,
-            method: dto.method,
-            amount: toSar(amount),
-            createdById: actor.userId,
-            createdByName: name,
-          },
-        });
+        let first: Awaited<ReturnType<typeof tx.crewCollection.create>> | null = null;
+        for (const share of shares) {
+          const row = await tx.crewCollection.create({
+            data: {
+              tripId,
+              bookingId: share.bookingId,
+              collectionId: share.collection.id,
+              holderId: holder.id,
+              holderName: holder.name,
+              method: dto.method,
+              amount: toSar(share.amount),
+              createdById: actor.userId,
+              createdByName: name,
+            },
+          });
+          first ??= row;
+        }
+        return { ...first!, amount: new Prisma.Decimal(toSar(amount)) };
       },
       { maxWait: 10_000, timeout: 30_000 },
     );
@@ -840,13 +853,15 @@ export class OperationsService {
     ]);
     type Group = { holderId: string | null; name: string; role: string | null; phone: string | null; trips: string[]; tripIds: string[]; due: number; cash: number; card: number; handed: number; left: number; balance: number };
     const groups = new Map<string, Group>();
+    const countedJourneys = new Set<string>();
     for (const trip of trips) {
       const holder = this.custodianOf(trip);
       const key = holder?.id ?? 'none';
       const rows = dayRows.filter((row) => row.tripId === trip.id);
       const owed = (riders.get(trip.id) ?? [])
-        .filter(({ returning, booking }) => !returning && (OWING as readonly string[]).includes(booking.status))
-        .reduce((sum, { booking }) => sum + paymentFigures(booking.payment, booking.collections).remaining, 0);
+        // A booking whose outbound and return both run this day is owed once, under its first trip.
+        .filter(({ returning, booking, legIds }) => !returning && (OWING as readonly string[]).includes(booking.status) && !countedJourneys.has(legIds[0]) && !!countedJourneys.add(legIds[0]))
+        .reduce((sum, { owed }) => sum + owed, 0);
       const cash = rows.filter((row) => row.method === 'CASH').reduce((sum, row) => sum + Number(row.amount), 0);
       const card = rows.filter((row) => row.method !== 'CASH').reduce((sum, row) => sum + Number(row.amount), 0);
       if (owed === 0 && cash === 0 && card === 0) continue;

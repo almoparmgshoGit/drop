@@ -6,7 +6,7 @@ import { RealtimeService } from '../../common/services/realtime.service';
 import { SmsService } from '../../common/services/sms.service';
 import { CREW_WINDOW_SELECT, crewWindow } from '../../common/utils/crew-window.util';
 import { returningBookingIds } from '../../common/utils/linked-seats.util';
-import { paymentFigures } from '../../common/utils/payment.util';
+import { journeyLegs, legOwed } from '../../common/utils/journey-money.util';
 import { toHalalas, toSar } from '../bookings/bookings.service';
 import { CashActor } from './cash.service';
 import { CollectionsService } from './collections.service';
@@ -80,25 +80,40 @@ export class CrewMoneyService {
     const rows = await this.prisma.crewCollection.findMany({ where: { tripId }, orderBy: { createdAt: 'desc' } });
     const bookings = await this.prisma.booking.findMany({
       where: { id: { in: [...new Set(rows.map((row) => row.bookingId))] } },
-      select: { id: true, bookingReference: true, user: { select: { name: true } }, passengers: { where: { cancelled: false }, select: { fullName: true, seatNumber: true } } },
+      select: { id: true, bookingReference: true, groupReference: true, user: { select: { name: true } }, passengers: { where: { cancelled: false }, select: { fullName: true, seatNumber: true } } },
     });
     const byId = new Map(bookings.map((booking) => [booking.id, booking]));
     const sum = (list: typeof rows) => toSar(list.reduce((total, row) => total + toHalalas(row.amount), 0));
+    // One payment over a booking's records (outbound and return) was saved as a share per record: it is listed as one line.
+    const lines: (typeof rows)[] = [];
+    const lineOf = new Map<string, (typeof rows)>();
+    for (const row of rows) {
+      const booking = byId.get(row.bookingId);
+      const key = `${booking?.groupReference ?? row.bookingId}|${row.method}|${row.holderId}|${Math.floor(row.createdAt.getTime() / 5000)}`;
+      const line = lineOf.get(key);
+      if (line && booking?.groupReference) line.push(row);
+      else {
+        const fresh = [row];
+        lines.push(fresh);
+        lineOf.set(key, fresh);
+      }
+    }
     return {
       collected: sum(rows),
       cash: sum(rows.filter((row) => row.method === 'CASH')),
       card: sum(rows.filter((row) => row.method !== 'CASH')),
       mine: sum(rows.filter((row) => row.holderId === actor.userId && row.method === 'CASH' && !row.handedAt)),
-      items: rows.map((row) => {
+      items: lines.map((line) => {
+        const row = line[0];
         const booking = byId.get(row.bookingId);
         return {
           id: row.id,
           bookingId: row.bookingId,
-          bookingReference: booking?.bookingReference ?? null,
+          bookingReference: [...new Set(line.map((part) => byId.get(part.bookingId)?.bookingReference).filter(Boolean))].join(' · ') || null,
           passengerName: booking?.passengers[0]?.fullName ?? booking?.user.name ?? null,
           seats: (booking?.passengers ?? []).map((p) => p.seatNumber).filter(Boolean),
           method: row.method,
-          amount: Number(row.amount),
+          amount: sum(line),
           inCustody: !!row.custodyId,
           holderName: row.holderName,
           createdAt: row.createdAt,
@@ -117,11 +132,11 @@ export class CrewMoneyService {
     const result = await this.prisma.$transaction(async (tx) => {
       // Custody first, then the booking (inside collectInTx): the same order the settlement takes them in.
       const custody = dto.method === 'CASH' ? await this.openCustodyInTx(tx, actor, tripId) : null;
-      const booking = await tx.booking.findUnique({ where: { id: dto.bookingId }, include: { payment: true, collections: { select: { amount: true } } } });
+      const booking = await tx.booking.findUnique({ where: { id: dto.bookingId }, select: { id: true, tripId: true } });
       if (!booking || (booking.tripId !== tripId && !returning.includes(booking.id))) throw new NotFoundException('الحجز ليس على هذه الرحلة');
-      const owed = paymentFigures(booking.payment, booking.collections).remaining;
-      const collection = await this.collections.collectInTx(tx, cashActor, {
-        bookingId: booking.id,
+      // The whole booking's balance (its return and stay included) is owed and collected here as one total.
+      const owed = (await journeyLegs(tx, booking.id)).reduce((sum, leg) => sum + legOwed(leg), 0);
+      const shares = await this.collections.collectJourneyInTx(tx, cashActor, booking.id, {
         method: dto.method,
         amount: dto.amount,
         crewCustody: dto.method === 'CASH',
@@ -129,23 +144,29 @@ export class CrewMoneyService {
         idempotencyKey: `crew:${dto.idempotencyKey}`,
       });
       // A repeated submit finds the collection it already made, and the crew row with it.
-      const existing = await tx.crewCollection.findUnique({ where: { collectionId: collection.id } });
+      const existing = await tx.crewCollection.findUnique({ where: { collectionId: shares[0].collection.id } });
       if (existing) return { row: existing, repeated: true, left: 0 };
-      const row = await tx.crewCollection.create({
-        data: {
-          tripId,
-          bookingId: booking.id,
-          collectionId: collection.id,
-          holderId: actor.userId,
-          holderName: name,
-          method: dto.method,
-          amount: dto.amount,
-          custodyId: custody?.id ?? null,
-          createdById: actor.userId,
-          createdByName: name,
-        },
-      });
-      return { row, repeated: false, left: owed - toHalalas(dto.amount) };
+      // One crew row per record the payment settled, so each stays tied to its own booking collection.
+      const rows = [];
+      for (const share of shares) {
+        rows.push(
+          await tx.crewCollection.create({
+            data: {
+              tripId,
+              bookingId: share.bookingId,
+              collectionId: share.collection.id,
+              holderId: actor.userId,
+              holderName: name,
+              method: dto.method,
+              amount: toSar(share.amount),
+              custodyId: custody?.id ?? null,
+              createdById: actor.userId,
+              createdByName: name,
+            },
+          }),
+        );
+      }
+      return { row: { ...rows[0], bookingId: booking.id, amount: new Prisma.Decimal(dto.amount) }, repeated: false, left: owed - toHalalas(dto.amount) };
     }, TX_OPTIONS);
 
     if (!result.repeated) {

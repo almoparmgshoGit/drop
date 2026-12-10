@@ -6,6 +6,8 @@ import { LoyaltyService } from '../../common/services/loyalty.service';
 import { formatSar, NotificationsService } from '../../common/services/notifications.service';
 import { PaymentLedgerService } from '../../common/services/payment-ledger.service';
 import { PrismaService } from '../../common/services/prisma.service';
+import { randomUUID } from 'crypto';
+import { journeyLegs, legOwed } from '../../common/utils/journey-money.util';
 import { PAID_PAYMENT_STATUSES, paymentFigures } from '../../common/utils/payment.util';
 import { startOfRiyadhDay } from '../../common/utils/time.util';
 import { toHalalas, toSar } from '../bookings/bookings.service';
@@ -123,34 +125,45 @@ export class CollectionsService {
       ...(departure && { trip: { departureTime: departure } }),
     };
 
-    const [totals, unpaid, overdue] = await Promise.all([
+    const select = {
+      id: true,
+      bookingReference: true,
+      groupReference: true,
+      customPackageId: true,
+      packageId: true,
+      totalPrice: true,
+      branchId: true,
+      source: true,
+      createdByName: true,
+      branch: { select: { name: true } },
+      user: { select: { phone: true, name: true } },
+      trip: { select: { id: true, tripCode: true, departureTime: true, origin: true, destination: true } },
+      passengers: { where: { cancelled: false }, select: { fullName: true, phone: true, seatNumber: true }, orderBy: { seatNumber: 'asc' } },
+      payment: { select: { amount: true, walletAmount: true, status: true, followUpNote: true } },
+      collections: { select: { amount: true, createdByName: true }, orderBy: { createdAt: 'asc' } },
+    } satisfies Prisma.BookingSelect;
+    const [totals, inPeriod, overdue] = await Promise.all([
       this.prisma.booking.aggregate({ where, _sum: { totalPrice: true } }),
       this.prisma.booking.findMany({
         where: { ...where, payment: { status: { notIn: PAID_PAYMENT_STATUSES } } },
         orderBy: [{ trip: { departureTime: 'asc' } }, { createdAt: 'asc' }],
-        select: {
-          id: true,
-          bookingReference: true,
-          groupReference: true,
-          customPackageId: true,
-          packageId: true,
-          totalPrice: true,
-          branchId: true,
-          source: true,
-          createdByName: true,
-          branch: { select: { name: true } },
-          user: { select: { phone: true, name: true } },
-          trip: { select: { id: true, tripCode: true, departureTime: true, origin: true, destination: true } },
-          passengers: { where: { cancelled: false }, select: { fullName: true, phone: true, seatNumber: true }, orderBy: { seatNumber: 'asc' } },
-          payment: { select: { amount: true, walletAmount: true, status: true, followUpNote: true } },
-          collections: { select: { amount: true, createdByName: true }, orderBy: { createdAt: 'asc' } },
-        },
+        select,
       }),
       this.prisma.booking.findMany({
         where: { ...scope, AND: [NOT_AWAITING_APPROVAL], status: { in: COLLECTIBLE }, trip: { departureTime: periodFilter('overdue', now) }, payment: { status: { notIn: PAID_PAYMENT_STATUSES } } },
         select: { payment: { select: { amount: true, walletAmount: true, status: true } }, collections: { select: { amount: true } } },
       }),
     ]);
+    // A booking is owed as one total: its other records (the return, a package's legs) join the row even when their
+    // trip falls outside the chosen period, so the row never shows half the booking.
+    const groups = [...new Set(inPeriod.map((booking) => booking.groupReference).filter((group): group is string => !!group))];
+    const siblings = groups.length
+      ? await this.prisma.booking.findMany({
+          where: { groupReference: { in: groups }, id: { notIn: inPeriod.map((booking) => booking.id) }, AND: [NOT_AWAITING_APPROVAL], status: { in: COLLECTIBLE }, payment: { status: { notIn: PAID_PAYMENT_STATUSES } } },
+          select,
+        })
+      : [];
+    const unpaid = [...inPeriod, ...siblings];
 
     const rows = unpaid
       .map((booking) => {
@@ -162,8 +175,8 @@ export class CollectionsService {
           bookingIds: [booking.id],
           reference: booking.bookingReference,
           references: [booking.bookingReference],
-          // A round trip's legs are collected as one; a package's legs stay apart.
-          journey: booking.groupReference && !booking.customPackageId && !booking.packageId ? booking.groupReference : null,
+          // All records of one booking (outbound, return, package legs, stay) are collected as one total.
+          journey: booking.groupReference ?? null,
           passengerName: passenger?.fullName ?? booking.user.name,
           passengerCount: booking.passengers.length,
           phone: passenger?.phone ?? booking.user.phone,
@@ -240,54 +253,61 @@ export class CollectionsService {
   /** Any booking may be collected, whatever branch made it; the cash goes into the collector's own box under their name. */
   async collect(actor: CashActor, bookingId: string, dto: CollectPaymentDto) {
     if (dto.method === 'CASH') await this.cash.assertBranchAccess(actor, dto.branchId!);
+    // The booking's other records come from its group, whatever the screen sent: it is always collected as one total.
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
     const { alsoBookingIds, ...input } = dto;
-    const others = [...new Set(alsoBookingIds ?? [])].filter((id) => id !== bookingId);
-    if (others.length === 0) return this.prisma.$transaction((tx) => this.collectInTx(tx, actor, { ...input, bookingId }), TX_OPTIONS);
-    return this.prisma.$transaction((tx) => this.collectJourneyInTx(tx, actor, [bookingId, ...others], input), TX_OPTIONS);
+    return this.prisma.$transaction(async (tx) => (await this.collectJourneyInTx(tx, actor, bookingId, input))[0].collection, TX_OPTIONS);
   }
 
-  /** One payment for a round trip's legs: it settles the outbound first, then the return, each leg recording its own share. */
-  private async collectJourneyInTx(tx: Prisma.TransactionClient, actor: CashActor, bookingIds: string[], input: Omit<CollectPaymentDto, 'alsoBookingIds'>) {
-    const legs = await tx.booking.findMany({
-      where: { id: { in: bookingIds } },
-      select: { id: true, groupReference: true, customPackageId: true, packageId: true, trip: { select: { departureTime: true } } },
-    });
-    const group = legs[0]?.groupReference;
-    if (legs.length !== bookingIds.length || !group || legs.some((leg) => leg.groupReference !== group || leg.customPackageId || leg.packageId)) {
-      throw new BadRequestException('هذه الحجوزات ليست ذهابًا وعودة لرحلة واحدة');
+  /**
+   * One payment for a whole booking (client rule 2026-12-10): when it was saved as several records (outbound, return, a
+   * package's legs, the stay on the outbound) the amount is checked against their total and settles the earliest record
+   * first, each record keeping its own share for its invoice and statements. A booking of one record is collected as is.
+   * Returns every share recorded, earliest first.
+   */
+  async collectJourneyInTx(
+    tx: Prisma.TransactionClient,
+    actor: CashActor,
+    bookingId: string,
+    input: Omit<Parameters<CollectionsService['collectInTx']>[2], 'bookingId'>,
+  ): Promise<{ bookingId: string; amount: number; collection: Awaited<ReturnType<CollectionsService['collectInTx']>> }[]> {
+    const legs = await journeyLegs(tx, bookingId);
+    if (legs.length === 0) throw new NotFoundException('الحجز غير موجود');
+    if (legs.length === 1) {
+      const collection = await this.collectInTx(tx, actor, { ...input, bookingId });
+      return [{ bookingId, amount: toHalalas(collection.amount), collection }];
     }
-    legs.sort((a, b) => a.trip.departureTime.getTime() - b.trip.departureTime.getTime());
 
-    // A repeated submit finds a share already recorded under its key and records nothing more.
-    const repeated = await tx.bookingCollection.findFirst({ where: { idempotencyKey: { startsWith: `${actor.userId}:${input.idempotencyKey}:` } } });
-    if (repeated) return repeated;
-
-    const owed: number[] = [];
-    for (const leg of legs) {
-      const booking = await tx.booking.findUniqueOrThrow({ where: { id: leg.id }, include: { payment: true, collections: { select: { amount: true } } } });
-      const figures = paymentFigures(booking.payment, booking.collections);
-      owed.push(COLLECTIBLE.includes(booking.status) && booking.payment && !figures.isPaid ? figures.remaining : 0);
+    // A repeated submit finds the shares already recorded under its key and records nothing more.
+    if (input.idempotencyKey) {
+      const repeated = await tx.bookingCollection.findMany({ where: { idempotencyKey: { startsWith: `${actor.userId}:${input.idempotencyKey}:` } }, orderBy: { idempotencyKey: 'asc' } });
+      if (repeated.length) return repeated.map((collection) => ({ bookingId: collection.bookingId, amount: toHalalas(collection.amount), collection }));
     }
+
+    const owed = legs.map((leg) => (leg.payment ? legOwed(leg) : 0));
     const total = owed.reduce((sum, value) => sum + value, 0);
     const amount = toHalalas(input.amount);
     if (total === 0) throw new ConflictException('لا يوجد مبلغ مستحق على هذا الحجز');
-    if (amount <= 0 || amount > total) throw new BadRequestException(`المبلغ المستحق على الرحلة ذهابًا وعودة ${formatSar(toSar(total))}`);
+    if (amount <= 0 || amount > total) throw new BadRequestException(`المبلغ المستحق على الحجز كاملًا ${formatSar(toSar(total))}`);
 
     let left = amount;
-    let first: Awaited<ReturnType<CollectionsService['collectInTx']>> | null = null;
+    const shares: { bookingId: string; amount: number; collection: Awaited<ReturnType<CollectionsService['collectInTx']>> }[] = [];
+    const key = input.idempotencyKey ?? randomUUID();
     for (const [index, leg] of legs.entries()) {
       const share = Math.min(left, owed[index]);
       if (share === 0) continue;
       left -= share;
-      const collection = await this.collectInTx(tx, actor, { ...input, bookingId: leg.id, amount: toSar(share), idempotencyKey: `${input.idempotencyKey}:${index}`, quiet: true });
-      first ??= collection;
+      const collection = await this.collectInTx(tx, actor, { ...input, bookingId: leg.id, amount: toSar(share), idempotencyKey: `${key}:${index}`, quiet: true });
+      shares.push({ bookingId: leg.id, amount: share, collection });
     }
-    // The customer hears of the payment once, with what is still owed on the whole journey.
-    await this.notifications.toBookingOwners(tx, 'PAYMENT_COLLECTED', [legs[0].id], {
-      amount: formatSar(input.amount),
-      remainingAmount: formatSar(toSar(total - amount)),
-    });
-    return first!;
+    // The customer hears of the payment once, with what is still owed on the whole booking.
+    if (!input.quiet) {
+      await this.notifications.toBookingOwners(tx, 'PAYMENT_COLLECTED', [legs[0].id], {
+        amount: formatSar(input.amount),
+        remainingAmount: formatSar(toSar(total - amount)),
+      });
+    }
+    return shares;
   }
 
   /** Records money against a booking inside the caller's transaction, for screens that take payment as part of a larger action. */
