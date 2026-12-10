@@ -1422,6 +1422,9 @@ model Booking {
   /// When the customer was told their ticket stopped.
   stoppedAlertAt         DateTime?
   invoice                Invoice?
+  /// On a booking of several records (round trip, package legs) that share one invoice: this record's part of it as issued.
+  /// Null when the booking has its own invoice (or none yet). Credits on cancelling one record stop at this part.
+  invoicedAmount         Decimal?          @db.Decimal(12, 2)
   creditNotes            CreditNote[]
   debitNotes             DebitNote[]
   loyaltyTransactions    LoyaltyTransaction[]

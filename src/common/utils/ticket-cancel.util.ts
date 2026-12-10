@@ -30,6 +30,7 @@ export async function ticketCancelFigures(db: Db, bookingId: string) {
     select: {
       totalPrice: true,
       invoice: { select: { total: true } },
+      invoicedAmount: true,
       debitNotes: { select: { total: true } },
       payment: { select: { amount: true, walletAmount: true, status: true } },
       collections: { select: { amount: true } },
@@ -47,7 +48,8 @@ export async function ticketCancelFigures(db: Db, bookingId: string) {
   // The invoice keeps the price the booking was sold at; before one exists no ticket was cancelled, so the price is unchanged.
   // Travellers added after the invoice were priced on debit notes, so those count towards what the booking was sold at.
   const debited = booking.debitNotes.reduce((sum, note) => sum + halalas(note.total), 0);
-  const sold = booking.invoice ? halalas(booking.invoice.total) + debited : halalas(booking.totalPrice);
+  // A record sharing its booking's one invoice was sold at its own part of it.
+  const sold = booking.invoicedAmount !== null ? halalas(booking.invoicedAmount) + debited : booking.invoice ? halalas(booking.invoice.total) + debited : halalas(booking.totalPrice);
   const price = Math.round(sold / Math.max(1, all));
   const paidShare = active <= 1 ? pool : Math.min(price, Math.floor(pool / Math.max(1, active)));
   const debtCut = isPaid ? 0 : Math.min(remaining, Math.max(0, price - paidShare));

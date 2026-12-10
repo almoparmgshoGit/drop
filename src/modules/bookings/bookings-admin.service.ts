@@ -518,12 +518,18 @@ export class BookingsAdminService {
             remaining: toSar(live.reduce((sum, row) => sum + paymentFigures(row.payment, row.collections).remaining, 0)),
           }
         : null;
+    // A record without its own invoice shows the one its booking's records share.
+    const invoice =
+      booking.invoice ??
+      (booking.groupReference
+        ? await this.prisma.invoice.findFirst({ where: { booking: { groupReference: booking.groupReference, invoicedAmount: { not: null } } }, select: { number: true, tripCode: true } })
+        : null);
     return {
       ...withRoute(booking),
       journey: journey && { ...journey, paid: toSar(toHalalas(journey.total) - toHalalas(journey.remaining)) },
       marketerInfo,
       cancelReviewerName: cancelReviewer?.name ?? null,
-      invoiceNumber: booking.invoice ? invoiceNumber(booking.invoice.tripCode, booking.invoice.number) : null,
+      invoiceNumber: invoice ? invoiceNumber(invoice.tripCode, invoice.number) : null,
       passengers: [...booking.passengers].sort((a, b) => compareSeats(a.seatNumber, b.seatNumber)),
       customerBookings,
     };

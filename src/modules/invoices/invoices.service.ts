@@ -30,6 +30,17 @@ const PAYMENT_LABELS: Record<string, string> = {
 };
 const ROOM_LABELS: Record<string, string> = { SHARED: 'غرفة مشتركة', PRIVATE: 'غرفة خاصة' };
 
+/** What a booking record's paid and owed figures are read from. */
+const MONEY_SELECT = {
+  id: true,
+  status: true,
+  refundAmount: true,
+  externalRefunded: true,
+  payment: { select: { amount: true, walletAmount: true, status: true } },
+  collections: { select: { amount: true } },
+  cashMovements: { where: { type: 'BOOKING_REFUND' }, select: { amount: true } },
+} satisfies Prisma.BookingSelect;
+
 /** The three months of a quarter such as 2026-Q4. */
 const quarterMonths = (quarter: string) => {
   const [year, q] = quarter.split('-Q').map(Number);
@@ -87,14 +98,10 @@ export class InvoicesService {
           debitNotes: { select: { id: true, number: true, tripCode: true, total: true, taxable: true, vat: true }, orderBy: { number: 'asc' } },
           booking: {
             select: {
-              id: true,
+              ...MONEY_SELECT,
               bookingReference: true,
-              status: true,
-              refundAmount: true,
-              externalRefunded: true,
-              payment: { select: { amount: true, walletAmount: true, status: true } },
-              collections: { select: { amount: true } },
-              cashMovements: { where: { type: 'BOOKING_REFUND' }, select: { amount: true } },
+              groupReference: true,
+              invoicedAmount: true,
             },
           },
         },
@@ -102,12 +109,20 @@ export class InvoicesService {
       this.prisma.invoice.groupBy({ where: inMonth, by: ['tripId', 'tripCode'], orderBy: { tripCode: 'asc' } }),
       this.ledger.vatRate(this.prisma),
     ]);
+    // An invoice shared by a booking's records (round trip, package legs) is paid and cancelled as the whole booking.
+    const sharedGroups = [...new Set(invoices.filter((row) => row.booking.invoicedAmount !== null && row.booking.groupReference).map((row) => row.booking.groupReference as string))];
+    const siblings = sharedGroups.length
+      ? await this.prisma.booking.findMany({ where: { groupReference: { in: sharedGroups }, invoicedAmount: { not: null } }, select: { ...MONEY_SELECT, groupReference: true } })
+      : [];
+    const recordsOf = (booking: (typeof invoices)[number]['booking']) =>
+      booking.invoicedAmount !== null && booking.groupReference ? siblings.filter((row) => row.groupReference === booking.groupReference) : [booking];
     // Phase 2 only: empty until e-invoicing has signed something, and then the register shows each invoice's reporting state.
     const zatcaStatuses = await this.zatca.statusByInvoice(invoices.map((invoice) => invoice.id));
 
     const totals = { taxable: 0, vat: 0, total: 0, credits: 0, creditsTaxable: 0, creditsVat: 0, debits: 0, debitsTaxable: 0, debitsVat: 0, collected: 0, remaining: 0 };
     const rows = invoices.map((invoice) => {
-      const { held, remaining } = netBookingFigures(invoice.booking);
+      const records = recordsOf(invoice.booking);
+      const { held, remaining } = records.map((row) => netBookingFigures(row)).reduce((sum, row) => ({ held: sum.held + row.held, remaining: sum.remaining + row.remaining }), { held: 0, remaining: 0 });
       const credited = invoice.creditNotes.reduce((sum, note) => sum + halalas(note.total), 0);
       const creditedVat = invoice.creditNotes.reduce((sum, note) => sum + halalas(note.vat), 0);
       const debited = invoice.debitNotes.reduce((sum, note) => sum + halalas(note.total), 0);
@@ -123,7 +138,7 @@ export class InvoicesService {
       totals.debitsVat += debitedVat;
       totals.collected += held;
       totals.remaining += remaining;
-      const isCancelled = invoice.booking.status === 'CANCELLED';
+      const isCancelled = records.every((row) => row.status === 'CANCELLED');
       return {
         id: invoice.id,
         number: invoiceNumber(invoice.tripCode, invoice.number),
@@ -424,50 +439,55 @@ export class InvoicesService {
   }
 
   private async buildPrintable(bookingId: string) {
-    const invoice = await this.prisma.invoice.findUnique({
-      where: { bookingId },
-      include: {
-        creditNotes: { orderBy: { number: 'asc' } },
-        debitNotes: { orderBy: { number: 'asc' } },
-        booking: {
-          select: {
-            bookingReference: true,
-            source: true,
-            status: true,
-            refundAmount: true,
-            externalRefunded: true,
-            groupReference: true,
-            tripId: true,
-            roomChoice: true,
-            kind: true,
-            packageId: true,
-            customPackageId: true,
-            serviceType: true,
-            subtotal: true,
-            housingAmount: true,
-            discountAmount: true,
-            pointsDiscount: true,
-            priceAdjustment: true,
-            priceAdjustmentReason: true,
-            stayNights: true,
-            stayHotel: { select: { name: true } },
-            branch: { select: { name: true } },
-            marketerCode: true,
-            marketer: { select: { name: true } },
-            marketerEmployee: { select: { name: true } },
-            marketerApprovedByName: true,
-            payment: { select: { amount: true, walletAmount: true, status: true, method: true } },
-            collections: { select: { amount: true } },
-            cashMovements: { where: { type: 'BOOKING_REFUND' }, select: { amount: true } },
-            passengers: { select: { fullName: true, seatNumber: true, cancelled: true, hotelRoom: { select: { type: true } }, ticket: { select: { status: true, cancelledAt: true, cancelledSeatNumber: true } } } },
-            trip: { select: { bookingType: true, direction: true, departureTime: true, arrivalTime: true, reverseDepartureAt: true, reverseTrip: { select: { tripCode: true, departureTime: true } } } },
-          },
-        },
+    // Its own invoice, else the one invoice its booking's records share (round trip, package legs).
+    const found = await this.ledger.invoiceFor(this.prisma, bookingId);
+    const invoice = found
+      ? await this.prisma.invoice.findUnique({
+          where: { id: found.id },
+          include: { creditNotes: { orderBy: { number: 'asc' } }, debitNotes: { orderBy: { number: 'asc' } } },
+        })
+      : null;
+    if (!invoice) throw new NotFoundException('لا توجد فاتورة لهذا الحجز');
+    const booking = await this.prisma.booking.findUniqueOrThrow({
+      where: { id: bookingId },
+      select: {
+        invoicedAmount: true,
+        totalPrice: true,
+        bookingReference: true,
+        source: true,
+        status: true,
+        refundAmount: true,
+        externalRefunded: true,
+        groupReference: true,
+        tripId: true,
+        roomChoice: true,
+        kind: true,
+        packageId: true,
+        customPackageId: true,
+        serviceType: true,
+        subtotal: true,
+        housingAmount: true,
+        discountAmount: true,
+        pointsDiscount: true,
+        priceAdjustment: true,
+        priceAdjustmentReason: true,
+        stayNights: true,
+        stayHotel: { select: { name: true } },
+        branch: { select: { name: true } },
+        marketerCode: true,
+        marketer: { select: { name: true } },
+        marketerEmployee: { select: { name: true } },
+        marketerApprovedByName: true,
+        payment: { select: { amount: true, walletAmount: true, status: true, method: true } },
+        collections: { select: { amount: true } },
+        cashMovements: { where: { type: 'BOOKING_REFUND' }, select: { amount: true } },
+        passengers: { select: { fullName: true, seatNumber: true, cancelled: true, hotelRoom: { select: { type: true } }, ticket: { select: { status: true, cancelledAt: true, cancelledSeatNumber: true } } } },
+        trip: { select: { tripCode: true, destination: true, bookingType: true, direction: true, departureTime: true, arrivalTime: true, reverseDepartureAt: true, reverseTrip: { select: { tripCode: true, departureTime: true } } } },
       },
     });
-    if (!invoice) throw new NotFoundException('لا توجد فاتورة لهذا الحجز');
+    // A record sharing the booking's one invoice prints its own trip, with the invoice's number, totals and QR.
+    const shared = booking.invoicedAmount !== null;
 
-    const { booking } = invoice;
     const settings = await this.ledger.invoiceSettings(this.prisma);
     const frozen = (invoice.seller ?? {}) as { name?: string; vatNumber?: string; crNumber?: string; city?: string };
     const seller = {
@@ -492,7 +512,7 @@ export class InvoicesService {
     const journeyBookingIds = booking.groupReference
       ? (
           await this.prisma.booking.findMany({
-            where: { groupReference: booking.groupReference, invoice: { isNot: null } },
+            where: { groupReference: booking.groupReference, OR: [{ invoice: { isNot: null } }, { invoicedAmount: { not: null } }] },
             select: { id: true, trip: { select: { departureTime: true } } },
           })
         )
@@ -503,15 +523,18 @@ export class InvoicesService {
     return {
       journeyBookingIds: journeyBookingIds.includes(bookingId) ? journeyBookingIds : [bookingId],
       number: invoiceNumber(invoice.tripCode, invoice.number),
+      /** True when the booking's records share this one invoice: the totals, notes and QR are the whole booking's, `legTotal` this record's. */
+      sharedInvoice: shared,
+      legTotal: Number(booking.totalPrice),
       reference: booking.bookingReference,
       issuedAt: invoice.issuedAt,
       passengerName: invoice.passengerName,
       passengerCount: passengers.length,
       seats: passengers.map((p) => seatLabel(p.seatNumber)),
       cancelledTickets,
-      tripCode: invoice.tripCode,
-      destination: invoice.destination,
-      tripDate: invoice.tripDate,
+      tripCode: shared ? booking.trip.tripCode : invoice.tripCode,
+      destination: shared ? booking.trip.destination : invoice.destination,
+      tripDate: shared ? booking.trip.departureTime : invoice.tripDate,
       departureTime: booking.trip.departureTime,
       // The way back with its own trip code and day, so a round trip prints both legs, not the outbound alone.
       ...(await this.returnLeg(booking).then((leg) => ({ returnTime: leg?.time ?? null, returnTripCode: leg?.tripCode ?? null }))),

@@ -187,11 +187,10 @@ export class BookingCancellationService {
     // Money still on its way back stays here until a refund is executed, which issues its own credit note.
     // Counted over the booking's whole life, so what cancelled tickets and compensations already credited is not credited twice.
     // Cancelled before its invoice was issued: none is issued now, and so there is no credit note either.
-    const invoice = await tx.invoice.findUnique({ where: { bookingId: booking.id }, select: { id: true, total: true } });
-    if (invoice) {
-      const notes = await tx.creditNote.aggregate({ where: { invoiceId: invoice.id }, _sum: { total: true } });
-      // Travellers added after the invoice went on debit notes, so what was invoiced is the invoice plus those.
-      const debits = await tx.debitNote.aggregate({ where: { invoiceId: invoice.id }, _sum: { total: true } });
+    // On a booking of several records sharing one invoice, this record's own part of it: cancelling the return credits the return only.
+    // Travellers added after the invoice went on debit notes, so what was invoiced is the part plus those.
+    const invoiced = await this.invoices.invoicedOf(tx, booking.id);
+    if (invoiced) {
       const cashRefunded = await tx.cashMovement.aggregate({ where: { bookingId: booking.id, type: 'BOOKING_REFUND' }, _sum: { amount: true } });
       const { held } = netBookingFigures({
         status: 'CANCELLED',
@@ -204,7 +203,7 @@ export class BookingCancellationService {
       const kept = held - halalas(booking.compensation?.amount ?? 0);
       await this.invoices.credit(tx, {
         bookingId: booking.id,
-        amount: halalas(invoice.total) + halalas(debits._sum.total ?? 0) - kept - halalas(notes._sum.total ?? 0),
+        amount: invoiced.sold - kept - invoiced.credited,
         reason: options.note ?? 'إلغاء الحجز',
         actorId: options.reviewedById,
       });
