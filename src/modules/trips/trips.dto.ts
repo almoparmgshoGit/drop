@@ -500,6 +500,12 @@ export class CreateTripDto {
   @IsString({ each: true })
   images?: string[];
 
+  /** «صورة الموقع»: the website card's photo (an uploaded /trips/images URL); empty or null removes it. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  webImageUrl?: string | null;
+
   @IsOptional()
   @IsArray()
   @ArrayMaxSize(30)

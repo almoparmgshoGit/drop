@@ -625,6 +625,8 @@ model Trip {
   destination                String
   /// The station within the origin city, shown beside it in the app.
   departureStation           String?
+  /// «صورة الموقع»: a photo without writing for the website's program cards, which crop it wide. Null uses the trip's photos.
+  webImageUrl                String?
   departureTime              DateTime
   /// When the trip ends and its bus and crew are free again: on a round trip, that is the return.
   arrivalTime                DateTime

@@ -1265,6 +1265,7 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
         bookingOpensAt: options.bookingOpensAt ?? null,
         seats: { createMany: { data: seatNumbers.map((seatNumber) => ({ seatNumber })) } },
         images: { create: source.images.map(({ url }) => ({ url })) },
+        webImageUrl: source.webImageUrl,
         // Clock times keep their distance from the departure, so a copy at another hour gathers at the matching hour.
         boardingPoints: { create: source.boardingPoints.map(({ name, time, address, lat, lng, area }) => ({ name, time: shiftClock(time, source.departureTime, departure), address, lat, lng, area })) },
         // Each extra departure keeps its distance from the trip's own.
@@ -2162,6 +2163,7 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
             createMany: { data: seatNumbers.map((seatNumber) => ({ seatNumber })) },
           },
           images: dto.images?.length ? { create: dto.images.map((url) => ({ url })) } : undefined,
+          webImageUrl: dto.webImageUrl?.trim() || null,
           boardingPoints: dto.boardingPoints?.length
             ? { create: dto.boardingPoints.map((bp) => this.toBoardingPoint(bp)) }
             : undefined,
@@ -2771,6 +2773,7 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
           origin: dto.origin,
           destination: dto.destination,
           departureStation: dto.departureStation === undefined ? undefined : dto.departureStation?.trim() || null,
+          webImageUrl: dto.webImageUrl === undefined ? undefined : dto.webImageUrl?.trim() || null,
           originWaitMinutes: dto.originWaitMinutes,
           originStopSaleMinutes: dto.originStopSaleMinutes,
           arrivalPlace: dto.arrivalPlace === undefined ? undefined : dto.arrivalPlace?.trim() || null,

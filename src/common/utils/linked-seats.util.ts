@@ -299,10 +299,10 @@ export async function takeLinkedSeats(
   options: { returnsOnOtherLeg?: boolean; ridesBack?: boolean; journeySeats?: Map<string, string[]> } = {},
 ): Promise<number> {
   // A way-there passenger who comes back elsewhere, or not at all (ذهاب فقط), leaves the seat on the reverse for sale.
-  if (options.returnsOnOtherLeg || options.ridesBack === false) {
-    const trip = await tx.trip.findUnique({ where: { id: tripId }, select: { reverseOfTripId: true } });
-    if (trip && !trip.reverseOfTripId) return 0;
-  }
+  // Likewise a passenger riding only the way back (a package or journey whose way there is another trip, or عودة فقط) was
+  // never on this reverse's way there: the seat stays on sale there (Monday's package back on Wednesday's R leaves
+  // Wednesday's D seats free).
+  if (options.returnsOnOtherLeg || options.ridesBack === false) return 0;
   const linkedId = await linkedTripId(tx, tripId);
   if (!linkedId) return 0;
   // The same journey's own leg on the linked trip already holds these numbers there (D003 seat 5 out, R003 seat 5 back):
@@ -388,10 +388,12 @@ export async function retakeReturnSeats(tx: Prisma.TransactionClient, outboundId
 export async function holdLinkedSeats(tx: Prisma.TransactionClient, tripId: string, seatNumbers: string[], hold: { userId: string; heldUntil: Date }, available: Prisma.SeatWhereInput) {
   const linkedId = await linkedTripId(tx, tripId);
   if (!linkedId) return;
-  const existing = (await tx.seat.findMany({ where: { tripId: linkedId, seatNumber: { in: seatNumbers } }, select: { seatNumber: true } })).map((seat) => seat.seatNumber);
+  // A number already sold there is not raced for: it belongs to a passenger of that direction only (a package or journey
+  // coming back from another trip), and takeLinkedSeats decides at checkout whether this journey needs it there at all.
+  const existing = (await tx.seat.findMany({ where: { tripId: linkedId, seatNumber: { in: seatNumbers }, isBooked: false }, select: { seatNumber: true } })).map((seat) => seat.seatNumber);
   if (existing.length === 0) return;
   const held = await tx.seat.updateMany({
-    where: { tripId: linkedId, seatNumber: { in: seatNumbers }, ...available },
+    where: { tripId: linkedId, seatNumber: { in: existing }, ...available },
     data: { heldByUserId: hold.userId, heldUntil: hold.heldUntil },
   });
   // The ones just held are this customer's, so whatever is still not free to them is what someone else has.
