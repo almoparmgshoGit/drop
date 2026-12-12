@@ -88,6 +88,8 @@ export class BookingsController {
   @RequirePermission('cancellations.review', 'cancellations.approve')
   @ApiOperation({ summary: 'Approve or reject a pending cancellation request' })
   async reviewCancellation(@Req() req, @Param('id') id: string, @Body() dto: ReviewCancellationDto) {
+    // The same reach as a direct cancellation: a booking the reviewer may see (own branch, or shared in their city).
+    await this.admin.assertVisible(req.user, id);
     return this.bookingsService.reviewCancellation(req.user, id, dto, req.ip);
   }
 

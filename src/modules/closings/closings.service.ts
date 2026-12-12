@@ -1,11 +1,13 @@
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { ClosingKind, ClosingPeriod, CollectionMethod, Prisma } from '@prisma/client';
 import { PrismaService } from '../../common/services/prisma.service';
+import { branchLimitOf, FINANCE_ALL_BRANCHES, ScopedActor } from '../../common/utils/branch-scope.util';
 import { halalas } from '../../common/utils/payment.util';
 import { riyadhDate, riyadhDaysRange } from '../../common/utils/time.util';
 import { journeyCodeOf } from '../../common/utils/trip-code.util';
 import { BusAccountsService } from '../buses/bus-accounts.service';
 import { TripAccountsService } from '../invoices/trip-accounts.service';
+import { kpisOfColumn, limitColumns, visibleColumnKey } from './branch-columns.util';
 import { ApproveClosingDto, ClosingQuery, ClosingsListQuery } from './closings.dto';
 import { FixedExpensesService } from './fixed-expenses.service';
 import { EXPENSE_CATEGORY_LABELS } from './general-expenses.service';
@@ -50,6 +52,71 @@ type Scope = {
 };
 
 type Line = { key: string; label: string; amount: number };
+
+/**
+ * The branch a report is limited to: undefined for every branch, null for the head office's own records (no branch),
+ * otherwise one branch's id.
+ */
+type BranchLimit = string | null | undefined;
+/** For a column that may be empty (head-office records). */
+const nullableBranch = (branch: BranchLimit) => (branch === undefined ? {} : { branchId: branch });
+/** For a column every row fills (drawers, custodies): the head office has none of its own. */
+const requiredBranch = (branch: BranchLimit) => (branch === undefined ? {} : { branchId: branch ?? { in: [] as string[] } });
+const HQ_NAME = 'الإدارة العامة';
+
+/** The summary lines and totals, from the sections shown. */
+const summarize = (sections: {
+  trips: { totals: { tickets: number; otherIncome: number; hotels: number; bus: number; driver: number; admin: number; other: number; remaining: number } } | null;
+  rents: { premises: { total: number } | null } | null;
+  fixed: { total: number } | null;
+  offices: { generalTotal: number; custodyTotal: number } | null;
+  employees: { totals: { gross: number; gosiEmployer: number; settlements: number } } | null;
+  collections: { totals: { received: number; refunds: number; net: number } } | null;
+}) => {
+  const { trips, rents, fixed, offices, employees, collections } = sections;
+  const revenue: Line[] = [];
+  const expenses: Line[] = [];
+  if (trips) {
+    const t = trips.totals;
+    revenue.push({ key: 'tickets', label: 'إيرادات التذاكر', amount: t.tickets }, { key: 'otherIncome', label: 'إيرادات أخرى للرحلات', amount: t.otherIncome });
+    expenses.push(
+      { key: 'hotels', label: 'الفنادق والسكن', amount: t.hotels },
+      { key: 'bus', label: 'إيجار الباصات', amount: t.bus },
+      { key: 'driver', label: 'أجرة السائقين', amount: t.driver },
+      { key: 'admin', label: 'مصاريف إدارية للرحلات', amount: t.admin },
+      { key: 'other', label: 'مصاريف أخرى للرحلات', amount: t.other },
+    );
+  }
+  if (rents?.premises) expenses.push({ key: 'premisesRent', label: 'إيجارات المقرات والمكاتب', amount: rents.premises.total });
+  if (fixed) expenses.push({ key: 'fixedExpenses', label: 'المصاريف الثابتة المرحّلة (عقود الإيجار والفواتير)', amount: fixed.total });
+  if (offices) {
+    expenses.push({ key: 'officeExpenses', label: 'مصاريف المكاتب', amount: offices.generalTotal });
+    expenses.push({ key: 'officeCustody', label: 'عهد مصروفة على المكاتب', amount: offices.custodyTotal });
+  }
+  if (employees) {
+    expenses.push(
+      { key: 'salaries', label: 'الرواتب (الإجمالي)', amount: employees.totals.gross },
+      { key: 'gosiEmployer', label: 'حصة الشركة في التأمينات', amount: employees.totals.gosiEmployer },
+      { key: 'settlements', label: 'مخالصات نهاية الخدمة', amount: employees.totals.settlements },
+    );
+  }
+  const totalOf = (lines: Line[]) => sar(lines.reduce((sum, line) => sum + money(line.amount), 0));
+  const revenueTotal = totalOf(revenue);
+  const expensesTotal = totalOf(expenses);
+  return {
+    revenueLines: revenue,
+    expenseLines: expenses,
+    revenue: revenueTotal,
+    expenses: expensesTotal,
+    net: sar(money(revenueTotal) - money(expensesTotal)),
+    cashFlow: collections && {
+      received: collections.totals.received,
+      refunds: collections.totals.refunds,
+      net: collections.totals.net,
+      remaining: trips?.totals.remaining ?? 0,
+    },
+  };
+};
 
 @Injectable()
 export class ClosingsService {
@@ -108,9 +175,11 @@ export class ClosingsService {
   }
 
   /** The closing as it stands now, every section worked out from the live records. */
-  async preview(query: ClosingQuery) {
+  async preview(query: ClosingQuery, actor?: ScopedActor) {
     const scope = await this.scopeOf(query);
-    const report = await this.build(scope);
+    // An employee held to one branch gets that branch's closing only.
+    const limit = await branchLimitOf(this.prisma, actor, FINANCE_ALL_BRANCHES);
+    const report = await this.build(scope, limit.all ? undefined : limit.branchId);
     const existing = await this.standingClosing(scope);
     return { ...report, approved: existing && { id: existing.id, number: existing.number, createdAt: existing.createdAt, createdByName: existing.createdByName } };
   }
@@ -154,9 +223,10 @@ export class ClosingsService {
     }
   }
 
-  async list(query: ClosingsListQuery) {
+  async list(query: ClosingsListQuery, actor?: ScopedActor) {
     const page = query.page ?? 1;
     const where: Prisma.AccountClosingWhereInput = query.kind ? { kind: query.kind } : {};
+    const limit = await branchLimitOf(this.prisma, actor, FINANCE_ALL_BRANCHES);
     const [rows, total] = await Promise.all([
       this.prisma.accountClosing.findMany({
         where,
@@ -186,6 +256,16 @@ export class ClosingsService {
       }),
       this.prisma.accountClosing.count({ where }),
     ]);
+    // The saved figures are the whole company's: an employee held to one branch sees their branch's part of each.
+    const limited = new Map<string, { revenue: number; expenses: number; net: number }>();
+    if (!limit.all && rows.length) {
+      const branchName = await this.branchNameOf(limit.branchId);
+      const reports = await this.prisma.accountClosing.findMany({ where: { id: { in: rows.map((row) => row.id) } }, select: { id: true, report: true } });
+      for (const saved of reports) {
+        const { summary } = this.limitSavedReport(saved.report as Record<string, any>, limit.branchId, branchName);
+        limited.set(saved.id, { revenue: summary?.revenue ?? 0, expenses: summary?.expenses ?? 0, net: summary?.net ?? 0 });
+      }
+    }
     return {
       page,
       pageSize: PAGE_SIZE,
@@ -198,15 +278,20 @@ export class ClosingsService {
         revenue: Number(row.revenue),
         expenses: Number(row.expenses),
         net: Number(row.net),
+        ...limited.get(row.id),
       })),
     };
   }
 
-  async get(id: string) {
+  async get(id: string, actor?: ScopedActor) {
     const row = await this.prisma.accountClosing.findUnique({ where: { id } });
     if (!row) throw new NotFoundException('التقفيل غير موجود');
+    const limit = await branchLimitOf(this.prisma, actor, FINANCE_ALL_BRANCHES);
+    const report = limit.all
+      ? (row.report as Record<string, unknown>)
+      : this.limitSavedReport(row.report as Record<string, any>, limit.branchId, await this.branchNameOf(limit.branchId));
     return {
-      ...(row.report as Record<string, unknown>),
+      ...report,
       approved: { id: row.id, number: row.number, createdAt: row.createdAt, createdByName: row.createdByName, note: row.note, voidedAt: row.voidedAt, voidedByName: row.voidedByName, voidReason: row.voidReason },
     };
   }
@@ -232,52 +317,167 @@ export class ClosingsService {
     });
   }
 
+  private async branchNameOf(branchId: string | null) {
+    if (!branchId) return null;
+    return (await this.prisma.branch.findUnique({ where: { id: branchId }, select: { name: true } }))?.name ?? null;
+  }
+
+  /**
+   * A saved closing cut down to one branch (null: the head office), for an employee held to it. Saved rows carry branch
+   * names rather than ids, so they are matched by name; what belongs to no branch (the trips, the bus offices) is the head
+   * office's, as in a live closing limited to a branch. The totals are worked out again from the rows that remain.
+   */
+  private limitSavedReport(report: Record<string, any>, branchId: string | null, branchName: string | null) {
+    const hq = branchId === null;
+    const name = hq ? HQ_NAME : branchName;
+    const s = (report.sections ?? {}) as Record<string, any>;
+    const sumOf = (rows: any[], key: string) => sar(rows.reduce((total: number, row: any) => total + money(row?.[key]), 0));
+    const countOf = (rows: any[], key: string) => rows.reduce((total: number, row: any) => total + (Number(row?.[key]) || 0), 0);
+
+    const trips = hq ? (s.trips ?? null) : null;
+
+    let collections = s.collections ?? null;
+    if (collections) {
+      // The head office: collections without a branch (and the marketers'), the app's money and refunds to cards.
+      const branches = (collections.branches ?? []).filter((row: any) => (hq ? row.name === 'بدون فرع' || String(row.name).startsWith('المسوّقون') : row.name === name));
+      const keyOf: Record<string, string> = { CASH: 'cash', NETWORK: 'network', TRANSFER: 'transfer' };
+      const methods = (collections.methods ?? []).map((row: any) => (row.method === 'ONLINE' ? (hq ? row : { ...row, count: 0, amount: 0 }) : { ...row, count: 0, amount: sumOf(branches, keyOf[row.method]) }));
+      // A refund paid from a drawer is not split by branch in the saved closing, so a branch's is left at zero.
+      const refunds = (collections.refunds ?? []).map((row: any) => (hq && row.key !== 'cash' ? row : { ...row, count: 0, amount: 0 }));
+      const received = methods.reduce((total: number, row: any) => total + money(row.amount), 0);
+      const refunded = refunds.filter((row: any) => row.key !== 'wallet').reduce((total: number, row: any) => total + money(row.amount), 0);
+      const online = methods.find((row: any) => row.method === 'ONLINE');
+      collections = {
+        ...collections,
+        methods,
+        refunds,
+        branches,
+        totals: {
+          operations: countOf(branches, 'count') + (Number(online?.count) || 0),
+          received: sar(received),
+          refunds: sar(refunded),
+          walletRefunds: sumOf(refunds.filter((row: any) => row.key === 'wallet'), 'amount'),
+          net: sar(received - refunded),
+        },
+      };
+    }
+
+    let cash = s.cash ?? null;
+    if (cash) {
+      const rows = hq ? [] : (cash.rows ?? []).filter((row: any) => row.name === name);
+      const keys = ['receipts', 'refunds', 'custodyIssued', 'custodyReturned', 'advancesIssued', 'advancesRepaid', 'salaries', 'expensesPaid', 'remitted', 'cashIn', 'cashOut', 'net', 'differences'];
+      cash = {
+        ...cash,
+        rows,
+        totals: { sessions: countOf(rows, 'sessions'), open: countOf(rows, 'open'), receiptCount: countOf(rows, 'receiptCount'), ...Object.fromEntries(keys.map((key) => [key, sumOf(rows, key)])) },
+      };
+    }
+
+    let rents = s.rents ?? null;
+    if (rents) {
+      const offices = hq ? (rents.offices ?? []) : [];
+      const premisesRows = rents.premises ? (rents.premises.rows ?? []).filter((row: any) => row.branchName === name) : null;
+      rents = {
+        ...rents,
+        offices,
+        officeTotals: { trips: countOf(offices, 'trips'), rental: sumOf(offices, 'rental'), deductions: sumOf(offices, 'deductions'), due: sumOf(offices, 'due'), paid: sumOf(offices, 'paid'), remaining: sumOf(offices, 'remaining') },
+        premises: premisesRows && { rows: premisesRows, total: sumOf(premisesRows, 'amount') },
+      };
+    }
+
+    let offices = s.offices ?? null;
+    if (offices) {
+      const rows = (offices.rows ?? []).filter((row: any) => row.branchName === name);
+      const custodies = hq ? [] : (offices.custodies ?? []).filter((row: any) => row.branchName === name);
+      const byCategory = new Map<string, { label: string; count: number; amount: number }>();
+      for (const row of rows) {
+        const entry = byCategory.get(row.categoryLabel) ?? { label: row.categoryLabel, count: 0, amount: 0 };
+        entry.count += 1;
+        entry.amount += money(row.amount);
+        byCategory.set(row.categoryLabel, entry);
+      }
+      const generalTotal = sumOf(rows, 'amount');
+      const custodyTotal = sumOf(custodies, 'spent');
+      offices = {
+        ...offices,
+        byCategory: [...byCategory.values()].map((row) => ({ ...row, amount: sar(row.amount) })).sort((a, b) => b.amount - a.amount),
+        byBranch: (offices.byBranch ?? []).filter((row: any) => row.name === name || (!hq && row.name === `${name} (عهد)`)),
+        rows,
+        custodies,
+        generalTotal,
+        custodyTotal,
+        total: sar(money(generalTotal) + money(custodyTotal)),
+      };
+    }
+
+    let employees = s.employees ?? null;
+    if (employees) {
+      const rows = (employees.rows ?? []).filter((row: any) => (row.branch ?? null) === (hq ? null : name));
+      const keys = ['gross', 'deductions', 'net', 'gosiEmployer', 'advanceIssued', 'advanceRepaid', 'advanceBalance', 'custodyIssued', 'custodySpent', 'custodyReturned', 'custodyOpen', 'cash', 'network', 'transfer', 'collected'];
+      const totals = { employees: rows.length, ...Object.fromEntries(keys.map((key) => [key, sumOf(rows, key)])), collectedCount: countOf(rows, 'collectedCount'), settlements: sumOf(rows, 'settlement') } as Record<string, number>;
+      const payrolls = (employees.payrolls ?? []) as any[];
+      employees = {
+        ...employees,
+        rows,
+        totals,
+        // The saved payrolls are the company's; one month's is the branch's employees' lines, a longer period's cannot be split by month.
+        payrolls: payrolls.map((run) =>
+          payrolls.length === 1
+            ? { ...run, employees: rows.filter((row: any) => money(row.gross) > 0).length, gross: totals.gross, deductions: totals.deductions, net: totals.net, gosiEmployer: totals.gosiEmployer }
+            : { ...run, employees: 0, gross: 0, deductions: 0, net: 0, gosiEmployer: 0 },
+        ),
+      };
+    }
+
+    let fixed = s.fixed ?? null;
+    if (fixed) {
+      const rows = (fixed.rows ?? []).filter((row: any) => (hq ? row.scope === HQ_NAME || row.scope === 'كل الفروع' : row.scope === name));
+      fixed = { ...fixed, rows, total: sumOf(rows, 'amount') };
+    }
+
+    const limited: Record<string, any> = {
+      ...report,
+      summary: summarize({ trips, rents, fixed, offices, employees, collections }),
+      // The saved warnings count the whole company's open items.
+      warnings: hq ? (report.warnings ?? []) : [],
+      sections: { ...s, trips, collections, cash, rents, offices, employees, fixed },
+    };
+    // The monthly settlement saved with the closing: only the employee's own column.
+    if (report.settlement) {
+      const key = visibleColumnKey(branchId);
+      const settlement = report.settlement as Record<string, any>;
+      const statement = settlement.statement ? limitColumns(settlement.statement, key) : settlement.statement;
+      limited.settlement = {
+        ...settlement,
+        statement,
+        cashFlow: settlement.cashFlow ? limitColumns(settlement.cashFlow, key) : settlement.cashFlow,
+        kpis: settlement.kpis && statement ? kpisOfColumn(settlement.kpis, statement) : settlement.kpis,
+      };
+    }
+    return limited;
+  }
+
   // ───────────────────────────── the report ─────────────────────────────
 
-  private async build(scope: Scope) {
+  /**
+   * `branch` limits every section to one branch (null: the head office's own records). The trips and the bus offices
+   * belong to no branch, so a branch's closing leaves them out; the head office's keeps them.
+   */
+  private async build(scope: Scope, branch?: BranchLimit) {
     const { kind } = scope;
     const withTrips = kind !== 'EMPLOYEES';
-    const trips = withTrips ? await this.tripsSection(scope) : null;
-    const legIds = trips?.legIds ?? [];
+    const allTrips = withTrips ? await this.tripsSection(scope) : null;
+    const legIds = allTrips?.legIds ?? [];
+    const trips = typeof branch === 'string' ? null : allTrips;
     // A trip closing counts what its own bookings brought in, whenever paid; the comprehensive one, the money that moved in the period.
     const [collections, cash, rents, offices, employees, fixed] = await Promise.all([
-      withTrips ? this.collectionsSection(kind === 'TRIPS' ? { legIds } : { range: scope.range }) : null,
-      kind === 'COMPREHENSIVE' ? this.cashSection(scope) : null,
-      withTrips && scope.period !== 'TRIP' ? this.rentsSection(scope, kind === 'COMPREHENSIVE') : null,
-      kind === 'COMPREHENSIVE' ? this.officesSection(scope) : null,
-      kind !== 'TRIPS' ? this.employeesSection(scope) : null,
-      kind === 'COMPREHENSIVE' ? this.fixedSection(scope) : null,
+      withTrips ? this.collectionsSection(kind === 'TRIPS' ? { legIds } : { range: scope.range }, branch) : null,
+      kind === 'COMPREHENSIVE' ? this.cashSection(scope, branch) : null,
+      withTrips && scope.period !== 'TRIP' ? this.rentsSection(scope, kind === 'COMPREHENSIVE', branch) : null,
+      kind === 'COMPREHENSIVE' ? this.officesSection(scope, branch) : null,
+      kind !== 'TRIPS' ? this.employeesSection(scope, branch) : null,
+      kind === 'COMPREHENSIVE' ? this.fixedSection(scope, branch) : null,
     ]);
-
-    const revenue: Line[] = [];
-    const expenses: Line[] = [];
-    if (trips) {
-      const t = trips.totals;
-      revenue.push({ key: 'tickets', label: 'إيرادات التذاكر', amount: t.tickets }, { key: 'otherIncome', label: 'إيرادات أخرى للرحلات', amount: t.otherIncome });
-      expenses.push(
-        { key: 'hotels', label: 'الفنادق والسكن', amount: t.hotels },
-        { key: 'bus', label: 'إيجار الباصات', amount: t.bus },
-        { key: 'driver', label: 'أجرة السائقين', amount: t.driver },
-        { key: 'admin', label: 'مصاريف إدارية للرحلات', amount: t.admin },
-        { key: 'other', label: 'مصاريف أخرى للرحلات', amount: t.other },
-      );
-    }
-    if (rents?.premises) expenses.push({ key: 'premisesRent', label: 'إيجارات المقرات والمكاتب', amount: rents.premises.total });
-    if (fixed) expenses.push({ key: 'fixedExpenses', label: 'المصاريف الثابتة المرحّلة (عقود الإيجار والفواتير)', amount: fixed.total });
-    if (offices) {
-      expenses.push({ key: 'officeExpenses', label: 'مصاريف المكاتب', amount: offices.generalTotal });
-      expenses.push({ key: 'officeCustody', label: 'عهد مصروفة على المكاتب', amount: offices.custodyTotal });
-    }
-    if (employees) {
-      expenses.push(
-        { key: 'salaries', label: 'الرواتب (الإجمالي)', amount: employees.totals.gross },
-        { key: 'gosiEmployer', label: 'حصة الشركة في التأمينات', amount: employees.totals.gosiEmployer },
-        { key: 'settlements', label: 'مخالصات نهاية الخدمة', amount: employees.totals.settlements },
-      );
-    }
-    const totalOf = (lines: Line[]) => sar(lines.reduce((sum, line) => sum + money(line.amount), 0));
-    const revenueTotal = totalOf(revenue);
-    const expensesTotal = totalOf(expenses);
 
     return {
       kind,
@@ -288,20 +488,8 @@ export class ClosingsService {
       label: scope.label,
       trip: scope.trip,
       generatedAt: new Date(),
-      summary: {
-        revenueLines: revenue,
-        expenseLines: expenses,
-        revenue: revenueTotal,
-        expenses: expensesTotal,
-        net: sar(money(revenueTotal) - money(expensesTotal)),
-        cashFlow: collections && {
-          received: collections.totals.received,
-          refunds: collections.totals.refunds,
-          net: collections.totals.net,
-          remaining: trips?.totals.remaining ?? 0,
-        },
-      },
-      warnings: await this.warnings(scope, trips, employees),
+      summary: summarize({ trips, rents, fixed, offices, employees, collections }),
+      warnings: await this.warnings(scope, trips, employees, branch),
       sections: {
         trips: trips && { rows: trips.rows, totals: trips.totals },
         collections,
@@ -315,8 +503,10 @@ export class ClosingsService {
   }
 
   /** The month's share of every rent contract and recurring expense, and the variable bills paid for the period's months. */
-  private async fixedSection(scope: Scope) {
-    const rows = await this.fixed.monthsExpense(monthsBetween(scope.from.slice(0, 7), scope.to.slice(0, 7)));
+  private async fixedSection(scope: Scope, branch?: BranchLimit) {
+    const all = await this.fixed.monthsExpense(monthsBetween(scope.from.slice(0, 7), scope.to.slice(0, 7)));
+    // A branch's own contracts; the head office's are those without a branch (its own and the ones shared by every branch).
+    const rows = branch === undefined ? all : all.filter((row) => (row.branchId ?? null) === branch);
     const byContract = new Map<string, { title: string; categoryLabel: string; scope: string; months: number; amount: number }>();
     for (const row of rows) {
       const entry = byContract.get(row.id) ?? { title: row.title, categoryLabel: row.categoryLabel, scope: row.branchName ?? (row.allBranches ? 'كل الفروع' : 'الإدارة العامة'), months: 0, amount: 0 };
@@ -355,15 +545,17 @@ export class ClosingsService {
   }
 
   /** Money taken in by method (drawer, network, transfers, the app) and what went back out, with each branch's share. */
-  private async collectionsSection(filter: { legIds: string[] } | { range: { gte: Date; lt: Date } }) {
+  private async collectionsSection(filter: { legIds: string[] } | { range: { gte: Date; lt: Date } }, branch?: BranchLimit) {
     const byBooking = 'legIds' in filter;
     if (byBooking && filter.legIds.length === 0) return this.emptyCollections();
     const bookingWhere = byBooking ? { booking: { tripId: { in: filter.legIds } } } : { createdAt: filter.range };
+    // Limited to a branch: its own collections and drawer refunds; the app's money and refunds to cards are the head office's.
+    const onBranch = nullableBranch(branch);
     const [staff, online, refunds, branches] = await Promise.all([
-      this.prisma.bookingCollection.groupBy({ by: ['method', 'branchId'], where: bookingWhere, _sum: { amount: true }, _count: true }),
+      this.prisma.bookingCollection.groupBy({ by: ['method', 'branchId'], where: { ...bookingWhere, ...onBranch }, _sum: { amount: true }, _count: true }),
       // Staff collections are written to the register too, with who took them; what the app charged has nobody behind it.
-      this.prisma.paymentTransaction.groupBy({ by: ['method'], where: { ...bookingWhere, type: 'CHARGE', status: 'SUCCEEDED', processedById: null }, _sum: { amount: true }, _count: true }),
-      this.prisma.paymentTransaction.groupBy({ by: ['destination', 'branchId'], where: { ...bookingWhere, type: 'REFUND', status: 'SUCCEEDED' }, _sum: { amount: true }, _count: true }),
+      this.prisma.paymentTransaction.groupBy({ by: ['method'], where: { ...bookingWhere, ...onBranch, type: 'CHARGE', status: 'SUCCEEDED', processedById: null }, _sum: { amount: true }, _count: true }),
+      this.prisma.paymentTransaction.groupBy({ by: ['destination', 'branchId'], where: { ...bookingWhere, ...onBranch, type: 'REFUND', status: 'SUCCEEDED' }, _sum: { amount: true }, _count: true }),
       this.prisma.branch.findMany({ select: { id: true, name: true } }),
     ]);
     const branchName = new Map(branches.map((branch) => [branch.id, branch.name]));
@@ -441,9 +633,9 @@ export class ClosingsService {
   }
 
   /** Each branch's drawers over the period: what came in and went out of them, and how their closings counted. */
-  private async cashSection(scope: Scope) {
+  private async cashSection(scope: Scope, branch?: BranchLimit) {
     const sessions = await this.prisma.cashSession.findMany({
-      where: { businessDate: scope.days },
+      where: { businessDate: scope.days, ...requiredBranch(branch) },
       orderBy: [{ businessDate: 'asc' }, { openedAt: 'asc' }],
       select: { id: true, branchId: true, kind: true, status: true, openingBalance: true, countedCash: true, difference: true, branch: { select: { name: true } } },
     });
@@ -554,15 +746,19 @@ export class ClosingsService {
   }
 
   /** Bus rents by office (what each is owed, paid and still owed) and, in the comprehensive closing, the premises rents. */
-  private async rentsSection(scope: Scope, withPremises: boolean) {
+  private async rentsSection(scope: Scope, withPremises: boolean, branch?: BranchLimit) {
     const months = monthsBetween(scope.from.slice(0, 7), scope.to.slice(0, 7));
+    // The bus offices are paid by the company, not by a branch: a branch's closing leaves them out.
+    const withOffices = typeof branch !== 'string';
     const [tripOffices, paidOffices] = await Promise.all([
-      this.prisma.trip.findMany({
-        where: { departureTime: scope.range, tripStatus: { in: ['PUBLISHED', 'COMPLETED'] }, bus: { officeId: { not: null } } },
-        distinct: ['busId'],
-        select: { bus: { select: { officeId: true } } },
-      }),
-      this.prisma.busOfficePayment.findMany({ where: { month: { in: months }, voidedAt: null }, distinct: ['officeId'], select: { officeId: true } }),
+      withOffices
+        ? this.prisma.trip.findMany({
+            where: { departureTime: scope.range, tripStatus: { in: ['PUBLISHED', 'COMPLETED'] }, bus: { officeId: { not: null } } },
+            distinct: ['busId'],
+            select: { bus: { select: { officeId: true } } },
+          })
+        : [],
+      withOffices ? this.prisma.busOfficePayment.findMany({ where: { month: { in: months }, voidedAt: null }, distinct: ['officeId'], select: { officeId: true } }) : [],
     ]);
     const officeIds = [...new Set([...tripOffices.map((row) => row.bus!.officeId!), ...paidOffices.map((row) => row.officeId)])];
     const statements = await Promise.all(officeIds.map((id) => this.buses.statement(id, { from: scope.from, to: scope.to })));
@@ -585,7 +781,7 @@ export class ClosingsService {
     let premises: { rows: { number: number; branchName: string; description: string; supplierName: string | null; spentOn: string; method: CollectionMethod; amount: number }[]; total: number } | null = null;
     if (withPremises) {
       const rows = await this.prisma.generalExpense.findMany({
-        where: { voidedAt: null, category: 'OFFICE_RENT', spentOn: scope.days },
+        where: { voidedAt: null, category: 'OFFICE_RENT', spentOn: scope.days, ...nullableBranch(branch) },
         orderBy: { spentOn: 'asc' },
         select: { number: true, description: true, supplierName: true, spentOn: true, method: true, amount: true, branch: { select: { name: true } } },
       });
@@ -610,16 +806,16 @@ export class ClosingsService {
   }
 
   /** What running the offices cost: the general expenses register, and custodies settled without a trip. */
-  private async officesSection(scope: Scope) {
+  private async officesSection(scope: Scope, branch?: BranchLimit) {
     const [expenses, custodies] = await Promise.all([
       this.prisma.generalExpense.findMany({
         // One named on a trip is counted in that trip's account (the trips section), not here.
-        where: { voidedAt: null, tripId: null, category: { not: 'OFFICE_RENT' }, spentOn: scope.days },
+        where: { voidedAt: null, tripId: null, category: { not: 'OFFICE_RENT' }, spentOn: scope.days, ...nullableBranch(branch) },
         orderBy: { spentOn: 'asc' },
         select: { number: true, category: true, description: true, supplierName: true, spentOn: true, method: true, amount: true, vat: true, branchId: true, branch: { select: { name: true } } },
       }),
       this.prisma.custody.findMany({
-        where: { tripId: null, status: 'SETTLED', settledAt: scope.range },
+        where: { tripId: null, status: 'SETTLED', settledAt: scope.range, ...requiredBranch(branch) },
         orderBy: { settledAt: 'asc' },
         select: { number: true, purpose: true, recipientName: true, spentAmount: true, settledAt: true, branch: { select: { name: true } } },
       }),
@@ -666,7 +862,7 @@ export class ClosingsService {
   }
 
   /** Each employee's account for the period: salary, advances, custodies and what they collected. */
-  private async employeesSection(scope: Scope) {
+  private async employeesSection(scope: Scope, branch?: BranchLimit) {
     const months = monthsBetween(scope.from.slice(0, 7), scope.to.slice(0, 7));
     const [runs, advancesGiven, repayments, standingAdvances, custodiesIssued, custodiesSettled, openCustodies, collections, settlements] = await Promise.all([
       this.prisma.payrollRun.findMany({
@@ -680,7 +876,7 @@ export class ClosingsService {
           totalDeductions: true,
           totalNet: true,
           totalEmployerGosi: true,
-          lines: { select: { userId: true, name: true, jobName: true, branchName: true, gross: true, totalDeductions: true, net: true, advanceDeduction: true, gosiEmployer: true, paidAt: true } },
+          lines: { select: { userId: true, name: true, jobName: true, branchId: true, branchName: true, gross: true, totalDeductions: true, net: true, advanceDeduction: true, gosiEmployer: true, paidAt: true } },
         },
       }),
       this.prisma.salaryAdvance.findMany({ where: { disbursedAt: scope.range }, select: { userId: true, amount: true } }),
@@ -772,7 +968,15 @@ export class ClosingsService {
       }
     }
 
+    // Limited to a branch: only its own employees (the head office's: those without a branch).
+    let shownIds: Set<string> | null = null;
+    if (branch !== undefined) {
+      const ids = [...accounts.keys()];
+      const homes = ids.length ? await this.prisma.user.findMany({ where: { id: { in: ids } }, select: { id: true, branchId: true } }) : [];
+      shownIds = new Set(homes.filter((user) => (user.branchId ?? null) === branch).map((user) => user.id));
+    }
     const rows = [...accounts.entries()]
+      .filter(([userId]) => !shownIds || shownIds.has(userId))
       .map(([userId, account]) => ({
         userId,
         name: account.name ?? '—',
@@ -800,15 +1004,31 @@ export class ClosingsService {
       .sort((a, b) => a.name.localeCompare(b.name, 'ar'));
     const total = (key: Exclude<keyof (typeof rows)[number], 'userId' | 'name' | 'job' | 'branch' | 'salaryPaid' | 'collectedCount'>) => sar(rows.reduce((sum, row) => sum + money(row[key]), 0));
     return {
-      payrolls: runs.map((run) => ({
-        month: run.month,
-        status: run.status,
-        employees: run.employeeCount,
-        gross: Number(run.totalGross),
-        deductions: Number(run.totalDeductions),
-        net: Number(run.totalNet),
-        gosiEmployer: Number(run.totalEmployerGosi),
-      })),
+      payrolls: runs.map((run) => {
+        if (branch === undefined) {
+          return {
+            month: run.month,
+            status: run.status,
+            employees: run.employeeCount,
+            gross: Number(run.totalGross),
+            deductions: Number(run.totalDeductions),
+            net: Number(run.totalNet),
+            gosiEmployer: Number(run.totalEmployerGosi),
+          };
+        }
+        // A branch's share of the payroll: its own lines only.
+        const lines = run.lines.filter((line) => (line.branchId ?? null) === branch);
+        const sumOf = (pick: (line: (typeof lines)[number]) => Prisma.Decimal | number | null) => sar(lines.reduce((sum, line) => sum + money(pick(line)), 0));
+        return {
+          month: run.month,
+          status: run.status,
+          employees: lines.length,
+          gross: sumOf((line) => line.gross),
+          deductions: sumOf((line) => line.totalDeductions),
+          net: sumOf((line) => line.net),
+          gosiEmployer: sumOf((line) => line.gosiEmployer),
+        };
+      }),
       missingPayrolls: months.filter((month) => !runs.some((run) => run.month === month)),
       rows,
       totals: {
@@ -839,6 +1059,7 @@ export class ClosingsService {
     scope: Scope,
     trips: Awaited<ReturnType<ClosingsService['tripsSection']>> | null,
     employees: Awaited<ReturnType<ClosingsService['employeesSection']>> | null,
+    branch?: BranchLimit,
   ) {
     const list: string[] = [];
     if (trips) {
@@ -857,8 +1078,8 @@ export class ClosingsService {
     }
     if (scope.kind === 'COMPREHENSIVE') {
       const [openSessions, openCustodies] = await Promise.all([
-        this.prisma.cashSession.count({ where: { status: 'OPEN', businessDate: scope.days } }),
-        this.prisma.custody.count({ where: { status: 'OPEN', tripId: null, issuedAt: scope.range } }),
+        this.prisma.cashSession.count({ where: { status: 'OPEN', businessDate: scope.days, ...requiredBranch(branch) } }),
+        this.prisma.custody.count({ where: { status: 'OPEN', tripId: null, issuedAt: scope.range, ...requiredBranch(branch) } }),
       ]);
       if (openSessions) list.push(`${openSessions} صندوق يومي في الفترة لم يُقفل`);
       if (openCustodies) list.push(`${openCustodies} عهدة مكتبية صُرفت في الفترة ولم تُسوَّ`);

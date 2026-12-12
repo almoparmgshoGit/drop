@@ -125,7 +125,8 @@ export class CollectionsService {
     // Any cashier collects from any customer: a search reaches every booking (other branches, the app, marketers).
     // «كل الفروع» shows every branch's unpaid bookings to anyone who collects (client note 4: any cashier collects any booking).
     const everyBranch = !!query.allBranches && !query.branchId && actor.permissions.includes('collections.collect');
-    const searching = (!!query.q?.trim() && !query.branchId) || everyBranch;
+    // Searching past the branch is for whoever collects (collections.collect); anyone else's search stays inside their branch.
+    const searching = (!!query.q?.trim() && !query.branchId && actor.permissions.includes('collections.collect')) || everyBranch;
     // «المسندة لي» reaches the bookings assigned to them, whatever branch made them.
     const mine = !!query.mine;
     const branchScope = searching || mine ? {} : await this.branchScope(actor, query.branchId);

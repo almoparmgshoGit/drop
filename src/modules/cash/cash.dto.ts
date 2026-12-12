@@ -25,6 +25,13 @@ class BranchDetailsDto {
   @MaxLength(80)
   city?: string | null;
 
+  /** The district of the city the branch is in. */
+  @IsOptional()
+  @blankToNull()
+  @IsString()
+  @MaxLength(80)
+  district?: string | null;
+
   @IsOptional()
   @blankToNull()
   @IsString()

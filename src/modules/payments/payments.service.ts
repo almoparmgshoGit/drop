@@ -3,6 +3,7 @@ import { Prisma } from '@prisma/client';
 import { transactionCode } from '../../common/services/payment-ledger.service';
 import { PrismaService } from '../../common/services/prisma.service';
 import { csvFile } from '../../common/utils/csv.util';
+import { FINANCE_ALL_BRANCHES, ScopedActor, branchLimitOf } from '../../common/utils/branch-scope.util';
 import { halalas } from '../../common/utils/payment.util';
 import { riyadhDaysRange, riyadhMonth, riyadhMonthRange } from '../../common/utils/time.util';
 import { PAGE_SIZE, PaymentState, PaymentsQuery } from './payments.dto';
@@ -56,8 +57,17 @@ export class PaymentsService {
     return { month, range: days ?? riyadhMonthRange(month) };
   }
 
-  private buildWhere(query: PaymentsQuery, range: { gte: Date; lt: Date }): Prisma.PaymentTransactionWhereInput {
-    const where: Prisma.PaymentTransactionWhereInput = { createdAt: range,...(query.state && STATE_FILTER[query.state]) };
+  /**
+   * Without finance.all_branches the register holds only the operations of the employee's own branch's bookings; an
+   * employee without a branch (the head office) sees the bookings with no branch, the app's and online ones among them.
+   */
+  private async reach(actor?: ScopedActor | null): Promise<Prisma.PaymentTransactionWhereInput> {
+    const limit = await branchLimitOf(this.prisma, actor, FINANCE_ALL_BRANCHES);
+    return limit.all ? {} : { booking: { branchId: limit.branchId } };
+  }
+
+  private buildWhere(query: PaymentsQuery, range: { gte: Date; lt: Date }, reach: Prisma.PaymentTransactionWhereInput = {}): Prisma.PaymentTransactionWhereInput {
+    const where: Prisma.PaymentTransactionWhereInput = { createdAt: range,...(query.state && STATE_FILTER[query.state]), AND: [reach] };
     if (query.method) where.method = query.method;
     if (query.source) where.booking = { source: query.source };
     if (query.search) {
@@ -74,17 +84,18 @@ export class PaymentsService {
     return where;
   }
 
-  async list(query: PaymentsQuery) {
+  async list(query: PaymentsQuery, actor?: ScopedActor | null) {
     const { month, range } = this.period(query);
     const page = query.page ?? 1;
-    const where = this.buildWhere(query, range);
+    const reach = await this.reach(actor);
+    const where = this.buildWhere(query, range, reach);
     const succeededFrom = (source: 'APP' | 'BRANCH') =>
-      this.prisma.paymentTransaction.aggregate({ where: { createdAt: range, ...STATE_FILTER.SUCCEEDED, booking: { source } }, _count: true, _sum: { amount: true } });
+      this.prisma.paymentTransaction.aggregate({ where: { createdAt: range, ...STATE_FILTER.SUCCEEDED, booking: { source }, AND: [reach] }, _count: true, _sum: { amount: true } });
     const [items, total, groups, fromApp, fromBranches] = await Promise.all([
       this.prisma.paymentTransaction.findMany({ where, include: ROW_INCLUDE, orderBy: { number: 'desc' }, skip: (page - 1) * PAGE_SIZE, take: PAGE_SIZE }),
       this.prisma.paymentTransaction.count({ where }),
       // The cards describe the month as a whole, so the table's filters do not change them.
-      this.prisma.paymentTransaction.groupBy({ by: ['type', 'status', 'destination'], where: { createdAt: range }, _count: true, _sum: { amount: true } }),
+      this.prisma.paymentTransaction.groupBy({ by: ['type', 'status', 'destination'], where: { createdAt: range, AND: [reach] }, _count: true, _sum: { amount: true } }),
       succeededFrom('APP'),
       succeededFrom('BRANCH'),
     ]);
@@ -130,9 +141,9 @@ export class PaymentsService {
     };
   }
 
-  async exportCsv(actorId: string, query: PaymentsQuery, ip?: string) {
+  async exportCsv(actorId: string, query: PaymentsQuery, ip?: string, actor?: ScopedActor | null) {
     const { range } = this.period(query);
-    const rows = await this.prisma.paymentTransaction.findMany({ where: this.buildWhere(query, range), include: ROW_INCLUDE, orderBy: { number: 'desc' }, take: EXPORT_LIMIT });
+    const rows = await this.prisma.paymentTransaction.findMany({ where: this.buildWhere(query, range, await this.reach(actor)), include: ROW_INCLUDE, orderBy: { number: 'desc' }, take: EXPORT_LIMIT });
     // Exports carry customer data out of the system, and the audit interceptor only covers writes.
     await this.prisma.auditLog.create({
       data: { userId: actorId, action: 'GET /payments/export', entity: 'PaymentTransaction', ip, details: { filters: { ...query }, rows: rows.length } as Prisma.InputJsonValue },

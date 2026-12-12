@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Injectable } from '@nestjs/common';
 import { BookingStatus, Prisma } from '@prisma/client';
 import { BOOKING_TYPE_LABELS } from '../../common/booking-type-labels';
 import { PrismaService } from '../../common/services/prisma.service';
@@ -8,6 +8,7 @@ import { includedBedValue } from '../../common/utils/housing-price.util';
 import { halalas, netBookingFigures, paymentFigures } from '../../common/utils/payment.util';
 import { addDays, riyadhDate, riyadhDayRange } from '../../common/utils/time.util';
 import { tripRatingSummaries } from '../../common/utils/trip-ratings.util';
+import { FINANCE_ALL_BRANCHES, ScopedActor, branchLimitOf } from '../../common/utils/branch-scope.util';
 import { POINT_AREA_SELECT, bookingRoute } from '../../common/utils/booking-route.util';
 import { AppEventDto, DateBasis, ReportRangeQuery, ReportRecordsQuery } from './reports.dto';
 
@@ -283,10 +284,30 @@ export class ReportsService {
   private scopeWhere(query: ReportRangeQuery): Prisma.BookingWhereInput {
     const trip = this.tripScope(query);
     return {
-      ...(query.branchId && { branchId: query.branchId }),
+      ...this.branchWhere(query),
       ...(query.source && { source: query.source }),
       ...(Object.keys(trip).length > 0 && { trip }),
     };
+  }
+
+  /**
+   * The branch filter: the employee's own branch when they are held to it (null: the head office, which also holds the
+   * app's and online bookings), otherwise the branch the filter names, if any.
+   */
+  private branchWhere(query: ReportRangeQuery): Prisma.BookingWhereInput {
+    if (query.limitBranchId !== undefined) return { branchId: query.limitBranchId };
+    return query.branchId ? { branchId: query.branchId } : {};
+  }
+
+  /**
+   * Holds a report to the branch the actor may read: everything (or the branch asked for) with finance.all_branches,
+   * otherwise their own branch only, refusing another branch named in the filter.
+   */
+  async scoped<Q extends ReportRangeQuery>(query: Q, actor?: ScopedActor | null): Promise<Q> {
+    const limit = await branchLimitOf(this.prisma, actor, FINANCE_ALL_BRANCHES);
+    if (limit.all) return query;
+    if (query.branchId && query.branchId !== limit.branchId) throw new ForbiddenException('هذا الفرع خارج نطاق صلاحيتك');
+    return { ...query, branchId: undefined, limitBranchId: limit.branchId };
   }
 
   /** The bookings of a period by the chosen date, inside the filters. */
@@ -361,9 +382,15 @@ export class ReportsService {
   }
 
   /** What the filters can choose from. */
-  async filterOptions() {
+  async filterOptions(actor?: ScopedActor | null) {
+    // An employee held to their own branch is offered only it (none for the head office).
+    const limit = await branchLimitOf(this.prisma, actor, FINANCE_ALL_BRANCHES);
     const [branches, routes, rate] = await Promise.all([
-      this.prisma.branch.findMany({ orderBy: { name: 'asc' }, select: { id: true, name: true, isActive: true } }),
+      this.prisma.branch.findMany({
+        where: limit.all ? undefined : { id: limit.branchId ?? '-' },
+        orderBy: { name: 'asc' },
+        select: { id: true, name: true, isActive: true },
+      }),
       this.prisma.trip.groupBy({ by: ['origin', 'destination'], where: { tripStatus: { not: 'DRAFT' } }, _count: true }),
       this.vatRate(),
     ]);
@@ -873,7 +900,7 @@ export class ReportsService {
         bookings: {
           where: {
             status: { in: HOUSING_STAT_STATUSES },
-            ...(query.branchId && { branchId: query.branchId }),
+            ...this.branchWhere(query),
             ...(query.source && { source: query.source }),
           },
           select: { kind: true, roomChoice: true, stayHotelId: true, _count: { select: { passengers: { where: { cancelled: false } } } } },
@@ -982,6 +1009,11 @@ export class ReportsService {
     if (status === 'live') and.push({ status: { not: 'CANCELLED' } });
     else if (status === 'cancelled') and.push({ status: 'CANCELLED' });
     else if (status && status !== 'all' && (Object.values(BookingStatus) as string[]).includes(status)) and.push({ status: status as BookingStatus });
+    // A channel names a branch too: one outside the employee's own branch is refused like the branch filter.
+    if (query.limitBranchId !== undefined && query.channel && query.channel !== 'APP') {
+      const named = query.channel === UNKNOWN_KEY ? null : query.channel;
+      if (named !== query.limitBranchId) throw new ForbiddenException('هذا الفرع خارج نطاق صلاحيتك');
+    }
     if (query.channel) and.push(query.channel === 'APP' ? { source: 'APP' } : { source: 'BRANCH', branchId: query.channel === UNKNOWN_KEY ? null : query.channel });
     const field = (value: string | undefined, column: 'city' | 'nationality') =>
       value && and.push({ user: value === UNKNOWN_KEY ? { OR: [{ [column]: null }, { [column]: '' }] } : { [column]: value } });

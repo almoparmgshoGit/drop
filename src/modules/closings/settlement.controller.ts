@@ -47,8 +47,8 @@ export class SettlementController {
   @RequirePermission('closings.view', 'owner.confirm')
   @Throttle({ default: { limit: 30, ttl: 60_000 } })
   @ApiOperation({ summary: "A month's settlement: its figures, the branch statement, where the cash went and the eight checks" })
-  monthly(@Query() query: MonthQuery) {
-    return this.settlement.monthly(query.month);
+  monthly(@Req() req, @Query() query: MonthQuery) {
+    return this.settlement.monthly(query.month, req.user);
   }
 
   @Post('approve')
@@ -70,16 +70,16 @@ export class SettlementController {
   @RequirePermission('performance.view', 'owner.confirm')
   @Throttle({ default: { limit: 20, ttl: 60_000 } })
   @ApiOperation({ summary: "Each branch's revenue, costs and profit for a month, quarter or year, against the period before and last year" })
-  performance(@Query() query: PerformanceQuery) {
-    return this.settlement.performance(query.period, query.month);
+  performance(@Req() req, @Query() query: PerformanceQuery) {
+    return this.settlement.performance(query.period, query.month, req.user);
   }
 
   @Get('financial-indicators')
   @RequirePermission('performance.view', 'closings.view', 'owner.confirm')
   @Throttle({ default: { limit: 20, ttl: 60_000 } })
   @ApiOperation({ summary: 'The financial indicators report: income statement, operating ratios and break-even for a period' })
-  financialIndicators(@Query() query: FinancialIndicatorsQuery) {
-    return this.indicators.report(query.from, query.to);
+  financialIndicators(@Req() req, @Query() query: FinancialIndicatorsQuery) {
+    return this.indicators.report(query.from, query.to, req.user);
   }
 
   @Get('owner')
@@ -187,26 +187,26 @@ export class FixedExpensesController {
   @Get()
   @RequirePermission('fixed_expenses.view', 'fixed_expenses.manage', 'fixed_expenses.pay')
   @ApiOperation({ summary: 'Rents and recurring expenses, with the monthly total, dues soon and contracts ending soon' })
-  list() {
-    return this.fixed.list();
+  list(@Req() req) {
+    return this.fixed.list(req.user);
   }
 
   @Get('dues')
   @RequirePermission('fixed_expenses.view', 'fixed_expenses.manage', 'fixed_expenses.pay')
-  dues() {
-    return this.fixed.dues();
+  dues(@Req() req) {
+    return this.fixed.dues(req.user);
   }
 
   @Get('schedule')
   @RequirePermission('fixed_expenses.view', 'fixed_expenses.manage', 'fixed_expenses.pay')
-  schedule(@Query() query: MonthQuery) {
-    return this.fixed.schedule(query.month);
+  schedule(@Req() req, @Query() query: MonthQuery) {
+    return this.fixed.schedule(query.month, req.user);
   }
 
   @Get('payments')
   @RequirePermission('fixed_expenses.view', 'fixed_expenses.manage', 'fixed_expenses.pay')
-  payments(@Query() query: PaymentsQuery) {
-    return this.fixed.payments(query.page);
+  payments(@Req() req, @Query() query: PaymentsQuery) {
+    return this.fixed.payments(query.page, req.user);
   }
 
   @Post('payments')
@@ -226,8 +226,8 @@ export class FixedExpensesController {
 
   @Get('attachments/:id')
   @RequirePermission('fixed_expenses.view', 'fixed_expenses.manage', 'fixed_expenses.pay', 'owner.confirm')
-  async attachment(@Param('id') id: string) {
-    return download(await this.fixed.attachment(id));
+  async attachment(@Req() req, @Param('id') id: string) {
+    return download(await this.fixed.attachment(id, req.user));
   }
 
   @Post()
@@ -240,8 +240,8 @@ export class FixedExpensesController {
 
   @Put(':id')
   @RequirePermission('fixed_expenses.manage')
-  update(@Param('id') id: string, @Body() dto: SaveFixedExpenseDto) {
-    return this.fixed.update(id, dto);
+  update(@Req() req, @Param('id') id: string, @Body() dto: SaveFixedExpenseDto) {
+    return this.fixed.update(id, dto, req.user);
   }
 
   @Post(':id/stop')

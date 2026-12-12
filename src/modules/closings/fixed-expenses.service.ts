@@ -1,6 +1,7 @@
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { FixedExpenseCycle, FixedPaymentSource, GeneralExpenseCategory, Prisma } from '@prisma/client';
 import { PrismaService } from '../../common/services/prisma.service';
+import { assertBranchRecord, branchLimitOf, FINANCE_ALL_BRANCHES, ScopedActor } from '../../common/utils/branch-scope.util';
 import { halalas } from '../../common/utils/payment.util';
 import { riyadhDate } from '../../common/utils/time.util';
 import { toHalalas, toSar } from '../bookings/bookings.service';
@@ -105,16 +106,33 @@ export class FixedExpensesService {
 
   // ───────────────────────────── contracts ─────────────────────────────
 
-  async list() {
+  /** The contracts an employee may see: every one, or only their branch's (the head office's: those without a branch). */
+  private async contractScope(actor?: ScopedActor): Promise<Prisma.FixedExpenseWhereInput> {
+    const limit = await branchLimitOf(this.prisma, actor, FINANCE_ALL_BRANCHES);
+    return limit.all ? {} : { branchId: limit.branchId };
+  }
+
+  /** Refuses a contract of another branch to an employee held to their own. */
+  private async assertContract(actor: ScopedActor | undefined, id: string) {
+    const found = await this.prisma.fixedExpense.findUnique({ where: { id }, select: { id: true, branchId: true } });
+    if (!found) throw new NotFoundException('البند غير موجود');
+    await assertBranchRecord(this.prisma, actor, found.branchId, FINANCE_ALL_BRANCHES);
+    return found;
+  }
+
+  async list(actor?: ScopedActor) {
     const today = riyadhDate(new Date());
     await this.ensurePostings();
+    const scope = await this.contractScope(actor);
+    const limited = Object.keys(scope).length > 0;
     const [contracts, payments, ownerDebt] = await Promise.all([
       this.prisma.fixedExpense.findMany({
+        where: scope,
         orderBy: [{ stoppedAt: { sort: 'asc', nulls: 'first' } }, { category: 'asc' }, { number: 'asc' }],
         include: { branch: { select: { name: true } }, attachments: { select: { id: true, fileName: true, size: true }, orderBy: { createdAt: 'asc' } } },
       }),
-      this.prisma.fixedExpensePayment.findMany({ where: { voidedAt: null }, select: { expenseId: true, period: true, amount: true, paidOn: true } }),
-      this.prisma.fixedExpensePayment.aggregate({ where: { voidedAt: null, source: 'OWNER_PERSONAL' }, _sum: { amount: true } }),
+      this.prisma.fixedExpensePayment.findMany({ where: { voidedAt: null, expense: scope }, select: { expenseId: true, period: true, amount: true, paidOn: true } }),
+      this.prisma.fixedExpensePayment.aggregate({ where: { voidedAt: null, source: 'OWNER_PERSONAL', expense: scope }, _sum: { amount: true } }),
     ]);
     const active = (contract: Contract) => {
       const end = lastDayOf(contract);
@@ -167,7 +185,7 @@ export class FixedExpensesService {
     });
     const live = contracts.filter(active);
     const rents = live.filter((contract) => contract.category === 'OFFICE_RENT');
-    const dues = await this.dues();
+    const dues = await this.dues(actor);
     const soon = dues.items.filter((due) => due.kind !== 'RENEWAL' && due.daysLeft !== null && due.daysLeft <= 30);
     const ending = items.filter((item) => item.status === 'ENDING').sort((a, b) => (a.daysLeft ?? 0) - (b.daysLeft ?? 0));
     return {
@@ -183,7 +201,12 @@ export class FixedExpensesService {
       categories: Object.entries(EXPENSE_CATEGORY_LABELS).map(([key, label]) => ({ key, label })),
       cycles: Object.entries(CYCLE_LABELS).map(([key, label]) => ({ key, label })),
       // Every branch, so whoever manages the contracts can pick one without holding the drawers' permissions.
-      branches: await this.prisma.branch.findMany({ select: { id: true, name: true, isActive: true }, orderBy: [{ isActive: 'desc' }, { name: 'asc' }] }),
+      // An employee held to one branch picks only that branch.
+      branches: await this.prisma.branch.findMany({
+        where: limited ? { id: { in: scope.branchId ? [scope.branchId as string] : [] } } : {},
+        select: { id: true, name: true, isActive: true },
+        orderBy: [{ isActive: 'desc' }, { name: 'asc' }],
+      }),
     };
   }
 
@@ -200,6 +223,8 @@ export class FixedExpensesService {
   async create(actor: CashActor, dto: SaveFixedExpenseDto, files: UploadedInvoice[] = []) {
     this.validate(dto);
     await this.assertBranch(dto.branchId);
+    // An employee held to one branch adds contracts for that branch only.
+    await assertBranchRecord(this.prisma, actor, dto.branchId ?? null, FINANCE_ALL_BRANCHES);
     const contract = readInvoiceFiles(files, actor.userId);
     const saved = await this.prisma.fixedExpense.create({
       data: {
@@ -225,11 +250,12 @@ export class FixedExpensesService {
   }
 
   /** Edits apply from now on: a month already posted keeps the share it was charged. */
-  async update(id: string, dto: SaveFixedExpenseDto) {
+  async update(id: string, dto: SaveFixedExpenseDto, actor?: ScopedActor) {
     this.validate(dto);
     await this.assertBranch(dto.branchId);
-    const found = await this.prisma.fixedExpense.findUnique({ where: { id }, select: { id: true } });
-    if (!found) throw new NotFoundException('البند غير موجود');
+    await this.assertContract(actor, id);
+    // Nor can it be moved to another branch.
+    await assertBranchRecord(this.prisma, actor, dto.branchId ?? null, FINANCE_ALL_BRANCHES);
     const saved = await this.prisma.fixedExpense.update({
       where: { id },
       data: {
@@ -252,6 +278,7 @@ export class FixedExpensesService {
   }
 
   async stop(actor: CashActor, id: string, reason: string, stopOn = riyadhDate(new Date())) {
+    await this.assertContract(actor, id);
     const updated = await this.prisma.fixedExpense.updateMany({
       where: { id, stoppedAt: null },
       data: { stoppedAt: new Date(`${stopOn}T00:00:00Z`), stoppedByName: actor.name ?? null, stopReason: reason },
@@ -265,15 +292,19 @@ export class FixedExpensesService {
 
   async attach(actor: CashActor, id: string, files: UploadedInvoice[] = []) {
     if (!files.length) throw new BadRequestException('اختر ملف العقد');
-    if (!(await this.prisma.fixedExpense.count({ where: { id } }))) throw new NotFoundException('البند غير موجود');
+    await this.assertContract(actor, id);
     const rows = readInvoiceFiles(files, actor.userId);
     await this.prisma.fixedExpenseAttachment.createMany({ data: rows.map((row) => ({ ...row, expenseId: id })) });
     return { success: true };
   }
 
-  async attachment(id: string) {
-    const file = await this.prisma.fixedExpenseAttachment.findUnique({ where: { id } });
+  async attachment(id: string, actor?: ScopedActor) {
+    const file = await this.prisma.fixedExpenseAttachment.findUnique({
+      where: { id },
+      include: { expense: { select: { branchId: true } }, payment: { select: { expense: { select: { branchId: true } } } } },
+    });
     if (!file) throw new NotFoundException('الملف غير موجود');
+    await assertBranchRecord(this.prisma, actor, file.expense?.branchId ?? file.payment?.expense.branchId ?? null, FINANCE_ALL_BRANCHES);
     return file;
   }
 
@@ -283,11 +314,12 @@ export class FixedExpensesService {
    * What falls due, contract by contract: each cycle's payment on its due day, from the month the contract was entered up to
    * 90 days ahead, less what was already paid against it, and a contract's renewal once its end is near.
    */
-  async dues() {
+  async dues(actor?: ScopedActor) {
     const today = riyadhDate(new Date());
     const horizon = riyadhDate(new Date(Date.now() + 90 * DAY_MS));
+    const scope = await this.contractScope(actor);
     const [contracts, payments] = await Promise.all([
-      this.prisma.fixedExpense.findMany({ where: { OR: [{ stoppedAt: null }, { stoppedAt: { gte: new Date(`${today}T00:00:00Z`) } }] }, include: { branch: { select: { name: true } } } }),
+      this.prisma.fixedExpense.findMany({ where: { ...scope, OR: [{ stoppedAt: null }, { stoppedAt: { gte: new Date(`${today}T00:00:00Z`) } }] }, include: { branch: { select: { name: true } } } }),
       this.prisma.fixedExpensePayment.findMany({ where: { voidedAt: null }, select: { expenseId: true, period: true, amount: true } }),
     ]);
     const paidFor = (id: string, period: string) => payments.filter((row) => row.expenseId === id && row.period === period).reduce((sum, row) => sum + halalas(row.amount), 0);
@@ -374,11 +406,12 @@ export class FixedExpensesService {
   }
 
   /** Posting and paying side by side for the office rents, this month and the two after it. */
-  async schedule(from = riyadhDate(new Date()).slice(0, 7)) {
+  async schedule(from = riyadhDate(new Date()).slice(0, 7), actor?: ScopedActor) {
     await this.ensurePostings();
     const months = [from, addMonths(from, 1), addMonths(from, 2)];
+    const scope = await this.contractScope(actor);
     const contracts = await this.prisma.fixedExpense.findMany({
-      where: { category: 'OFFICE_RENT', stoppedAt: null },
+      where: { ...scope, category: 'OFFICE_RENT', stoppedAt: null },
       orderBy: { number: 'asc' },
       include: {
         branch: { select: { name: true } },
@@ -420,9 +453,12 @@ export class FixedExpensesService {
 
   // ───────────────────────────── payments ─────────────────────────────
 
-  async payments(page = 1) {
+  async payments(page = 1, actor?: ScopedActor) {
+    const scope = await this.contractScope(actor);
+    const where: Prisma.FixedExpensePaymentWhereInput = Object.keys(scope).length ? { expense: scope } : {};
     const [rows, total] = await Promise.all([
       this.prisma.fixedExpensePayment.findMany({
+        where,
         orderBy: { number: 'desc' },
         skip: (page - 1) * PAGE_SIZE,
         take: PAGE_SIZE,
@@ -432,7 +468,7 @@ export class FixedExpensesService {
           attachments: { select: { id: true, fileName: true, size: true }, orderBy: { createdAt: 'asc' } },
         },
       }),
-      this.prisma.fixedExpensePayment.count(),
+      this.prisma.fixedExpensePayment.count({ where }),
     ]);
     return {
       page,
@@ -473,6 +509,8 @@ export class FixedExpensesService {
 
     const contract = await this.prisma.fixedExpense.findUnique({ where: { id: dto.expenseId }, select: { id: true, branchId: true, startDate: true } });
     if (!contract) throw new NotFoundException('البند غير موجود');
+    // A contract shared by all branches (no branch) is still paid from whichever branch drawer pays it.
+    if (contract.branchId) await assertBranchRecord(this.prisma, actor, contract.branchId, FINANCE_ALL_BRANCHES);
     if (dto.period < dateOf(contract.startDate)!.slice(0, 7)) throw new BadRequestException('الفترة قبل بداية العقد');
 
     let branchId: string | null = null;
@@ -517,8 +555,9 @@ export class FixedExpensesService {
 
   /** A payment is never deleted: it is voided with its reason, and cash taken from a drawer goes back in by a reversing entry. */
   async void(actor: CashActor, id: string, reason: string) {
-    const payment = await this.prisma.fixedExpensePayment.findUnique({ where: { id }, select: { voidedAt: true, paidOn: true, source: true, branchId: true, amount: true } });
+    const payment = await this.prisma.fixedExpensePayment.findUnique({ where: { id }, select: { voidedAt: true, paidOn: true, source: true, branchId: true, amount: true, expense: { select: { branchId: true } } } });
     if (!payment) throw new NotFoundException('الدفعة غير موجودة');
+    if (payment.expense.branchId) await assertBranchRecord(this.prisma, actor, payment.expense.branchId, FINANCE_ALL_BRANCHES);
     if (payment.voidedAt) throw new ConflictException('هذه الدفعة ملغاة مسبقًا');
     await assertPeriodOpen(this.prisma, dateOf(payment.paidOn)!);
     if (payment.source === 'BRANCH_CASH' && payment.branchId) {

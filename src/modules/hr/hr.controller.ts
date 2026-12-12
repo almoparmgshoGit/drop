@@ -485,8 +485,8 @@ export class PayrollController {
   @Get()
   @RequirePermission('payroll.prepare', 'payroll.approve', 'payroll.pay', 'hr.salaries')
   @ApiOperation({ summary: 'Payrolls by month' })
-  list() {
-    return this.payroll.list();
+  list(@Req() req) {
+    return this.payroll.list(req.user);
   }
 
   @Post()
@@ -499,15 +499,15 @@ export class PayrollController {
   @Get('lines/:lineId')
   @RequirePermission('payroll.prepare', 'payroll.approve', 'payroll.pay', 'hr.salaries')
   @ApiOperation({ summary: 'A payslip with every item behind it' })
-  payslip(@Param('lineId') lineId: string) {
-    return this.payroll.payslip(lineId);
+  payslip(@Req() req, @Param('lineId') lineId: string) {
+    return this.payroll.payslip(lineId, req.user);
   }
 
   @Get(':id')
   @RequirePermission('payroll.prepare', 'payroll.approve', 'payroll.pay', 'hr.salaries')
   @ApiOperation({ summary: 'One payroll with its lines and warnings' })
-  detail(@Param('id') id: string) {
-    return this.payroll.detail(id);
+  detail(@Req() req, @Param('id') id: string) {
+    return this.payroll.detail(id, req.user);
   }
 
   @Post(':id/calculate')
@@ -520,8 +520,8 @@ export class PayrollController {
   @Delete(':id')
   @RequirePermission('hr.delete')
   @ApiOperation({ summary: 'Delete a draft payroll' })
-  remove(@Param('id') id: string) {
-    return this.payroll.remove(id);
+  remove(@Req() req, @Param('id') id: string) {
+    return this.payroll.remove(id, req.user);
   }
 
   @Post(':id/approve')
@@ -534,8 +534,8 @@ export class PayrollController {
   @Get(':id/payment-needs')
   @RequirePermission('payroll.approve', 'payroll.pay')
   @ApiOperation({ summary: 'How many salaries go by transfer and how many in cash, before approving and paying' })
-  paymentNeeds(@Param('id') id: string) {
-    return this.payroll.paymentNeeds(id);
+  paymentNeeds(@Req() req, @Param('id') id: string) {
+    return this.payroll.paymentNeeds(id, req.user);
   }
 
   @Post(':id/approve-and-pay')
@@ -556,7 +556,7 @@ export class PayrollController {
   @RequirePermission('payroll.pay')
   @ApiOperation({ summary: 'The transfers still to make, as a CSV for the bank' })
   async bankFile(@Req() req, @Param('id') id: string) {
-    const file = await this.payroll.bankFile(id);
+    const file = await this.payroll.bankFile(id, req.user);
     // Reads go unlogged, but this file carries every IBAN and salary, so taking it is recorded by hand.
     await this.core.db.auditLog.create({ data: { userId: req.user.userId, action: 'GET /hr/payroll/:id/bank-file', entity: 'PayrollRun', entityId: id, ip: req.ip, details: { name: file.fileName } } });
     const data = Buffer.from(file.content, 'utf8');

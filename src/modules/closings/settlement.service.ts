@@ -4,12 +4,14 @@ import { InvoiceLedgerService } from '../../common/services/invoice-ledger.servi
 import { NotificationsService } from '../../common/services/notifications.service';
 import { PrismaService } from '../../common/services/prisma.service';
 import { vatInside } from '../../common/utils/invoice.util';
+import { branchLimitOf, FINANCE_ALL_BRANCHES, ScopedActor } from '../../common/utils/branch-scope.util';
 import { halalas, netBookingFigures } from '../../common/utils/payment.util';
 import { riyadhDate, riyadhDaysRange } from '../../common/utils/time.util';
 import { toSar } from '../bookings/bookings.service';
 import { CashActor, CashService, custodyCode as custodyCodeOf } from '../cash/cash.service';
 import { marketersHeldTotal } from '../marketers/marketer-custody.util';
 import { columnOf, MARKETERS_COLUMN, SHARED_COLUMN, TripAccountsService } from '../invoices/trip-accounts.service';
+import { kpisOfColumn, limitColumns, visibleColumnKey } from './branch-columns.util';
 import { ClosingsService } from './closings.service';
 import { addMonths, FixedExpensesService, monthName } from './fixed-expenses.service';
 import { remittanceCode, RemittancesService } from './remittances.service';
@@ -344,7 +346,42 @@ export class SettlementService {
     return { closing, approval };
   }
 
-  async monthly(month = riyadhDate(new Date()).slice(0, 7)) {
+  /**
+   * The column an employee held to one branch may see (their branch's, or the head office's for one without a branch),
+   * or null for whoever sees every branch.
+   */
+  private async visibleColumn(actor?: ScopedActor) {
+    const limit = await branchLimitOf(this.prisma, actor, FINANCE_ALL_BRANCHES);
+    return limit.all ? null : { key: visibleColumnKey(limit.branchId), branchId: limit.branchId };
+  }
+
+  async monthly(month = riyadhDate(new Date()).slice(0, 7), actor?: ScopedActor) {
+    const view = await this.monthlyView(month);
+    const visible = await this.visibleColumn(actor);
+    if (!visible) return view;
+    // Only the employee's own column, with the totals and headline figures worked out from it alone.
+    const statement = limitColumns(view.statement as Parameters<typeof limitColumns>[0], visible.key);
+    const flow = view.cashFlow as Parameters<typeof limitColumns>[0] & Record<string, unknown>;
+    const [pending, unexplained] = visible.branchId
+      ? await Promise.all([
+          this.prisma.cashRemittance.aggregate({ where: { status: 'PENDING', branchId: visible.branchId }, _sum: { amount: true }, _count: true }),
+          this.prisma.cashRemittance.count({ where: { status: { in: ['DIFFERENCE', 'REJECTED'] }, justifiedAt: null, branchId: visible.branchId } }),
+        ])
+      : [null, 0];
+    return {
+      ...view,
+      kpis: kpisOfColumn(view.kpis as { revenueNote: string }, statement),
+      statement,
+      cashFlow: flow && {
+        ...limitColumns(flow, visible.key),
+        // The remittances waiting or unexplained: the branch's own (the head office remits nothing).
+        pending: { count: pending?._count ?? 0, amount: sar(halalas(pending?._sum.amount ?? 0)) },
+        unexplained,
+      },
+    };
+  }
+
+  private async monthlyView(month: string) {
     const today = riyadhDate(new Date());
     const from = `${month}-01`;
     const to = lastDayOf(month);
@@ -593,7 +630,8 @@ export class SettlementService {
     return { from: `${month}-01`, to: lastDayOf(month), label: monthName(month), previous: addMonths(month, -1), lastYear: addMonths(month, -12) };
   }
 
-  async performance(period: 'MONTH' | 'QUARTER' | 'YEAR' = 'MONTH', month = riyadhDate(new Date()).slice(0, 7)) {
+  async performance(period: 'MONTH' | 'QUARTER' | 'YEAR' = 'MONTH', month = riyadhDate(new Date()).slice(0, 7), actor?: ScopedActor) {
+    const visible = await this.visibleColumn(actor);
     const current = this.periodOf(period, month);
     const previous = this.periodOf(period, current.previous);
     const lastYear = this.periodOf(period, current.lastYear);
@@ -630,7 +668,11 @@ export class SettlementService {
         isNew: !prior || prior.revenue === 0,
       };
     });
-    const top = rows.filter((row) => row.kind === 'BRANCH').sort((a, b) => b.revenue - a.revenue)[0];
+    // An employee held to one branch: their own column only, and the headline figures are that column's.
+    const shownRows = visible ? rows.filter((row) => row.key === visible.key) : rows;
+    const totalOf = (data: typeof now) => (visible ? (data.figures.get(visible.key) ?? zero()) : data.total);
+    const [nowTotal, beforeTotal, yearAgoTotal] = [totalOf(now), totalOf(before), totalOf(yearAgo)];
+    const top = shownRows.filter((row) => row.kind === 'BRANCH').sort((a, b) => b.revenue - a.revenue)[0];
     return {
       period,
       month,
@@ -638,14 +680,14 @@ export class SettlementService {
       previousLabel: previous.label,
       lastYearLabel: lastYear.label,
       kpis: {
-        revenue: sar(now.total.revenue),
-        expenses: sar(expensesOf(now.total)),
-        net: sar(netOf(now.total)),
+        revenue: sar(nowTotal.revenue),
+        expenses: sar(expensesOf(nowTotal)),
+        net: sar(netOf(nowTotal)),
         topBranch: top && top.revenue > 0 ? top.name : null,
-        revenueChange: percent(now.total.revenue - before.total.revenue, before.total.revenue),
-        yearChange: percent(now.total.revenue - yearAgo.total.revenue, yearAgo.total.revenue),
+        revenueChange: percent(nowTotal.revenue - beforeTotal.revenue, beforeTotal.revenue),
+        yearChange: percent(nowTotal.revenue - yearAgoTotal.revenue, yearAgoTotal.revenue),
       },
-      rows,
+      rows: shownRows,
       estimated: estimated.map((key) => ({ key, label: monthName(key) })),
     };
   }

@@ -5,6 +5,7 @@ import { TripsService } from '../trips/trips.service';
 import { UsersService } from '../users/users.service';
 import { DriversService } from '../buses/drivers.service';
 import { TAX_RECORDS_KEPT_MESSAGE } from '../../common/utils/tax-records.util';
+import { cityBookingsWhere, loadCityScope } from '../../common/utils/branch-city.util';
 
 /** The tables whose rows can be picked together in the panel and stopped, shown again, or deleted. */
 export const BULK_ENTITIES = [
@@ -31,7 +32,8 @@ type Handler = {
   unlinkPermission?: string[];
   /** Deleting for good needs this one alone, whatever else the employee holds. */
   deletePermission: string;
-  inspect(ids: string[]): Promise<InspectedRow[]>;
+  /** With the actor, a table limited per employee (bookings) leaves out the rows they may not see. */
+  inspect(ids: string[], actor?: BulkActor): Promise<InspectedRow[]>;
   /** Deletes one row already found free of blockers. */
   remove(id: string, actor: BulkActor): Promise<void>;
   /** Stops (hidden) or restores rows; returns those left as they were, with why. */
@@ -91,7 +93,7 @@ export class BulkService {
   }
 
   async inspect(entity: string, actor: BulkActor, ids: string[]) {
-    return { items: await this.handler(entity, actor).inspect(this.ids(ids)) };
+    return { items: await this.handler(entity, actor).inspect(this.ids(ids), actor) };
   }
 
   /**
@@ -100,7 +102,7 @@ export class BulkService {
    */
   async remove(entity: string, actor: BulkActor, ids: string[]) {
     const handler = this.handler(entity, actor, 'delete');
-    const rows = await handler.inspect(this.ids(ids));
+    const rows = await handler.inspect(this.ids(ids), actor);
     const deleted: string[] = [];
     const skipped: { id: string; name: string; reason: string }[] = [];
     for (const row of rows) {
@@ -127,11 +129,11 @@ export class BulkService {
 
   async unlink(entity: string, actor: BulkActor, id: string, key: string) {
     const handler = this.handler(entity, actor, 'unlink');
-    const [row] = await handler.inspect([id]);
+    const [row] = await handler.inspect([id], actor);
     if (!row) throw new NotFoundException('العنصر غير موجود');
     if (!handler.unlink || !row.blockers.some((b) => b.unlink === key)) throw new BadRequestException('لا يمكن إلغاء هذا الربط من هنا');
     await handler.unlink(id, key);
-    const [after] = await handler.inspect([id]);
+    const [after] = await handler.inspect([id], actor);
     return after;
   }
 
@@ -217,14 +219,26 @@ export class BulkService {
 
   // ------------------------------------------------------------------ Bookings
 
+  /**
+   * The bookings an employee may act on, by the bookings page's rule: every one with bookings.all_branches; otherwise
+   * their branch's, a marketer's own (no branch) and those on their cities' trips; none for an employee without a branch.
+   */
+  private async visibleBookings(actor?: BulkActor): Promise<Prisma.BookingWhereInput> {
+    if (!actor || actor.permissions?.includes('bookings.all_branches')) return {};
+    const scope = await loadCityScope(this.prisma, actor.userId);
+    if (!scope.branchId) return { id: { in: [] } };
+    const marketers: Prisma.BookingWhereInput = { branchId: null, marketerId: { not: null } };
+    return { AND: [{ OR: [{ branchId: scope.branchId }, marketers, ...cityBookingsWhere(scope)] }] };
+  }
+
   private bookingsHandler(): Handler {
     const prisma = this.prisma;
     return {
       permission: 'bookings.manage_records',
       deletePermission: 'bookings.delete',
-      inspect: async (ids) => {
+      inspect: async (ids, actor) => {
         const bookings = await prisma.booking.findMany({
-          where: { id: { in: ids } },
+          where: { AND: [{ id: { in: ids } }, await this.visibleBookings(actor)] },
           select: {
             id: true,
             bookingReference: true,
@@ -258,9 +272,11 @@ export class BulkService {
           await tx.booking.delete({ where: { id } });
         });
       },
-      setHidden: async (ids, hidden) => {
-        await prisma.booking.updateMany({ where: { id: { in: ids } }, data: { appHidden: hidden } });
-        return [];
+      setHidden: async (ids, hidden, actor) => {
+        const visible = await prisma.booking.findMany({ where: { AND: [{ id: { in: ids } }, await this.visibleBookings(actor)] }, select: { id: true } });
+        const allowed = new Set(visible.map((row) => row.id));
+        await prisma.booking.updateMany({ where: { id: { in: [...allowed] } }, data: { appHidden: hidden } });
+        return ids.filter((id) => !allowed.has(id)).map((id) => ({ id, reason: 'هذا الحجز خارج نطاق فرعك' }));
       },
     };
   }

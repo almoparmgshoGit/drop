@@ -58,21 +58,24 @@ export class TripAccountsController {
   @Post('entries/:id/void')
   @RequirePermission('trip_accounts.manage')
   @ApiOperation({ summary: 'Void an entry; it stays on record with the reason' })
-  voidEntry(@Req() req, @Param('id') id: string, @Body() dto: VoidEntryDto) {
+  async voidEntry(@Req() req, @Param('id') id: string, @Body() dto: VoidEntryDto) {
+    await this.accounts.assertEntryReach(req.user, id);
     return this.accounts.voidEntry(req.user, id, dto.reason);
   }
 
   @Post('entries/:id/settle')
   @RequirePermission('trip_accounts.manage')
   @ApiOperation({ summary: "Mark a line that was due at the month's end as paid" })
-  settleEntry(@Req() req, @Param('id') id: string) {
+  async settleEntry(@Req() req, @Param('id') id: string) {
+    await this.accounts.assertEntryReach(req.user, id);
     return this.accounts.settleEntry(req.user, id);
   }
 
   @Get('attachments/:id')
   @RequirePermission('trip_accounts.view')
   @ApiOperation({ summary: 'Download an invoice attached to an entry' })
-  async attachment(@Param('id') id: string) {
+  async attachment(@Req() req, @Param('id') id: string) {
+    await this.accounts.assertAttachmentReach(req.user, id);
     const file = await this.accounts.attachment(id);
     return new StreamableFile(Buffer.from(file.data), {
       type: file.mimeType,
@@ -85,22 +88,24 @@ export class TripAccountsController {
   @Get(':id')
   @RequirePermission('trip_accounts.view')
   @ApiOperation({ summary: "One trip's own account, line by line" })
-  detail(@Param('id') id: string) {
-    return this.accounts.detail(id);
+  detail(@Req() req, @Param('id') id: string) {
+    return this.accounts.detail(id, req.user);
   }
 
   @Post(':id/entries')
   @RequirePermission('trip_accounts.manage')
   @UseInterceptors(FilesInterceptor('invoices', MAX_INVOICES, { limits: { fileSize: MAX_INVOICE_BYTES } }))
   @ApiOperation({ summary: 'Record an expense or other income on a trip, with its invoices' })
-  addEntry(@Req() req, @Param('id') id: string, @Body() dto: CreateEntryDto, @UploadedFiles() files?: UploadedInvoice[]) {
+  async addEntry(@Req() req, @Param('id') id: string, @Body() dto: CreateEntryDto, @UploadedFiles() files?: UploadedInvoice[]) {
+    await this.accounts.assertTripReach(req.user, id);
     return this.accounts.addEntry(req.user, id, dto, files);
   }
 
   @Post(':id/close')
   @RequirePermission('trip_accounts.manage')
   @ApiOperation({ summary: "Close an executed trip's account (financial closing); its lines are then final until reopened" })
-  close(@Req() req, @Param('id') id: string) {
+  async close(@Req() req, @Param('id') id: string) {
+    await this.accounts.assertTripReach(req.user, id);
     return this.accounts.close(req.user, id);
   }
 
@@ -115,14 +120,15 @@ export class TripAccountsController {
   @Get(':id/postings')
   @RequirePermission('trip_accounts.view')
   @ApiOperation({ summary: "The journey's profit postings to the branches: at closing and every adjustment since" })
-  postings(@Param('id') id: string) {
-    return this.accounts.postings(id);
+  postings(@Req() req, @Param('id') id: string) {
+    return this.accounts.postings(id, req.user);
   }
 
   @Patch(':id/tax-flags')
   @RequirePermission('trip_accounts.manage')
   @ApiOperation({ summary: 'Say whether the bus rent and hotel bills came with tax invoices' })
-  updateTaxFlags(@Param('id') id: string, @Body() dto: UpdateTaxFlagsDto) {
+  async updateTaxFlags(@Req() req, @Param('id') id: string, @Body() dto: UpdateTaxFlagsDto) {
+    await this.accounts.assertTripReach(req.user, id);
     return this.accounts.updateTaxFlags(id, dto);
   }
 }

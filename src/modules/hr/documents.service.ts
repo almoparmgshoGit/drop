@@ -44,18 +44,21 @@ export class DocumentsService {
   }
 
   /**
-   * Employee managers already see every employee on the employees page, so they reach every file here too;
-   * HR staff without that reach their own branch unless they hold hr.all_branches.
+   * Whose papers an actor reaches: every employee with hr.all_branches or branches.all (or an ADMIN), otherwise the
+   * staff of their own branch only — employees.view / employees.manage no longer open other branches' files.
    */
+  private async reach(actor: HrActor): Promise<Prisma.UserWhereInput> {
+    if (actor.role === 'ADMIN' || this.core.can(actor, 'hr.all_branches', 'branches.all')) return {};
+    return this.core.scopeWhere(actor);
+  }
+
   private async target(actor: HrActor, userId: string) {
-    if (this.core.can(actor, 'employees.view', 'employees.manage')) {
-      const user = await this.prisma.user.findFirst({ where: { id: userId, role: { not: 'PASSENGER' } }, select: { id: true, role: true, idType: true, birthDate: true } });
-      if (!user) throw new NotFoundException('الموظف غير موجود');
-      return user;
-    }
-    const user = await this.core.employee(actor, userId);
-    const identity = await this.prisma.user.findUniqueOrThrow({ where: { id: userId }, select: { idType: true, birthDate: true } });
-    return { id: user.id, role: user.role, idType: identity.idType, birthDate: identity.birthDate };
+    const user = await this.prisma.user.findFirst({
+      where: { id: userId, role: { not: 'PASSENGER' }, ...(await this.reach(actor)) },
+      select: { id: true, role: true, idType: true, birthDate: true },
+    });
+    if (!user) throw new NotFoundException('الموظف غير موجود أو خارج فرعك');
+    return user;
   }
 
   async list(actor: HrActor, userId: string) {
@@ -125,7 +128,7 @@ export class DocumentsService {
    */
   async expiring(actor: HrActor) {
     const limit = toDbDate(addDays(today(), EXPIRY_WINDOW_DAYS));
-    const scope = this.core.can(actor, 'employees.view', 'employees.manage') ? {} : await this.core.scopeWhere(actor);
+    const scope = await this.reach(actor);
     const working: Prisma.UserWhereInput = { role: { not: 'PASSENGER' }, blockedAt: null, NOT: { employeeProfile: { is: { status: 'TERMINATED' } } }, ...scope };
     const person = { id: true, name: true, phone: true, branch: { select: { name: true } } } as const;
 

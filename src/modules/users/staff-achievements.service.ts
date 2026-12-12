@@ -5,6 +5,10 @@ import { PrismaService } from '../../common/services/prisma.service';
 import { riyadhDayRange } from '../../common/utils/time.util';
 import { halalas } from '../../common/utils/payment.util';
 import { legOwed } from '../../common/utils/journey-money.util';
+import { branchLimitOf, ScopedActor } from '../../common/utils/branch-scope.util';
+
+/** Who sees every branch's staff figures; anyone else their own branch's (the head office's for an employee with no branch). */
+const ACHIEVEMENTS_ALL_BRANCHES = ['hr.all_branches', 'branches.all'];
 
 export type AchievementRange = { from?: string; to?: string };
 
@@ -119,10 +123,12 @@ export class StaffAchievementsService {
   }
 
   /** Every employee beside what they got done, the most productive first. */
-  async leaderboard(range: AchievementRange, search?: string) {
+  async leaderboard(range: AchievementRange, search?: string, actor?: ScopedActor) {
+    const reach = await branchLimitOf(this.prisma, actor, ACHIEVEMENTS_ALL_BRANCHES);
     const staff = await this.prisma.user.findMany({
       where: {
         role: { not: 'PASSENGER' },
+        ...(reach.all ? {} : { branchId: reach.branchId }),
         ...(search ? { OR: [{ name: { contains: search, mode: 'insensitive' as const } }, { phone: { contains: search } }] } : {}),
       },
       select: { id: true, name: true, phone: true, blockedAt: true, branch: { select: { name: true } }, rank: { select: { name: true, job: { select: { name: true } } } } },
@@ -147,12 +153,13 @@ export class StaffAchievementsService {
   }
 
   /** One employee's figures and the record of each thing they did, newest first. */
-  async forEmployee(userId: string, range: AchievementRange & { skip?: number; limit?: number }) {
+  async forEmployee(userId: string, range: AchievementRange & { skip?: number; limit?: number }, actor?: ScopedActor) {
+    const reach = await branchLimitOf(this.prisma, actor, ACHIEVEMENTS_ALL_BRANCHES);
     const user = await this.prisma.user.findFirst({
-      where: { id: userId, role: { not: 'PASSENGER' } },
+      where: { id: userId, role: { not: 'PASSENGER' }, ...(reach.all ? {} : { branchId: reach.branchId }) },
       select: { id: true, name: true, phone: true, branch: { select: { name: true } }, rank: { select: { name: true, job: { select: { name: true } } } } },
     });
-    if (!user) throw new NotFoundException('الموظف غير موجود');
+    if (!user) throw new NotFoundException('الموظف غير موجود أو خارج فرعك');
     const { start, end } = this.period(range);
     const where = { userId, action: { notIn: NOT_ACHIEVEMENTS }, createdAt: { gte: start, lt: end } };
     const [figures, rows, total, assignedCollections] = await Promise.all([

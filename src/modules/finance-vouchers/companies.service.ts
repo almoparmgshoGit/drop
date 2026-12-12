@@ -1,13 +1,17 @@
-import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { InvoiceLedgerService } from '../../common/services/invoice-ledger.service';
 import { PrismaService } from '../../common/services/prisma.service';
 import { amountInWords } from '../../common/utils/invoice.util';
 import { riyadhDate } from '../../common/utils/time.util';
+import { assertBranchRecord, branchLimitOf, FINANCE_ALL_BRANCHES, ScopedActor } from '../../common/utils/branch-scope.util';
 import { CompanyDto, CompanyInvoiceDto, CompanyInvoicesQuery, SupplierDto } from './finance-vouchers.dto';
 import { companyBalance, dayOf, halalas, invoiceRemaining, METHOD_LABELS, nextCode, sar, STANDING, supplierBalance } from './vouchers.util';
 
-type Actor = { userId: string; name?: string | null };
+type Actor = { userId: string; name?: string | null; permissions?: string[] };
+
+/** Who sees every branch's company invoices and receipts; anyone else their own branch's (the head office's with no branch). */
+export const COMPANIES_ALL_BRANCHES = [FINANCE_ALL_BRANCHES, 'vouchers.all_branches'];
 type InvoiceLine = { description: string; quantity: number; unitPrice: number };
 
 const invoiceState = (total: number, remaining: number, voided: boolean) => (voided ? 'VOIDED' : remaining <= 0 ? 'PAID' : remaining < total ? 'PARTIAL' : 'UNPAID');
@@ -20,18 +24,38 @@ export class CompaniesService {
     private ledger: InvoiceLedgerService,
   ) {}
 
+  // ---------------------------------------------------------------- branch reach
+
+  /** The branch filter for company money: none for whoever sees every branch, otherwise { branchId } of their own. */
+  private async branchWhere(actor?: ScopedActor | null): Promise<{ branchId?: string | null }> {
+    const limit = await branchLimitOf(this.prisma, actor, COMPANIES_ALL_BRANCHES);
+    return limit.all ? {} : { branchId: limit.branchId };
+  }
+
+  /** A company's balance, over the actor's branch only when they are held to one (the shared companyBalance otherwise). */
+  private async balanceOf(companyId: string, scope: { branchId?: string | null }) {
+    if (!('branchId' in scope)) return companyBalance(this.prisma, companyId);
+    const [invoiced, received] = await Promise.all([
+      this.prisma.companyInvoice.aggregate({ where: { companyId, voidedAt: null, ...scope }, _sum: { total: true } }),
+      this.prisma.financeVoucher.aggregate({ where: { companyId, kind: 'RECEIPT', status: { in: STANDING }, ...scope }, _sum: { amount: true } }),
+    ]);
+    return { invoiced: halalas(invoiced._sum.total), received: halalas(received._sum.amount), balance: halalas(invoiced._sum.total) - halalas(received._sum.amount) };
+  }
+
   // ---------------------------------------------------------------- companies
 
-  /** What the invoice form needs: the active branches and today's VAT rate. */
-  async meta() {
+  /** What the invoice form needs: the active branches (only their own for an employee held to one) and today's VAT rate. */
+  async meta(actor?: ScopedActor) {
+    const limit = await branchLimitOf(this.prisma, actor, COMPANIES_ALL_BRANCHES);
     const [branches, vatRate] = await Promise.all([
-      this.prisma.branch.findMany({ where: { isActive: true }, orderBy: { createdAt: 'asc' }, select: { id: true, name: true } }),
+      this.prisma.branch.findMany({ where: { isActive: true, ...(!limit.all && { id: limit.branchId ?? '__none__' }) }, orderBy: { createdAt: 'asc' }, select: { id: true, name: true } }),
       this.ledger.vatRate(this.prisma),
     ]);
     return { branches, vatRate };
   }
 
-  async listCompanies(q?: string) {
+  async listCompanies(q?: string, actor?: ScopedActor) {
+    const scope = await this.branchWhere(actor);
     const companies = await this.prisma.clientCompany.findMany({
       where: q ? { OR: [{ name: { contains: q, mode: 'insensitive' } }, { vatNumber: { contains: q } }, { phone: { contains: q } }] } : {},
       orderBy: [{ isActive: 'desc' }, { name: 'asc' }],
@@ -39,7 +63,7 @@ export class CompaniesService {
     });
     return Promise.all(
       companies.map(async (company) => {
-        const totals = await companyBalance(this.prisma, company.id);
+        const totals = await this.balanceOf(company.id, scope);
         return { ...company, invoiced: sar(totals.invoiced), received: sar(totals.received), balance: sar(totals.balance) };
       }),
     );
@@ -58,13 +82,15 @@ export class CompaniesService {
   }
 
   /** كشف حساب الشركة: its invoices (owed) and receipts (paid), oldest first, with the running balance. */
-  async statement(id: string) {
+  async statement(id: string, actor?: ScopedActor) {
     const company = await this.prisma.clientCompany.findUnique({ where: { id } });
     if (!company) throw new NotFoundException('الشركة غير موجودة');
+    // Held to one branch: the invoices and receipts of that branch only.
+    const scope = await this.branchWhere(actor);
     const [invoices, receipts] = await Promise.all([
-      this.prisma.companyInvoice.findMany({ where: { companyId: id }, orderBy: { issueDate: 'asc' } }),
+      this.prisma.companyInvoice.findMany({ where: { companyId: id, ...scope }, orderBy: { issueDate: 'asc' } }),
       this.prisma.financeVoucher.findMany({
-        where: { companyId: id, kind: 'RECEIPT', status: { in: [...STANDING, 'VOIDED'] } },
+        where: { companyId: id, kind: 'RECEIPT', status: { in: [...STANDING, 'VOIDED'] }, ...scope },
         orderBy: { date: 'asc' },
         include: { companyInvoice: { select: { code: true } } },
       }),
@@ -100,14 +126,14 @@ export class CompaniesService {
       running += row.debit - row.credit;
       return { ...row, debit: sar(row.debit), credit: sar(row.credit), balance: sar(running) };
     });
-    const totals = await companyBalance(this.prisma, id);
+    const totals = await this.balanceOf(id, scope);
     return { company, entries, totals: { invoiced: sar(totals.invoiced), received: sar(totals.received), balance: sar(totals.balance) } };
   }
 
   // ---------------------------------------------------------------- company invoices
 
-  async listInvoices(query: CompanyInvoicesQuery) {
-    const where: Prisma.CompanyInvoiceWhereInput = {};
+  async listInvoices(query: CompanyInvoicesQuery, actor?: ScopedActor) {
+    const where: Prisma.CompanyInvoiceWhereInput = { ...(await this.branchWhere(actor)) };
     if (query.companyId) where.companyId = query.companyId;
     if (query.from || query.to) where.issueDate = { ...(query.from && { gte: new Date(`${query.from}T00:00:00Z`) }), ...(query.to && { lte: new Date(`${query.to}T00:00:00Z`) }) };
     if (query.q) where.OR = [{ code: { contains: query.q.toUpperCase() } }, { description: { contains: query.q, mode: 'insensitive' } }, { company: { name: { contains: query.q, mode: 'insensitive' } } }];
@@ -147,8 +173,8 @@ export class CompaniesService {
   }
 
   /** A company's invoices that still have something left, for the receipt voucher's «الفاتورة المرتبطة». */
-  async openInvoices(companyId: string) {
-    const rows = await this.listInvoices({ companyId });
+  async openInvoices(companyId: string, actor?: ScopedActor) {
+    const rows = await this.listInvoices({ companyId }, actor);
     return rows.filter((row) => row.state === 'UNPAID' || row.state === 'PARTIAL');
   }
 
@@ -160,6 +186,12 @@ export class CompaniesService {
     if (dto.issueDate > riyadhDate(new Date())) throw new BadRequestException('لا تُصدر فاتورة بتاريخ لاحق');
     if (dto.dueDate && dto.dueDate < dto.issueDate) throw new BadRequestException('تاريخ الاستحقاق قبل تاريخ الفاتورة');
     if (dto.branchId && !(await this.prisma.branch.count({ where: { id: dto.branchId } }))) throw new BadRequestException('الفرع غير موجود');
+    // Held to one branch: the invoice is always theirs; another branch named is refused.
+    const limit = await branchLimitOf(this.prisma, actor, COMPANIES_ALL_BRANCHES);
+    if (!limit.all) {
+      if (dto.branchId && dto.branchId !== limit.branchId) throw new ForbiddenException('هذا الفرع خارج نطاق صلاحيتك');
+      dto = { ...dto, branchId: limit.branchId ?? undefined };
+    }
     const lines: InvoiceLine[] = dto.lines.map((line) => ({ description: line.description, quantity: line.quantity, unitPrice: line.unitPrice }));
     const subtotal = lines.reduce((sum, line) => sum + Math.round(line.quantity * line.unitPrice * 100), 0);
     if (subtotal <= 0) throw new BadRequestException('إجمالي الفاتورة صفر');
@@ -207,6 +239,7 @@ export class CompaniesService {
       await tx.$queryRaw`SELECT "id" FROM "CompanyInvoice" WHERE "id" = ${id} FOR UPDATE`;
       const invoice = await tx.companyInvoice.findUnique({ where: { id } });
       if (!invoice) throw new NotFoundException('الفاتورة غير موجودة');
+      await assertBranchRecord(tx, actor, invoice.branchId, COMPANIES_ALL_BRANCHES);
       if (invoice.voidedAt) throw new ConflictException('هذه الفاتورة ملغاة مسبقًا');
       const paid = await tx.financeVoucher.count({ where: { companyInvoiceId: id, status: { in: [...STANDING, 'PENDING'] } } });
       if (paid) throw new ConflictException('على هذه الفاتورة سندات قبض قائمة، ألغِ السندات أولًا');
@@ -216,9 +249,10 @@ export class CompaniesService {
   }
 
   /** The invoice as printed, with the seller from the invoice settings. */
-  async printableInvoice(id: string) {
+  async printableInvoice(id: string, actor?: ScopedActor) {
     const invoice = await this.prisma.companyInvoice.findUnique({ where: { id }, include: { company: { select: { id: true, name: true } }, branch: { select: { name: true } } } });
     if (!invoice) throw new NotFoundException('الفاتورة غير موجودة');
+    await assertBranchRecord(this.prisma, actor, invoice.branchId, COMPANIES_ALL_BRANCHES);
     const [row, settings, receipts, branches] = await Promise.all([
       this.invoiceRow(invoice),
       this.ledger.invoiceSettings(this.prisma),

@@ -90,6 +90,28 @@ export class PayrollService {
     return this.core.db;
   }
 
+  // ---------------------------------------------------------------- branch reach
+
+  /** hr.all_branches (or an ADMIN) handles the whole company's payroll; anyone else only their own branch's lines. */
+  private seesAll(actor?: HrActor | null) {
+    return !actor || actor.role === 'ADMIN' || this.core.can(actor, 'hr.all_branches');
+  }
+
+  /**
+   * The payroll lines an actor may see: every line with hr.all_branches, otherwise the lines of their branch
+   * (as written on the line when it was worked out); someone with no branch then sees none, as in the rest of HR.
+   */
+  private async lineScope(actor?: HrActor | null): Promise<Prisma.PayrollLineWhereInput> {
+    if (this.seesAll(actor)) return {};
+    const me = await this.prisma.user.findUnique({ where: { id: actor!.userId }, select: { branchId: true } });
+    return { branchId: me?.branchId ?? '__none__' };
+  }
+
+  /** A run is company-wide: working it out, approving it or deleting it is for hr.all_branches only. */
+  private assertWholeCompany(actor: HrActor | null | undefined, action: string) {
+    if (!this.seesAll(actor)) throw new ForbiddenException(`${action} مسيّر الرواتب يشمل كل الفروع ويحتاج صلاحية الموارد البشرية لكل الفروع`);
+  }
+
   // ---------------------------------------------------------------- the engine
 
   /**
@@ -190,6 +212,7 @@ export class PayrollService {
   // ---------------------------------------------------------------- runs
 
   async create(actor: HrActor, month: string) {
+    this.assertWholeCompany(actor, 'إعداد');
     const target = parseMonth(month);
     if (target > currentMonth()) throw new BadRequestException('لا يُعد مسيّر لشهر لم يبدأ');
     const existing = await this.prisma.payrollRun.findUnique({ where: { month: target }, select: { id: true } });
@@ -200,6 +223,7 @@ export class PayrollService {
 
   /** Works the whole month out again from scratch; only a draft can be. */
   async calculate(actor: HrActor, runId: string) {
+    this.assertWholeCompany(actor, 'حساب');
     const warnings: string[] = [];
     await this.prisma.$transaction(async (tx) => {
       await this.core.lockPayroll(tx);
@@ -374,10 +398,11 @@ export class PayrollService {
         },
       });
     }, { maxWait: 15_000, timeout: 120_000 });
-    return this.detail(runId);
+    return this.detail(runId, actor);
   }
 
-  async remove(runId: string) {
+  async remove(runId: string, actor?: HrActor) {
+    this.assertWholeCompany(actor, 'حذف');
     const run = await this.prisma.payrollRun.findUnique({ where: { id: runId }, select: { status: true } });
     if (!run) throw new NotFoundException('المسيّر غير موجود');
     if (run.status !== 'DRAFT') throw new ConflictException('المسيّر المعتمد لا يُحذف');
@@ -390,8 +415,9 @@ export class PayrollService {
    * Advance installments are recorded as repaid and fully taken adjustments are closed in the same step.
    */
   async approve(actor: HrActor, runId: string) {
+    this.assertWholeCompany(actor, 'اعتماد');
     const lines = await this.prisma.$transaction((tx) => this.approveIn(tx, actor, runId), APPROVE_TX_OPTIONS);
-    return { ...(await this.detail(runId)), approvedLines: lines };
+    return { ...(await this.detail(runId, actor)), approvedLines: lines };
   }
 
   /**
@@ -402,6 +428,7 @@ export class PayrollService {
    */
   async approveAndPay(actor: HrActor, runId: string, dto: { branchId?: string; bankReference?: string }) {
     if (!actor.permissions?.includes('payroll.pay')) throw new ForbiddenException('الاعتماد والصرف معًا يحتاج صلاحية صرف الرواتب أيضًا');
+    this.assertWholeCompany(actor, 'اعتماد');
     const result = await this.prisma.$transaction(async (tx) => {
       const approvedLines = await this.approveIn(tx, actor, runId);
       const unpaid = await tx.payrollLine.findMany({ where: { runId, paidAt: null }, select: { id: true, userId: true, paymentMethod: true } });
@@ -415,12 +442,12 @@ export class PayrollService {
       if (cash.length) await this.payIn(tx, actor, runId, { lineIds: cash, method: 'CASH', branchId: dto.branchId });
       return { approvedLines, paidLines: (transferDone ? bank.length : 0) + cash.length, bankPending: transferDone ? 0 : bank.length, leftForOthers: own.length };
     }, APPROVE_TX_OPTIONS);
-    return { ...(await this.detail(runId)), ...result };
+    return { ...(await this.detail(runId, actor)), ...result };
   }
 
   /** What "approve and pay" will need, so the dialog asks only for a transfer reference or a drawer when some salary uses one. */
-  async paymentNeeds(runId: string) {
-    const lines = await this.prisma.payrollLine.findMany({ where: { runId, paidAt: null, net: { gt: 0 } }, select: { paymentMethod: true, net: true, iban: true } });
+  async paymentNeeds(runId: string, actor?: HrActor) {
+    const lines = await this.prisma.payrollLine.findMany({ where: { runId, paidAt: null, net: { gt: 0 }, ...(await this.lineScope(actor)) }, select: { paymentMethod: true, net: true, iban: true } });
     const bank = lines.filter((line) => line.paymentMethod === 'BANK');
     const cash = lines.filter((line) => line.paymentMethod !== 'BANK');
     const total = (rows: typeof lines) => riyals(rows.reduce((sum, row) => sum + halalas(row.net), 0));
@@ -469,8 +496,14 @@ export class PayrollService {
 
   /** Records salaries as paid: by bank transfer with its reference, or in cash out of a branch's drawer one by one. */
   async pay(actor: HrActor, runId: string, dto: PayInput) {
+    // A branch's payer records only their own branch's salaries.
+    const scope = await this.lineScope(actor);
+    if (Object.keys(scope).length) {
+      const reachable = await this.prisma.payrollLine.count({ where: { runId, id: { in: dto.lineIds }, ...scope } });
+      if (reachable !== new Set(dto.lineIds).size) throw new ForbiddenException('بعض الرواتب المختارة لموظفين خارج فرعك');
+    }
     await this.prisma.$transaction((tx) => this.payIn(tx, actor, runId, dto), TX_OPTIONS);
-    return this.detail(runId);
+    return this.detail(runId, actor);
   }
 
   private async payIn(tx: Tx, actor: HrActor, runId: string, dto: PayInput) {
@@ -495,11 +528,11 @@ export class PayrollService {
   }
 
   /** The transfers still to make, for the bank's bulk upload or the Mudad wage file. */
-  async bankFile(runId: string) {
+  async bankFile(runId: string, actor?: HrActor) {
     const run = await this.prisma.payrollRun.findUnique({ where: { id: runId }, select: { month: true, status: true } });
     if (!run) throw new NotFoundException('المسيّر غير موجود');
     if (run.status === 'DRAFT') throw new ConflictException('اعتمد المسيّر قبل تصدير ملف البنك');
-    const lines = await this.prisma.payrollLine.findMany({ where: { runId, paidAt: null, paymentMethod: 'BANK', net: { gt: 0 } }, orderBy: { employeeNumber: 'asc' } });
+    const lines = await this.prisma.payrollLine.findMany({ where: { runId, paidAt: null, paymentMethod: 'BANK', net: { gt: 0 }, ...(await this.lineScope(actor)) }, orderBy: { employeeNumber: 'asc' } });
     const rows = lines.map((line) => [line.employeeNumber, line.name, line.bankName ?? '', line.iban ?? '', Number(line.basic), Number(line.housing), Number(line.gross) - Number(line.basic) - Number(line.housing), Number(line.totalDeductions), Number(line.net), run.month]);
     return {
       fileName: `payroll-${run.month}-bank.csv`,
@@ -510,17 +543,40 @@ export class PayrollService {
 
   // ---------------------------------------------------------------- reading
 
-  async list() {
-    const runs = await this.prisma.payrollRun.findMany({ orderBy: { month: 'desc' }, take: 36, select: { ...RUN_SELECT, _count: { select: { lines: { where: { paidAt: null } } } } } });
-    return runs.map(({ _count, ...run }) => ({ ...decimals(run), unpaidLines: _count.lines }));
+  async list(actor?: HrActor) {
+    const scope = await this.lineScope(actor);
+    const runs = await this.prisma.payrollRun.findMany({ orderBy: { month: 'desc' }, take: 36, select: { ...RUN_SELECT, _count: { select: { lines: { where: { paidAt: null, ...scope } } } } } });
+    if (!Object.keys(scope).length) return runs.map(({ _count, ...run }) => ({ ...decimals(run), unpaidLines: _count.lines }));
+    // Held to one branch: the totals are that branch's lines only, and the run's warnings (other branches' names) are left out.
+    const sums = await this.prisma.payrollLine.groupBy({
+      by: ['runId'],
+      where: { runId: { in: runs.map((run) => run.id) }, ...scope },
+      _count: { _all: true },
+      _sum: { gross: true, totalDeductions: true, net: true, gosiEmployer: true },
+    });
+    return runs.map(({ _count, ...run }) => {
+      const sum = sums.find((row) => row.runId === run.id);
+      return {
+        ...decimals(run),
+        employeeCount: sum?._count._all ?? 0,
+        totalGross: Number(sum?._sum.gross ?? 0),
+        totalDeductions: Number(sum?._sum.totalDeductions ?? 0),
+        totalNet: Number(sum?._sum.net ?? 0),
+        totalEmployerGosi: Number(sum?._sum.gosiEmployer ?? 0),
+        note: null,
+        unpaidLines: _count.lines,
+      };
+    });
   }
 
-  async detail(runId: string) {
+  async detail(runId: string, actor?: HrActor) {
+    const scope = await this.lineScope(actor);
     const run = await this.prisma.payrollRun.findUnique({
       where: { id: runId },
       select: {
         ...RUN_SELECT,
         lines: {
+          where: scope,
           orderBy: { employeeNumber: 'asc' },
           select: {
             id: true,
@@ -561,13 +617,30 @@ export class PayrollService {
     });
     if (!run) throw new NotFoundException('المسيّر غير موجود');
     const { lines, ...rest } = run;
+    if (Object.keys(scope).length) {
+      // Held to one branch: totals of that branch's lines, and only the warnings about its own employees.
+      const total = (key: 'gross' | 'totalDeductions' | 'net' | 'gosiEmployer') => riyals(lines.reduce((sum, line) => sum + halalas(line[key]), 0));
+      const names = new Set(lines.map((line) => line.name));
+      const warnings = (rest.note ? rest.note.split('\n') : []).filter((warning) => names.has(warning.split(':')[0]));
+      return {
+        ...decimals(rest),
+        employeeCount: lines.length,
+        totalGross: total('gross'),
+        totalDeductions: total('totalDeductions'),
+        totalNet: total('net'),
+        totalEmployerGosi: total('gosiEmployer'),
+        note: warnings.length ? warnings.join('\n') : null,
+        warnings,
+        lines: lines.map(decimals),
+      };
+    }
     return { ...decimals(rest), warnings: rest.note ? rest.note.split('\n') : [], lines: lines.map(decimals) };
   }
 
   /** A payslip: the line with every item behind it. */
-  async payslip(lineId: string) {
-    const line = await this.prisma.payrollLine.findUnique({
-      where: { id: lineId },
+  async payslip(lineId: string, actor?: HrActor) {
+    const line = await this.prisma.payrollLine.findFirst({
+      where: { id: lineId, ...(await this.lineScope(actor)) },
       include: { run: { select: { month: true, status: true, approvedAt: true } }, items: { orderBy: { id: 'asc' } } },
     });
     if (!line) throw new NotFoundException('القسيمة غير موجودة');

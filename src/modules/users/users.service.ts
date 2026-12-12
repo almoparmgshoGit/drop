@@ -1,6 +1,10 @@
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { CityScope, Gender, IdType, Prisma } from '@prisma/client';
 import { loadCityScope } from '../../common/utils/branch-city.util';
+import { branchLimitOf, ScopedActor } from '../../common/utils/branch-scope.util';
+
+/** Who sees the staff of every branch on the employees list; anyone else sees their own branch's. */
+export const EMPLOYEES_ALL_BRANCHES = ['hr.all_branches', 'branches.all', 'employees.manage'];
 import * as argon2 from 'argon2';
 import { AppSettingsService } from '../../common/services/app-settings.service';
 import { startOfRiyadhDay } from '../../common/utils/time.util';
@@ -467,11 +471,18 @@ export class UsersService implements OnModuleInit, OnModuleDestroy {
     };
   }
 
-  async getEmployees(search?: string, page = 1, limit = 50, jobId?: string, branchId?: string, rankId?: string, status?: string) {
+  async getEmployees(search?: string, page = 1, limit = 50, jobId?: string, branchId?: string, rankId?: string, status?: string, actor?: ScopedActor) {
     const where: any = { role: { not: 'PASSENGER' } };
     if (jobId) where.rank = { jobId };
     if (rankId) where.rankId = rankId;
-    if (branchId) where.branchId = branchId === 'none' ? null : branchId;
+    // Held to one branch: only its staff (the head office's for an employee with no branch); another branch named → refused.
+    // employees.manage keeps the whole list: that page moves staff between branches and hires for any of them.
+    const reach = await branchLimitOf(this.prisma, actor, EMPLOYEES_ALL_BRANCHES);
+    const requested = branchId ? (branchId === 'none' ? null : branchId) : undefined;
+    if (!reach.all) {
+      if (requested !== undefined && requested !== reach.branchId) throw new ForbiddenException('هذا الفرع خارج نطاق صلاحيتك');
+      where.branchId = reach.branchId;
+    } else if (requested !== undefined) where.branchId = requested;
     if (status === 'active') where.blockedAt = null;
     if (status === 'blocked') where.blockedAt = { not: null };
     if (search) {

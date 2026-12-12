@@ -19,15 +19,15 @@ export class ClosingsController {
   // A year's closing reads every trip and payment of the year, so a burst of them is refused.
   @Throttle({ default: { limit: 20, ttl: 60_000 } })
   @ApiOperation({ summary: 'A closing of the accounts (trips, employees or everything) for a trip, month, quarter, year or period, worked out now' })
-  preview(@Query() query: ClosingQuery) {
-    return this.closings.preview(query);
+  preview(@Req() req, @Query() query: ClosingQuery) {
+    return this.closings.preview(query, req.user);
   }
 
   @Get()
   @RequirePermission('closings.view')
   @ApiOperation({ summary: 'Approved closings, newest first' })
-  list(@Query() query: ClosingsListQuery) {
-    return this.closings.list(query);
+  list(@Req() req, @Query() query: ClosingsListQuery) {
+    return this.closings.list(query, req.user);
   }
 
   @Post()
@@ -41,8 +41,8 @@ export class ClosingsController {
   @Get(':id')
   @RequirePermission('closings.view')
   @ApiOperation({ summary: 'An approved closing as it was saved' })
-  get(@Param('id') id: string) {
-    return this.closings.get(id);
+  get(@Req() req, @Param('id') id: string) {
+    return this.closings.get(id, req.user);
   }
 
   @Post(':id/void')
@@ -62,8 +62,8 @@ export class GeneralExpensesController {
   @Get()
   @RequirePermission('expenses.view', 'expenses.manage')
   @ApiOperation({ summary: 'Premises rents and office expenses in a period, with their totals by category' })
-  list(@Query() query: GeneralExpensesQuery) {
-    return this.expenses.list(query);
+  list(@Req() req, @Query() query: GeneralExpensesQuery) {
+    return this.expenses.list(query, req.user);
   }
 
   @Post()
@@ -85,8 +85,8 @@ export class GeneralExpensesController {
   @Get('attachments/:id')
   @RequirePermission('expenses.view', 'expenses.manage')
   @ApiOperation({ summary: 'Download an invoice attached to an expense' })
-  async attachment(@Param('id') id: string) {
-    const file = await this.expenses.attachment(id);
+  async attachment(@Req() req, @Param('id') id: string) {
+    const file = await this.expenses.attachment(id, req.user);
     return new StreamableFile(Buffer.from(file.data), {
       type: file.mimeType,
       length: file.size,

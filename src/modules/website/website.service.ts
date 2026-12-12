@@ -136,7 +136,7 @@ export class WebsiteService {
     const branches = await this.prisma.branch.findMany({
       where: { isActive: true },
       orderBy: { name: 'asc' },
-      select: { id: true, name: true, city: true, address: true, workingHours: true, phone: true, whatsapp: true, lat: true, lng: true, mapUrl: true },
+      select: { id: true, name: true, city: true, district: true, address: true, workingHours: true, phone: true, whatsapp: true, lat: true, lng: true, mapUrl: true },
     });
     // Without a link of its own, a branch placed on the map gets one to its coordinates.
     return branches.map((branch) => ({ ...branch, mapUrl: branch.mapUrl ?? (branch.lat !== null && branch.lng !== null ? mapLinkOf({ lat: branch.lat, lng: branch.lng }) : null) }));

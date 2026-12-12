@@ -18,6 +18,7 @@ import { RoomCardsService } from '../room-cards/room-cards.module';
 import { InvoiceLedgerService } from '../../common/services/invoice-ledger.service';
 import { WhatsAppError, WhatsAppService } from '../../common/services/whatsapp.service';
 import { amountInWords, zatcaQr } from '../../common/utils/invoice.util';
+import { branchLimitOf, ScopedActor } from '../../common/utils/branch-scope.util';
 import { BranchBookingsService } from '../branches/branch-bookings.service';
 import { CashActor, CashService } from '../cash/cash.service';
 import { MAX_STAY_NIGHTS } from './stays.dto';
@@ -534,8 +535,31 @@ export class StaysService {
     return { earlyCheckIn: stay.earlyCheckIn, ...(canSeeRates && { earlyCheckInCost: money(stay.earlyCheckInCost) }) };
   }
 
+  // ---------------------------------------------------------------- branch reach
+
+  /**
+   * The stays an employee may see and act on, by the bookings page's rule: every one with bookings.all_branches (or an
+   * ADMIN / owner); otherwise their own branch's and a marketer's own (no branch: every branch approves and collects
+   * them). An employee of the head office (no branch) has the stays with no branch, the app's and website's among them.
+   * No actor (an internal caller): no limit.
+   */
+  private async stayReach(actor?: ScopedActor | null): Promise<Prisma.StayBookingWhereInput> {
+    const limit = await branchLimitOf(this.prisma, actor, 'bookings.all_branches');
+    if (limit.all) return {};
+    return { OR: [{ branchId: limit.branchId }, { branchId: null, marketerId: { not: null } }] };
+  }
+
+  /** One stay, refused when it lies outside the employee's reach (a missing stay stays not found). */
+  private async assertStayReach(actor: ScopedActor | null | undefined, id: string) {
+    const reach = await this.stayReach(actor);
+    if (!Object.keys(reach).length) return;
+    if (await this.prisma.stayBooking.count({ where: { AND: [{ id }, reach] } })) return;
+    if (await this.prisma.stayBooking.count({ where: { id } })) throw new ForbiddenException('حجز السكن هذا خارج نطاق فرعك');
+  }
+
   /** Marks or clears the early check-in on a stay; the cost is taken at today's hotel rate. Never reaches the customer. */
-  async setEarlyCheckIn(id: string, earlyCheckIn: boolean) {
+  async setEarlyCheckIn(id: string, earlyCheckIn: boolean, actor?: ScopedActor) {
+    await this.assertStayReach(actor, id);
     await this.prisma.$transaction(async (tx) => {
       const stay = await this.lockStay(tx, id);
       if (stay.status === 'CANCELLED') throw new ConflictException('حجز السكن ملغى');
@@ -549,9 +573,16 @@ export class StaysService {
     return { id, earlyCheckIn };
   }
 
-  async adminList(query: AdminStaysQuery, canSeeRates = false) {
+  async adminList(query: AdminStaysQuery, canSeeRates = false, actor?: ScopedActor) {
     const today = todayDate();
     const where: Prisma.StayBookingWhereInput[] = [];
+    // Held to one branch: its stays (and marketers' own); another branch named in the filter is refused.
+    const reach = await this.stayReach(actor);
+    if (Object.keys(reach).length) {
+      const own = await branchLimitOf(this.prisma, actor, 'bookings.all_branches');
+      if (query.branchId && !own.all && query.branchId !== own.branchId) throw new ForbiddenException('هذا الفرع خارج نطاق صلاحيتك');
+      where.push(reach);
+    }
     if (query.status === 'COMPLETED') where.push({ status: 'CONFIRMED', checkOut: { lte: today } });
     else if (query.status === 'CONFIRMED') where.push({ status: 'CONFIRMED', checkOut: { gt: today } });
     else if (query.status) where.push({ status: query.status });
@@ -588,7 +619,8 @@ export class StaysService {
     return { items: rows.map((row) => ({ ...this.toItem(row), ...this.staffFields(row, canSeeRates), customer: row.user })), total };
   }
 
-  async adminDetail(id: string, canSeeRates = false) {
+  async adminDetail(id: string, canSeeRates = false, actor?: ScopedActor) {
+    await this.assertStayReach(actor, id);
     const stay = await this.prisma.stayBooking.findUnique({ where: { id }, include: ADMIN_STAY_INCLUDE });
     if (!stay) throw new NotFoundException('حجز السكن غير موجود');
     return { ...this.toItem(stay), ...this.staffFields(stay, canSeeRates), customer: stay.user, cancellation: await this.cancellationInfo(stay) };
@@ -598,9 +630,9 @@ export class StaysService {
    * What the stay's printed papers need beyond the stay itself: the seller as the invoice settings name it, the amount in words
    * and the tax authority's QR (phase 1, built from the stay's own figures; stays have no signed e-invoice).
    */
-  async printable(id: string) {
+  async printable(id: string, actor?: ScopedActor) {
     // The customer's papers: the early check-in is between the company and the hotel, so it stays off them.
-    const { earlyCheckIn: _early, ...stay } = await this.adminDetail(id);
+    const { earlyCheckIn: _early, ...stay } = await this.adminDetail(id, false, actor);
     const [settings, hotel] = await Promise.all([
       this.ledger.invoiceSettings(this.prisma),
       this.prisma.hotel.findUnique({ where: { id: stay.hotel.id }, select: { privateRoomPrice: true } }),
@@ -635,7 +667,8 @@ export class StaysService {
    * Sends the stay's card and invoice to the customer as pictures when the WhatsApp account takes free messages (UltraMsg).
    * Meta's account sends approved templates only, so there it answers sent: false and the panel opens a text message instead.
    */
-  async sendWhatsapp(id: string, images: { data: string; caption?: string }[], text?: string) {
+  async sendWhatsapp(id: string, images: { data: string; caption?: string }[], text?: string, actor?: ScopedActor) {
+    await this.assertStayReach(actor, id);
     const stay = await this.prisma.stayBooking.findUnique({ where: { id }, select: { user: { select: { phone: true } } } });
     if (!stay) throw new NotFoundException('حجز السكن غير موجود');
     if (!(await this.whatsapp.isFreeText()) || !(await this.whatsapp.isConfigured())) {
@@ -652,7 +685,8 @@ export class StaysService {
   }
 
   /** Approves the customer's request, or cancels on staff's own decision; the refund goes to the wallet as ordinary money. */
-  async adminCancel(actor: { userId: string }, id: string, dto: AdminCancelStayDto) {
+  async adminCancel(actor: { userId: string; permissions?: string[] }, id: string, dto: AdminCancelStayDto) {
+    await this.assertStayReach(actor, id);
     await this.prisma.$transaction(async (tx) => {
       const stay = await this.lockStay(tx, id);
       if (stay.status === 'CANCELLED') throw new ConflictException('الحجز ملغى من قبل');
@@ -693,7 +727,8 @@ export class StaysService {
     return this.adminDetail(id);
   }
 
-  async rejectCancel(actor: { userId: string }, id: string, note?: string) {
+  async rejectCancel(actor: { userId: string; permissions?: string[] }, id: string, note?: string) {
+    await this.assertStayReach(actor, id);
     await this.prisma.$transaction(async (tx) => {
       const stay = await this.lockStay(tx, id);
       if (stay.status !== 'CANCEL_REQUESTED') throw new ConflictException('لا يوجد طلب إلغاء قيد المراجعة لهذا الحجز');
@@ -878,6 +913,7 @@ export class StaysService {
 
   /** A cashier approves a marketer's own stay: confirmed to the customer, still unpaid, collected at a branch. */
   async approveMarketerStay(actor: CashActor, id: string) {
+    await this.assertStayReach(actor, id);
     await this.prisma.$transaction(async (tx) => {
       const stay = await this.lockStay(tx, id);
       if (stay.marketerApproval !== 'PENDING' || stay.status === 'CANCELLED') throw new ConflictException('هذا الحجز لم يعد ينتظر الموافقة، ربما ردّ عليه كاشير آخر');
@@ -900,6 +936,7 @@ export class StaysService {
   async declineMarketerStay(actor: CashActor, id: string, reason: string) {
     const note = reason?.trim();
     if (!note) throw new BadRequestException('اكتب سبب رفض الحجز');
+    await this.assertStayReach(actor, id);
     await this.prisma.$transaction(async (tx) => {
       const stay = await this.lockStay(tx, id);
       if (stay.marketerApproval !== 'PENDING' || stay.status === 'CANCELLED') throw new ConflictException('هذا الحجز لم يعد ينتظر الموافقة، ربما ردّ عليه كاشير آخر');
@@ -925,6 +962,7 @@ export class StaysService {
   async collect(actor: CashActor, id: string, dto: CollectStayDto) {
     const stay = await this.prisma.stayBooking.findUnique({ where: { id }, select: { branchId: true } });
     if (!stay) throw new NotFoundException('حجز السكن غير موجود');
+    await this.assertStayReach(actor, id);
     const branchId = dto.branchId ?? stay.branchId ?? (await this.branchBookings.sellingBranch(actor));
     if (dto.method === 'CASH') await this.cash.assertBranchAccess(actor, branchId);
     await this.prisma.$transaction(async (tx) => {

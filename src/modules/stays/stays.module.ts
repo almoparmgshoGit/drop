@@ -107,7 +107,7 @@ class AdminStaysController {
   @RequirePermission('hotels.view')
   @ApiOperation({ summary: 'Hotel-only stays booked from the app, filtered and paged' })
   list(@Req() req, @Query() query: AdminStaysQuery) {
-    return this.stays.adminList(query, req.user.permissions.includes('hotels.rates'));
+    return this.stays.adminList(query, req.user.permissions.includes('hotels.rates'), req.user);
   }
 
   @Post('quote')
@@ -152,8 +152,8 @@ class AdminStaysController {
   @Get(':id/printable')
   @RequirePermission('bookings.view')
   @ApiOperation({ summary: 'A stay with what its card, invoice and thermal receipt print: seller, QR, amount in words' })
-  printable(@Param('id') id: string) {
-    return this.stays.printable(id);
+  printable(@Req() req, @Param('id') id: string) {
+    return this.stays.printable(id, req.user);
   }
 
   @Post(':id/whatsapp')
@@ -162,24 +162,24 @@ class AdminStaysController {
   @RequirePermission('bookings.view')
   @UseInterceptors(FilesInterceptor('images', MAX_WHATSAPP_IMAGES, { limits: { fileSize: MAX_WHATSAPP_IMAGE_BYTES } }))
   @ApiOperation({ summary: 'Send the stay\'s card and invoice to the customer as pictures; sent: false when the account cannot' })
-  whatsapp(@Param('id') id: string, @Body() dto: SendStayWhatsappDto, @UploadedFiles() files?: { buffer: Buffer; mimetype: string }[]) {
+  whatsapp(@Req() req, @Param('id') id: string, @Body() dto: SendStayWhatsappDto, @UploadedFiles() files?: { buffer: Buffer; mimetype: string }[]) {
     const images = files ?? [];
     if (images.some((file) => !['image/png', 'image/jpeg'].includes(file.mimetype))) throw new BadRequestException('الصور بصيغة PNG أو JPEG فقط');
-    return this.stays.sendWhatsapp(id, images.map((file) => ({ data: file.buffer.toString('base64') })), dto.text);
+    return this.stays.sendWhatsapp(id, images.map((file) => ({ data: file.buffer.toString('base64') })), dto.text, req.user);
   }
 
   @Get(':id')
   @RequirePermission('hotels.view')
   @ApiOperation({ summary: 'One stay with its customer and cancellation terms' })
   detail(@Req() req, @Param('id') id: string) {
-    return this.stays.adminDetail(id, req.user.permissions.includes('hotels.rates'));
+    return this.stays.adminDetail(id, req.user.permissions.includes('hotels.rates'), req.user);
   }
 
   @Patch(':id/early-check-in')
   @RequirePermission('hotels.book')
   @ApiOperation({ summary: "Mark a stay's first night as an early check-in (company and hotel only; the customer's price stays)" })
-  setEarlyCheckIn(@Param('id') id: string, @Body() dto: StayEarlyCheckInDto) {
-    return this.stays.setEarlyCheckIn(id, dto.earlyCheckIn);
+  setEarlyCheckIn(@Req() req, @Param('id') id: string, @Body() dto: StayEarlyCheckInDto) {
+    return this.stays.setEarlyCheckIn(id, dto.earlyCheckIn, req.user);
   }
 
   @Post(':id/cancel')

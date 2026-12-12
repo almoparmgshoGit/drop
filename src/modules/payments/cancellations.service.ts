@@ -1,4 +1,4 @@
-import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { BookingEventsService } from '../../common/services/booking-events.service';
 import { InvoiceLedgerService } from '../../common/services/invoice-ledger.service';
@@ -10,6 +10,8 @@ import { applicableRule, daysUntil, parseCancellationRules } from '../../common/
 import { halalas, paymentFigures } from '../../common/utils/payment.util';
 import { startOfRiyadhMonth } from '../../common/utils/time.util';
 import { bookingTypeLabel } from '../../common/utils/booking-kinds.util';
+import { cityBookingsWhere, loadCityScope } from '../../common/utils/branch-city.util';
+import { FINANCE_ALL_BRANCHES, ScopedActor, branchLimitOf } from '../../common/utils/branch-scope.util';
 import { CashActor, CashService } from '../cash/cash.service';
 import { CancellationsQuery, CancellationTab, ExecuteRefundDto, MoveRefundToWalletDto, PAGE_SIZE } from './payments.dto';
 
@@ -80,20 +82,43 @@ export class CancellationsService {
     private ledger: PaymentLedgerService,
   ) {}
 
-  async counts() {
+  /**
+   * The requests an employee may handle, by the bookings page's rule: every one with finance.all_branches or
+   * bookings.all_branches; otherwise their branch's bookings, a marketer's own (no branch, every branch serves them) and
+   * the bookings on their cities' trips. An employee of the head office (no branch) handles the bookings with no branch,
+   * the app's among them. No actor (an internal caller): no limit.
+   */
+  private async reach(actor?: ScopedActor | null): Promise<Prisma.BookingWhereInput> {
+    const limit = await branchLimitOf(this.prisma, actor, [FINANCE_ALL_BRANCHES, 'bookings.all_branches']);
+    if (limit.all || !actor) return {};
+    const scope = await loadCityScope(this.prisma, actor.userId);
+    const marketers: Prisma.BookingWhereInput = { branchId: null, marketerId: { not: null } };
+    return { AND: [{ OR: [{ branchId: limit.branchId }, marketers, ...cityBookingsWhere(scope)] }] };
+  }
+
+  /** One booking's request, refused when it lies outside the employee's reach (a missing booking stays not found). */
+  private async assertReach(actor: ScopedActor | null | undefined, bookingId: string) {
+    const reach = await this.reach(actor);
+    if (!Object.keys(reach).length) return;
+    if (await this.prisma.booking.count({ where: { AND: [{ id: bookingId }, reach] } })) return;
+    if (await this.prisma.booking.count({ where: { id: bookingId } })) throw new ForbiddenException('هذا الحجز خارج نطاق فرعك');
+  }
+
+  async counts(actor?: ScopedActor | null) {
+    const reach = await this.reach(actor);
     const [review, refunding, finished, reviewedThisMonth] = await Promise.all([
-      this.prisma.booking.count({ where: TAB_WHERE.review }),
-      this.prisma.booking.count({ where: TAB_WHERE.refunding }),
-      this.prisma.booking.count({ where: TAB_WHERE.finished }),
-      this.prisma.booking.count({ where: { cancelRequestedAt: { not: null }, cancelReviewedAt: { gte: startOfRiyadhMonth() } } }),
+      this.prisma.booking.count({ where: { AND: [reach, TAB_WHERE.review] } }),
+      this.prisma.booking.count({ where: { AND: [reach, TAB_WHERE.refunding] } }),
+      this.prisma.booking.count({ where: { AND: [reach, TAB_WHERE.finished] } }),
+      this.prisma.booking.count({ where: { AND: [reach, { cancelRequestedAt: { not: null }, cancelReviewedAt: { gte: startOfRiyadhMonth() } }] } }),
     ]);
     return { review, refunding, finished, reviewedThisMonth };
   }
 
-  async list(query: CancellationsQuery) {
+  async list(query: CancellationsQuery, actor?: ScopedActor | null) {
     const tab = query.tab ?? 'review';
     const page = query.page ?? 1;
-    const where = TAB_WHERE[tab];
+    const where: Prisma.BookingWhereInput = { AND: [await this.reach(actor), TAB_WHERE[tab]] };
     const [rows, total, counts] = await Promise.all([
       this.prisma.booking.findMany({
         where,
@@ -119,7 +144,7 @@ export class CancellationsService {
         },
       }),
       this.prisma.booking.count({ where }),
-      this.counts(),
+      this.counts(actor),
     ]);
     return {
       counts,
@@ -141,7 +166,8 @@ export class CancellationsService {
     };
   }
 
-  async details(bookingId: string) {
+  async details(bookingId: string, actor?: ScopedActor | null) {
+    await this.assertReach(actor, bookingId);
     const booking = await this.prisma.booking.findUnique({
       where: { id: bookingId },
       include: {
@@ -205,6 +231,7 @@ export class CancellationsService {
   /** Confirms that staff returned the money outside the system, or hands the cash over from the drawer. */
   async executeRefund(actor: CashActor, transactionId: string, dto: ExecuteRefundDto, ip?: string) {
     const found = await this.findRefund(transactionId);
+    await this.assertReach(actor, found.bookingId);
     // A second click on a cash refund would otherwise be told about the drawer limit instead of what really happened.
     if (found.status !== 'PENDING') throw new ConflictException('تمت معالجة هذا الاسترداد مسبقًا');
     const isCash = found.method === 'cash';
@@ -243,6 +270,7 @@ export class CancellationsService {
   /** The way out when a card or account can no longer receive the money, so the customer is not left waiting for it. */
   async moveToWallet(actor: CashActor, transactionId: string, dto: MoveRefundToWalletDto, ip?: string) {
     const found = await this.findRefund(transactionId);
+    await this.assertReach(actor, found.bookingId);
     // Cash waits in one branch's drawer, so another branch's employee may not settle it, by this route or by executing it.
     if (found.method === 'cash' && found.branchId) await this.cash.assertBranchAccess(actor, found.branchId);
     return this.prisma.$transaction(async (tx) => {

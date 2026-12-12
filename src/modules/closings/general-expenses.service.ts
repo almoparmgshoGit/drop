@@ -1,8 +1,9 @@
-import { BadRequestException, ConflictException, forwardRef, Inject, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, forwardRef, Inject, Injectable, NotFoundException } from '@nestjs/common';
 import { GeneralExpenseCategory, Prisma } from '@prisma/client';
 import { InvoiceLedgerService } from '../../common/services/invoice-ledger.service';
 import { PrismaService } from '../../common/services/prisma.service';
 import { vatInside } from '../../common/utils/invoice.util';
+import { assertBranchRecord, branchLimitOf, FINANCE_ALL_BRANCHES, ScopedActor } from '../../common/utils/branch-scope.util';
 import { halalas } from '../../common/utils/payment.util';
 import { riyadhDate, riyadhDayRange } from '../../common/utils/time.util';
 import { CashActor, CashService, readInvoiceFiles, UploadedInvoice } from '../cash/cash.service';
@@ -38,7 +39,13 @@ export class GeneralExpensesService {
     @Inject(forwardRef(() => TripAccountsService)) private tripAccounts: TripAccountsService,
   ) {}
 
-  async list(query: GeneralExpensesQuery) {
+  async list(query: GeneralExpensesQuery, actor?: ScopedActor) {
+    // An employee held to one branch sees that branch's expenses only (the head office's, for one without a branch).
+    const limit = await branchLimitOf(this.prisma, actor, FINANCE_ALL_BRANCHES);
+    const requested = query.branchId === 'none' ? null : query.branchId || undefined;
+    if (!limit.all && requested !== undefined && requested !== limit.branchId) throw new ForbiddenException('هذا الفرع خارج نطاق صلاحيتك');
+    // undefined: every branch; null: the head office's own; otherwise one branch.
+    const branchFilter: string | null | undefined = limit.all ? requested : limit.branchId;
     const from = query.from ?? `${riyadhDate(new Date()).slice(0, 7)}-01`;
     const to = query.to ?? riyadhDate(new Date());
     const [first, last] = from <= to ? [from, to] : [to, from];
@@ -47,7 +54,7 @@ export class GeneralExpensesService {
       // One trip's expenses are wanted whole, whatever days they fell on.
       ...(query.tripId ? { tripId: query.tripId } : { spentOn: { gte: new Date(`${first}T00:00:00Z`), lte: new Date(`${last}T00:00:00Z`) } }),
       ...(query.category && { category: query.category }),
-      ...(query.branchId && { branchId: query.branchId === 'none' ? null : query.branchId }),
+      ...(branchFilter !== undefined && { branchId: branchFilter }),
     };
     const page = query.page ?? 1;
     const [rows, total, groups, branches, trips] = await Promise.all([
@@ -60,7 +67,8 @@ export class GeneralExpensesService {
       }),
       this.prisma.generalExpense.count({ where }),
       this.prisma.generalExpense.groupBy({ by: ['category'], where: { ...where, voidedAt: null }, _sum: { amount: true, vat: true }, _count: true }),
-      this.prisma.branch.findMany({ select: { id: true, name: true, isActive: true }, orderBy: { name: 'asc' } }),
+      // The branches filter offers only what the employee may open.
+      this.prisma.branch.findMany({ where: limit.all ? {} : { id: { in: limit.branchId ? [limit.branchId] : [] } }, select: { id: true, name: true, isActive: true }, orderBy: { name: 'asc' } }),
       this.tripOptions(),
     ]);
     // The box each cash expense left, as its drawer log names it.
@@ -188,8 +196,9 @@ export class GeneralExpensesService {
   }
 
   async void(actor: CashActor, id: string, reason: string) {
-    const expense = await this.prisma.generalExpense.findUnique({ where: { id }, select: { spentOn: true, voidedAt: true, amount: true, tripId: true, marketerPayout: { select: { number: true } } } });
+    const expense = await this.prisma.generalExpense.findUnique({ where: { id }, select: { spentOn: true, voidedAt: true, amount: true, tripId: true, branchId: true, marketerPayout: { select: { number: true } } } });
     if (!expense) throw new NotFoundException('هذا المصروف غير موجود');
+    await assertBranchRecord(this.prisma, actor, expense.branchId, FINANCE_ALL_BRANCHES);
     if (expense.voidedAt) throw new ConflictException('هذا المصروف ملغى مسبقًا');
     // A marketer payout's commissions must be owed again with it, so it is cancelled from the marketer's statement.
     if (expense.marketerPayout) throw new ConflictException(`هذا المصروف صرف عمولة مسوّق (رقم ${expense.marketerPayout.number})، ألغِه من كشف حساب المسوّق`);
@@ -232,9 +241,10 @@ export class GeneralExpensesService {
     });
   }
 
-  async attachment(id: string) {
-    const file = await this.prisma.generalExpenseAttachment.findUnique({ where: { id } });
+  async attachment(id: string, actor?: ScopedActor) {
+    const file = await this.prisma.generalExpenseAttachment.findUnique({ where: { id }, include: { expense: { select: { branchId: true } } } });
     if (!file) throw new NotFoundException('الملف غير موجود');
+    await assertBranchRecord(this.prisma, actor, file.expense.branchId, FINANCE_ALL_BRANCHES);
     return file;
   }
 

@@ -14,8 +14,8 @@ export class PaymentsController {
   @Get()
   @RequirePermission('payments.view')
   @ApiOperation({ summary: 'The register of charges and refunds in a month' })
-  list(@Query() query: PaymentsQuery) {
-    return this.payments.list(query);
+  list(@Req() req, @Query() query: PaymentsQuery) {
+    return this.payments.list(query, req.user);
   }
 
   @Get('export')
@@ -25,7 +25,7 @@ export class PaymentsController {
   @Header('Content-Disposition', 'attachment; filename="payments.csv"')
   @ApiOperation({ summary: 'Export the filtered register as CSV' })
   exportCsv(@Req() req, @Query() query: PaymentsQuery) {
-    return this.payments.exportCsv(req.user.userId, query, req.ip);
+    return this.payments.exportCsv(req.user.userId, query, req.ip, req.user);
   }
 }
 
@@ -38,22 +38,22 @@ export class CancellationsController {
   @Get('counts')
   @RequirePermission('cancellations.review', 'cancellations.approve', 'refunds.execute')
   @ApiOperation({ summary: 'How many requests each tab holds' })
-  counts() {
-    return this.cancellations.counts();
+  counts(@Req() req) {
+    return this.cancellations.counts(req.user);
   }
 
   @Get()
   @RequirePermission('cancellations.review', 'cancellations.approve', 'refunds.execute')
   @ApiOperation({ summary: 'Cancellation requests awaiting review, refunds under way, and finished ones' })
-  list(@Query() query: CancellationsQuery) {
-    return this.cancellations.list(query);
+  list(@Req() req, @Query() query: CancellationsQuery) {
+    return this.cancellations.list(query, req.user);
   }
 
   @Get(':bookingId')
   @RequirePermission('cancellations.review', 'cancellations.approve', 'refunds.execute')
   @ApiOperation({ summary: 'A request with its payment, the policy that applies and its refunds' })
-  details(@Param('bookingId') bookingId: string) {
-    return this.cancellations.details(bookingId);
+  details(@Req() req, @Param('bookingId') bookingId: string) {
+    return this.cancellations.details(bookingId, req.user);
   }
 
   @Post('refunds/:id/execute')

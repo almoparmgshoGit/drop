@@ -157,8 +157,8 @@ export class ClientCompaniesController {
   @Get()
   @RequirePermission('companies.view', 'companies.manage', 'vouchers.create')
   @ApiOperation({ summary: 'Client companies with what they were invoiced, paid and still owe' })
-  list(@Query() query: SearchQuery) {
-    return this.companies.listCompanies(query.q);
+  list(@Req() req, @Query() query: SearchQuery) {
+    return this.companies.listCompanies(query.q, req.user);
   }
 
   @Post()
@@ -171,15 +171,15 @@ export class ClientCompaniesController {
   @Get('meta')
   @RequirePermission('companies.view', 'companies.manage')
   @ApiOperation({ summary: 'The branches and VAT rate the invoice form uses' })
-  meta() {
-    return this.companies.meta();
+  meta(@Req() req) {
+    return this.companies.meta(req.user);
   }
 
   @Get('invoices')
   @RequirePermission('companies.view', 'companies.manage')
   @ApiOperation({ summary: 'Company invoices with what is paid and left on each' })
-  invoices(@Query() query: CompanyInvoicesQuery) {
-    return this.companies.listInvoices(query);
+  invoices(@Req() req, @Query() query: CompanyInvoicesQuery) {
+    return this.companies.listInvoices(query, req.user);
   }
 
   @Post('invoices')
@@ -193,8 +193,8 @@ export class ClientCompaniesController {
   @Get('invoices/:id/printable')
   @RequirePermission('companies.view', 'companies.manage', 'vouchers.view')
   @ApiOperation({ summary: 'A company invoice as printed' })
-  printableInvoice(@Param('id') id: string) {
-    return this.companies.printableInvoice(id);
+  printableInvoice(@Req() req, @Param('id') id: string) {
+    return this.companies.printableInvoice(id, req.user);
   }
 
   @Post('invoices/:id/void')
@@ -207,15 +207,15 @@ export class ClientCompaniesController {
   @Get(':id/open-invoices')
   @RequirePermission('vouchers.create', 'companies.view')
   @ApiOperation({ summary: "A company's invoices with something left to pay" })
-  openInvoices(@Param('id') id: string) {
-    return this.companies.openInvoices(id);
+  openInvoices(@Req() req, @Param('id') id: string) {
+    return this.companies.openInvoices(id, req.user);
   }
 
   @Get(':id/statement')
   @RequirePermission('companies.view', 'companies.manage')
   @ApiOperation({ summary: "A company's statement: invoices, receipts and the running balance" })
-  statement(@Param('id') id: string) {
-    return this.companies.statement(id);
+  statement(@Req() req, @Param('id') id: string) {
+    return this.companies.statement(id, req.user);
   }
 
   @Patch(':id')

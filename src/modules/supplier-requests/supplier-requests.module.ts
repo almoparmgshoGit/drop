@@ -15,8 +15,8 @@ export class SupplierRequestsController {
   @Get()
   @RequirePermission('supplier_requests.view', 'supplier_requests.manage')
   @ApiOperation({ summary: 'Bus charter requests, room booking requests and quotations, filtered' })
-  list(@Query() query: RequestsQuery) {
-    return this.requests.list(query);
+  list(@Req() req, @Query() query: RequestsQuery) {
+    return this.requests.list(query, req.user);
   }
 
   @Get('options')
@@ -44,15 +44,15 @@ export class SupplierRequestsController {
   @Get(':id')
   @RequirePermission('supplier_requests.view', 'supplier_requests.manage')
   @ApiOperation({ summary: 'A request with its confirmation' })
-  detail(@Param('id') id: string) {
-    return this.requests.detail(id);
+  detail(@Req() req, @Param('id') id: string) {
+    return this.requests.detail(id, req.user);
   }
 
   @Get(':id/printable')
   @RequirePermission('supplier_requests.view', 'supplier_requests.manage')
   @ApiOperation({ summary: 'A request as printed' })
-  printable(@Param('id') id: string) {
-    return this.requests.printable(id);
+  printable(@Req() req, @Param('id') id: string) {
+    return this.requests.printable(id, req.user);
   }
 
   @Post()
@@ -66,15 +66,15 @@ export class SupplierRequestsController {
   @Patch(':id')
   @RequirePermission('supplier_requests.manage')
   @ApiOperation({ summary: 'Change a request until it is confirmed; a draft is issued with draft=false' })
-  update(@Param('id') id: string, @Body() dto: SupplierRequestDto) {
-    return this.requests.update(id, dto);
+  update(@Req() req, @Param('id') id: string, @Body() dto: SupplierRequestDto) {
+    return this.requests.update(id, dto, req.user);
   }
 
   @Delete(':id')
   @RequirePermission('supplier_requests.manage')
   @ApiOperation({ summary: 'Delete a draft; an issued request is cancelled instead' })
-  remove(@Param('id') id: string) {
-    return this.requests.remove(id);
+  remove(@Req() req, @Param('id') id: string) {
+    return this.requests.remove(id, req.user);
   }
 
   @Post(':id/confirm')
@@ -101,8 +101,8 @@ export class SupplierRequestsController {
   @Post(':id/reopen')
   @RequirePermission('supplier_requests.manage')
   @ApiOperation({ summary: 'Reopen a refused or cancelled request' })
-  reopen(@Param('id') id: string) {
-    return this.requests.reopen(id);
+  reopen(@Req() req, @Param('id') id: string) {
+    return this.requests.reopen(id, req.user);
   }
 
   @Post(':id/generate')

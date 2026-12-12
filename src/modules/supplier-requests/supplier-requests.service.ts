@@ -6,6 +6,7 @@ import { PrismaService } from '../../common/services/prisma.service';
 import { amountInWords } from '../../common/utils/invoice.util';
 import { formatRiyadhTime, riyadhDate, riyadhDaysRange } from '../../common/utils/time.util';
 import { CashActor } from '../cash/cash.service';
+import { assertBranchRecord, branchLimitOf, FINANCE_ALL_BRANCHES, ScopedActor } from '../../common/utils/branch-scope.util';
 import { CompaniesService } from '../finance-vouchers/companies.service';
 import { nextCode, peekCode } from '../finance-vouchers/vouchers.util';
 import { ConfirmRequestDto, GenerateRequestsDto, NextRequestCodeQuery, RequestLineDto, RequestsQuery, SupplierRequestDto, TripLinesQuery } from './supplier-requests.dto';
@@ -95,11 +96,30 @@ export class SupplierRequestsService {
     private companies: CompaniesService,
   ) {}
 
+  // ---------------------------------------------------------------- branch reach
+
+  /** A request of the actor's reach (FINANCE_ALL_BRANCHES opens every branch; otherwise their own branch's, the head office's with no branch). */
+  private async reachable(actor: ScopedActor | null | undefined, id: string, missing = 'الطلب غير موجود') {
+    const current = await this.prisma.supplierRequest.findUnique({ where: { id } });
+    if (!current) throw new NotFoundException(missing);
+    await assertBranchRecord(this.prisma, actor, current.branchId);
+    return current;
+  }
+
+  /** The branch a request is written for: held to one branch, it is always theirs (another branch named → refused). */
+  private async branchFor(actor: ScopedActor | null | undefined, dto: SupplierRequestDto) {
+    const limit = await branchLimitOf(this.prisma, actor, FINANCE_ALL_BRANCHES);
+    if (limit.all) return;
+    if (dto.branchId && dto.branchId !== limit.branchId) throw new ForbiddenException('هذا الفرع خارج نطاق صلاحيتك');
+    dto.branchId = limit.branchId ?? undefined;
+  }
+
   // ---------------------------------------------------------------- the form
 
   async options(actor: CashActor) {
+    const limit = await branchLimitOf(this.prisma, actor, FINANCE_ALL_BRANCHES);
     const [branches, hotels, busOffices, companies, trips, vatRate, types, me] = await Promise.all([
-      this.prisma.branch.findMany({ where: { isActive: true }, orderBy: { createdAt: 'asc' }, select: { id: true, name: true, city: true } }),
+      this.prisma.branch.findMany({ where: { isActive: true, ...(!limit.all && { id: limit.branchId ?? '__none__' }) }, orderBy: { createdAt: 'asc' }, select: { id: true, name: true, city: true } }),
       this.prisma.hotel.findMany({ where: { isActive: true }, orderBy: { name: 'asc' }, select: { id: true, name: true, city: true, contactName: true, phone: true } }),
       this.prisma.busOffice.findMany({ where: { isActive: true }, orderBy: { name: 'asc' }, select: { id: true, name: true, phone: true, contactName: true } }),
       this.prisma.clientCompany.findMany({ where: { isActive: true }, orderBy: { name: 'asc' }, select: { id: true, name: true, vatNumber: true, phone: true, contactName: true, city: true } }),
@@ -206,8 +226,10 @@ export class SupplierRequestsService {
 
   // ---------------------------------------------------------------- the register
 
-  async list(query: RequestsQuery) {
+  async list(query: RequestsQuery, actor?: ScopedActor) {
     const where: Prisma.SupplierRequestWhereInput = {};
+    const limit = await branchLimitOf(this.prisma, actor, FINANCE_ALL_BRANCHES);
+    if (!limit.all) where.branchId = limit.branchId;
     const today = riyadhDate(new Date());
     if (query.kind) where.kind = query.kind;
     if (query.status === 'EXPIRED') Object.assign(where, { kind: 'QUOTATION', status: 'SENT', replyBy: { lt: toDate(today) } });
@@ -226,9 +248,8 @@ export class SupplierRequestsService {
     return rows.map((row) => this.row(row, today, generated.get(row.id)));
   }
 
-  async detail(id: string) {
-    const request = await this.prisma.supplierRequest.findUnique({ where: { id } });
-    if (!request) throw new NotFoundException('الطلب غير موجود');
+  async detail(id: string, actor?: ScopedActor) {
+    const request = await this.reachable(actor, id);
     const generated = request.kind === 'QUOTATION' ? await this.generatedOf([request.id]) : null;
     return this.row(request, riyadhDate(new Date()), generated?.get(request.id));
   }
@@ -247,9 +268,9 @@ export class SupplierRequestsService {
   }
 
   /** The request as printed: the row, the seller from the invoice settings and the branches for the footer. */
-  async printable(id: string) {
+  async printable(id: string, actor?: ScopedActor) {
     const [request, settings, branches] = await Promise.all([
-      this.detail(id),
+      this.detail(id, actor),
       this.ledger.invoiceSettings(this.prisma),
       this.prisma.branch.findMany({ where: { isActive: true }, orderBy: { createdAt: 'asc' }, select: { name: true, city: true } }),
     ]);
@@ -490,6 +511,7 @@ export class SupplierRequestsService {
     const idempotencyKey = `${actor.userId}:${dto.idempotencyKey}`;
     const repeated = await this.prisma.supplierRequest.findUnique({ where: { idempotencyKey } });
     if (repeated) return this.row(repeated, riyadhDate(new Date()));
+    await this.branchFor(actor, dto);
     const data = await this.fields(dto);
     try {
       const created = await this.prisma.$transaction(async (tx) =>
@@ -518,9 +540,9 @@ export class SupplierRequestsService {
   }
 
   /** A request may be changed until the supplier confirms it; a draft issued from here takes the «sent» state. */
-  async update(id: string, dto: SupplierRequestDto) {
-    const current = await this.prisma.supplierRequest.findUnique({ where: { id } });
-    if (!current) throw new NotFoundException('الطلب غير موجود');
+  async update(id: string, dto: SupplierRequestDto, actor?: ScopedActor) {
+    const current = await this.reachable(actor, id);
+    await this.branchFor(actor, dto);
     if (current.kind !== dto.kind) throw new BadRequestException('لا يتغير نوع الطلب');
     if (current.status !== 'DRAFT' && current.status !== 'SENT') throw new ConflictException('لا يُعدَّل طلب بعد تأكيده أو رفضه أو إلغائه');
     const data = await this.fields(dto);
@@ -529,9 +551,8 @@ export class SupplierRequestsService {
     return this.row(updated, riyadhDate(new Date()));
   }
 
-  async remove(id: string) {
-    const current = await this.prisma.supplierRequest.findUnique({ where: { id } });
-    if (!current) throw new NotFoundException('الطلب غير موجود');
+  async remove(id: string, actor?: ScopedActor) {
+    const current = await this.reachable(actor, id);
     if (current.status !== 'DRAFT') throw new ConflictException('يُحذف المسودة فقط؛ الطلب الصادر يُلغى بسبب');
     await this.prisma.supplierRequest.delete({ where: { id } });
     return { success: true };
@@ -541,8 +562,7 @@ export class SupplierRequestsService {
 
   /** تأكيد المورد (or the client's acceptance): its number, what it confirmed, the rate and the plates or room numbers. */
   async confirm(actor: CashActor, id: string, dto: ConfirmRequestDto) {
-    const current = await this.prisma.supplierRequest.findUnique({ where: { id } });
-    if (!current) throw new NotFoundException('الطلب غير موجود');
+    const current = await this.reachable(actor, id);
     if (current.status !== 'DRAFT' && current.status !== 'SENT' && current.status !== 'CONFIRMED') throw new ConflictException('هذا الطلب مرفوض أو ملغى، أعد فتحه أولًا');
     if (current.companyInvoiceId) throw new ConflictException('صدرت فاتورة لهذا العرض');
     const details = (dto.details ?? [])
@@ -574,8 +594,7 @@ export class SupplierRequestsService {
   }
 
   private async close(actor: CashActor, id: string, status: 'REJECTED' | 'CANCELLED', reason: string) {
-    const current = await this.prisma.supplierRequest.findUnique({ where: { id } });
-    if (!current) throw new NotFoundException('الطلب غير موجود');
+    const current = await this.reachable(actor, id);
     if (current.companyInvoiceId) throw new ConflictException(`صدرت من هذا العرض الفاتورة ${current.companyInvoiceCode}، ألغِ الفاتورة من «الشركات وفواتيرها»`);
     if (status === 'REJECTED' && current.status !== 'SENT' && current.status !== 'CONFIRMED') throw new ConflictException('يُسجَّل الاعتذار أو الرفض على طلب صادر فقط');
     if (current.status === 'CANCELLED' || current.status === 'REJECTED') throw new ConflictException('هذا الطلب مغلق مسبقًا');
@@ -587,9 +606,8 @@ export class SupplierRequestsService {
   }
 
   /** A refused or cancelled request goes back to waiting for an answer, its reason kept until it is closed again. */
-  async reopen(id: string) {
-    const current = await this.prisma.supplierRequest.findUnique({ where: { id } });
-    if (!current) throw new NotFoundException('الطلب غير موجود');
+  async reopen(id: string, actor?: ScopedActor) {
+    const current = await this.reachable(actor, id);
     if (current.status !== 'REJECTED' && current.status !== 'CANCELLED') throw new ConflictException('الطلب ليس مرفوضًا أو ملغى');
     const updated = await this.prisma.supplierRequest.update({
       where: { id },
@@ -604,8 +622,7 @@ export class SupplierRequestsService {
    * already has a request standing is left alone, so pressing again only makes what is missing.
    */
   async generate(actor: CashActor, id: string, dto: GenerateRequestsDto) {
-    const quote = await this.prisma.supplierRequest.findUnique({ where: { id } });
-    if (!quote) throw new NotFoundException('العرض غير موجود');
+    const quote = await this.reachable(actor, id, 'العرض غير موجود');
     if (quote.kind !== 'QUOTATION') throw new BadRequestException('تُنشأ الطلبات من عرض السعر فقط');
     if (quote.status !== 'CONFIRMED') throw new ConflictException('سجّل موافقة العميل على العرض أولًا');
     const lines = quote.lines as unknown as QuoteLine[];
@@ -704,8 +721,7 @@ export class SupplierRequestsService {
   /** An accepted quotation becomes a company invoice (INV-B) with the same lines, once. */
   async toInvoice(actor: CashActor, id: string) {
     if (!can(actor, 'companies.manage')) throw new ForbiddenException('إصدار فواتير الشركات يحتاج صلاحية «إضافة الشركات وتعديلها وإصدار فواتير الشركات»');
-    const current = await this.prisma.supplierRequest.findUnique({ where: { id } });
-    if (!current) throw new NotFoundException('العرض غير موجود');
+    const current = await this.reachable(actor, id, 'العرض غير موجود');
     if (current.kind !== 'QUOTATION') throw new BadRequestException('تصدر الفاتورة من عرض السعر فقط');
     if (current.companyInvoiceId) return { id: current.companyInvoiceId, code: current.companyInvoiceCode };
     if (current.status !== 'CONFIRMED') throw new ConflictException('سجّل موافقة العميل على العرض أولًا');

@@ -606,22 +606,22 @@ export class UsersController {
   @Get('employees')
   @RequirePermission('employees.view')
   @ApiOperation({ summary: 'List employees with their ranks' })
-  async getEmployees(@Query() query: ListUsersQuery) {
-    return this.usersService.getEmployees(query.search, query.page, query.limit, query.jobId, query.branchId, query.rankId, query.status);
+  async getEmployees(@Req() req, @Query() query: ListUsersQuery) {
+    return this.usersService.getEmployees(query.search, query.page, query.limit, query.jobId, query.branchId, query.rankId, query.status, req.user);
   }
 
   @Get('employees/achievements')
   @RequirePermission('employees.view')
   @ApiOperation({ summary: 'Each employee with the orders, packages, cancellations and problems they handled in a period' })
-  async getAchievements(@Query() query: AchievementsQuery) {
-    return this.achievements.leaderboard(query, query.search?.trim() || undefined);
+  async getAchievements(@Req() req, @Query() query: AchievementsQuery) {
+    return this.achievements.leaderboard(query, query.search?.trim() || undefined, req.user);
   }
 
   @Get('employees/:id/achievements')
   @RequirePermission('employees.view')
   @ApiOperation({ summary: "One employee's figures and the record of what they did, newest first" })
-  async getEmployeeAchievements(@Param('id') id: string, @Query() query: AchievementsQuery) {
-    return this.achievements.forEmployee(id, query);
+  async getEmployeeAchievements(@Req() req, @Param('id') id: string, @Query() query: AchievementsQuery) {
+    return this.achievements.forEmployee(id, query, req.user);
   }
 
   @Get('crew-candidates')

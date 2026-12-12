@@ -1,4 +1,4 @@
-import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { AccountCategoryGroup, AccountParty, EntrySettlement, Prisma, TripStatus } from '@prisma/client';
 import { InvoiceLedgerService } from '../../common/services/invoice-ledger.service';
 import { PrismaService } from '../../common/services/prisma.service';
@@ -13,6 +13,7 @@ import { incomeView } from '../cash/crew-money.service';
 import { EXPENSE_CATEGORY_LABELS } from '../closings/general-expenses.service';
 import { AccountView, CreateCategoryDto, CreateEntryDto, TripAccountsQuery, UpdateCategoryDto, UpdateTaxFlagsDto } from './trip-accounts.dto';
 import { cityTripWhere, servedCity } from '../../common/utils/branch-city.util';
+import { branchLimitOf, FINANCE_ALL_BRANCHES, ScopedActor } from '../../common/utils/branch-scope.util';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const BY_TRIP_LIMIT = 100;
@@ -529,8 +530,10 @@ export class TripAccountsService {
    * Profit on money actually received, for the trips list: what paid bookings brought in (after refunds), plus other income,
    * less the trip's costs as they stand. Unlike the accounts page's net, an unpaid seat adds nothing here yet.
    */
-  async currentProfits(actor?: { userId: string }) {
+  async currentProfits(actor?: ScopedActor) {
     const cities = actor?.userId ? await servedCity(this.prisma, actor) : null;
+    // Without finance.all_branches the collectors column shows their own branch's money only.
+    const money = await branchLimitOf(this.prisma, actor, FINANCE_ALL_BRANCHES);
     const trips = await this.prisma.trip.findMany({
       where: {
         reverseOfTripId: null,
@@ -544,7 +547,7 @@ export class TripAccountsService {
       // remaining: what its bookings still owe (المتبقي للتحصيل), for the trips list's optional column.
       return { collected: sar(figures.collected), remaining: sar(figures.remaining), expenses: sar(figures.expenses), profit: sar(paid - figures.expenses) };
     };
-    const collectors = await this.collectorsByTrip(trips.flatMap((trip) => legsOf(trip).map((leg) => leg.id)));
+    const collectors = await this.collectorsByTrip(trips.flatMap((trip) => legsOf(trip).map((leg) => leg.id)), money.all ? undefined : money.branchId);
     // The journey's profit sits on its way there; the way back shows its own share and which journey it belongs to.
     return Object.fromEntries(
       trips.flatMap((trip) => {
@@ -569,12 +572,15 @@ export class TripAccountsService {
    * Who took each trip's money at a branch: every employee with the branch they took it at, by payment method,
    * and how much of it was for bookings made at another branch. Money paid in the app is a line of its own.
    */
-  private async collectorsByTrip(tripIds: string[]) {
+  private async collectorsByTrip(tripIds: string[], onlyBranch?: string | null) {
     const result = new Map<string, Collector[]>();
     if (tripIds.length === 0) return result;
+    // onlyBranch (an employee held to one branch): the money taken at that branch only; the app's online money belongs to
+    // no branch, so only the head office (null) keeps it.
+    const own = onlyBranch !== undefined;
     const [collections, online] = await Promise.all([
       this.prisma.bookingCollection.findMany({
-        where: { booking: { tripId: { in: tripIds } } },
+        where: { booking: { tripId: { in: tripIds } }, ...(own && { branchId: onlyBranch }) },
         select: {
           amount: true,
           method: true,
@@ -589,7 +595,7 @@ export class TripAccountsService {
         where: { type: 'CHARGE', status: 'SUCCEEDED', processedById: null, booking: { tripId: { in: tripIds } } },
         select: { amount: true, booking: { select: { tripId: true } } },
       }),
-    ]);
+    ]).then(([rows, app]) => [rows, own && onlyBranch !== null ? [] : app] as const);
     const add = (tripId: string, key: string, base: Omit<Collector, 'cash' | 'network' | 'transfer' | 'online' | 'total' | 'otherBranch'>, amount: number, method: 'cash' | 'network' | 'transfer' | 'online', otherBranch: boolean) => {
       const list = result.get(tripId) ?? [];
       result.set(tripId, list);
@@ -615,7 +621,38 @@ export class TripAccountsService {
     return result;
   }
 
-  async detail(id: string) {
+  // ---------------------------------------------------------------- reach by trip
+
+  /**
+   * «نطاق المدن» on a single account, as the list applies it: the trip (or the journey it belongs to) has to run from or to
+   * one of the employee's cities. A missing trip stays not found. No actor (an internal caller): no limit.
+   */
+  async assertTripReach(actor: ScopedActor | null | undefined, tripId: string) {
+    const cities = actor?.userId ? await servedCity(this.prisma, actor) : null;
+    if (!cities) return;
+    const reach = await this.prisma.trip.count({
+      where: { AND: [{ OR: [{ id: tripId }, { reverseTrip: { is: { id: tripId } } }, { reverseOf: { is: { id: tripId } } }] }, cityTripWhere(cities)] },
+    });
+    if (reach) return;
+    if (await this.prisma.trip.count({ where: { id: tripId } })) throw new ForbiddenException('حساب هذه الرحلة خارج نطاق مدنك');
+  }
+
+  /** The same, for a line of an account. */
+  async assertEntryReach(actor: ScopedActor | null | undefined, entryId: string) {
+    const entry = await this.prisma.tripAccountEntry.findUnique({ where: { id: entryId }, select: { tripId: true } });
+    if (entry) await this.assertTripReach(actor, entry.tripId);
+  }
+
+  /** The same, for an invoice attached to a line. */
+  async assertAttachmentReach(actor: ScopedActor | null | undefined, attachmentId: string) {
+    const file = await this.prisma.tripAccountAttachment.findUnique({ where: { id: attachmentId }, select: { entry: { select: { tripId: true } } } });
+    if (file) await this.assertTripReach(actor, file.entry.tripId);
+  }
+
+  async detail(id: string, actor?: ScopedActor) {
+    await this.assertTripReach(actor, id);
+    // Without finance.all_branches the branch expenses listed are their own branch's (the trip's figures stay whole).
+    const money = await branchLimitOf(this.prisma, actor, FINANCE_ALL_BRANCHES);
     await fillContractRent(this.prisma, { OR: [{ id }, { reverseOfTripId: id }] });
     const trip = await this.prisma.trip.findUnique({
       where: { id },
@@ -645,7 +682,7 @@ export class TripAccountsService {
       this.ledger.vatRate(this.prisma),
       // Recorded on the expenses page (or by a posted payment voucher) with this trip named: the trip's own costs, inside its «أخرى» and its profit.
       this.prisma.generalExpense.findMany({
-        where: { tripId: id, voidedAt: null },
+        where: { tripId: id, voidedAt: null, ...(!money.all && { branchId: money.branchId }) },
         orderBy: [{ spentOn: 'desc' }, { number: 'desc' }],
         select: { id: true, number: true, category: true, description: true, supplierName: true, amount: true, spentOn: true, branch: { select: { name: true } } },
       }),
@@ -983,9 +1020,14 @@ export class TripAccountsService {
   }
 
   /** The journey's postings, newest first, with each column's running total. */
-  async postings(tripId: string) {
+  async postings(tripId: string, actor?: ScopedActor) {
+    await this.assertTripReach(actor, tripId);
     const { outbound } = await this.journeyOf(tripId);
-    const rows = await this.prisma.tripProfitPosting.findMany({ where: { tripId: outbound.id }, orderBy: [{ postedAt: 'desc' }, { columnName: 'asc' }] });
+    const all = await this.prisma.tripProfitPosting.findMany({ where: { tripId: outbound.id }, orderBy: [{ postedAt: 'desc' }, { columnName: 'asc' }] });
+    // Without finance.all_branches: their own branch's column only (the head office: the columns that are no branch).
+    const money = await branchLimitOf(this.prisma, actor, FINANCE_ALL_BRANCHES);
+    const NOT_BRANCH = [APP_COLUMN, HQ_COLUMN, SHARED_COLUMN, MARKETERS_COLUMN];
+    const rows = money.all ? all : all.filter((row) => (money.branchId ? row.columnKey === money.branchId : NOT_BRANCH.includes(row.columnKey)));
     const totals = new Map<string, { columnKey: string; columnName: string; revenue: number; costs: number; net: number }>();
     for (const row of rows) {
       const total = totals.get(row.columnKey) ?? { columnKey: row.columnKey, columnName: row.columnName, revenue: 0, costs: 0, net: 0 };

@@ -49,6 +49,13 @@ export class ReportRangeQuery {
   @IsOptional()
   @IsIn(['1', 'true'])
   compare?: string;
+
+  /**
+   * Set by the controller only (undecorated, so the validation pipe refuses it from a client): the branch an employee
+   * without finance.all_branches is held to. null is the head office, whose own bookings have no branch; app and online
+   * bookings (no branch either) count as the head office's. undefined: no limit.
+   */
+  limitBranchId?: string | null;
 }
 
 export const RECORD_KINDS = ['bookings', 'trips', 'payments'] as const;

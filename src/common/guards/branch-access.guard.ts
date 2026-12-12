@@ -10,6 +10,9 @@ export const BRANCH_HEADER = 'x-branch-id';
 export const CROSS_BRANCH_PERMISSIONS = [
   'bookings.all_branches',
   'cash.all_branches',
+  'finance.all_branches',
+  'vouchers.all_branches',
+  'owner.confirm',
   'hr.all_branches',
   'branches.all',
   'branches.manage',

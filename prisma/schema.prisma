@@ -2300,6 +2300,8 @@ model Branch {
   /// Short code staff use for the branch, such as YNB.
   code                 String?               @unique
   city                 String?
+  /// The district of the city the branch is in; a city may hold several branches, each in its own district.
+  district             String?
   address              String?
   phone                String?
   whatsapp             String?

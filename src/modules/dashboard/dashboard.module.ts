@@ -1,6 +1,7 @@
 import { Controller, Get, Injectable, Module, Query, Req } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { cityTripWhere, loadCityScope } from '../../common/utils/branch-city.util';
+import { FINANCE_ALL_BRANCHES, branchLimitOf } from '../../common/utils/branch-scope.util';
 import { BOOKING_TYPE_LABELS } from '../../common/booking-type-labels';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
@@ -66,6 +67,12 @@ type DashboardScope = {
   trips: Prisma.TripWhereInput;
   /** The same booking limit for raw SQL, over a booking aliased b joined to its trip aliased t. */
   sql: Prisma.Sql;
+  /**
+   * The bookings whose money the employee may count: the booking limit, and without finance.all_branches only their own
+   * branch's bookings (counts stay city-shared, money does not).
+   */
+  money: Prisma.BookingWhereInput;
+  moneySql: Prisma.Sql;
 };
 
 @Injectable()
@@ -81,6 +88,15 @@ class DashboardService {
    * no branch counts nothing, rather than every branch.
    */
   async scope(actor: DashboardActor): Promise<DashboardScope> {
+    const [bookings, limit] = await Promise.all([this.bookingScope(actor), branchLimitOf(this.prisma, actor, FINANCE_ALL_BRANCHES)]);
+    if (limit.all) return { ...bookings, money: bookings.bookings, moneySql: bookings.sql };
+    // A branch's own money only; the head office's (no branch) also holds the app's bookings.
+    const own: Prisma.BookingWhereInput = { branchId: limit.branchId };
+    const ownSql = limit.branchId ? Prisma.sql`b."branchId" = ${limit.branchId}` : Prisma.sql`b."branchId" IS NULL`;
+    return { ...bookings, money: { AND: [bookings.bookings, own] }, moneySql: Prisma.sql`(${bookings.sql} AND ${ownSql})` };
+  }
+
+  private async bookingScope(actor: DashboardActor): Promise<Omit<DashboardScope, 'money' | 'moneySql'>> {
     if (actor.permissions?.includes('bookings.all_branches')) return { all: true, bookings: {}, trips: {}, sql: Prisma.sql`TRUE` };
     const mine = await loadCityScope(this.prisma, actor.userId);
     // «كل المدن» on the employee's account: the whole company's operations.
@@ -128,13 +144,13 @@ class DashboardService {
           JOIN "Booking" b ON b.id = c."bookingId"
           JOIN "Trip" t ON t.id = b."tripId"
           JOIN "Payment" p ON p."bookingId" = b.id
-          WHERE b.status <> 'CANCELLED' AND p.status <> 'SIMULATED' AND ${scope.sql}
+          WHERE b.status <> 'CANCELLED' AND p.status <> 'SIMULATED' AND ${scope.moneySql}
           UNION ALL
           SELECT p."createdAt", p.amount - COALESCE((SELECT SUM(c.amount) FROM "BookingCollection" c WHERE c."bookingId" = p."bookingId"), 0)
           FROM "Payment" p
           JOIN "Booking" b ON b.id = p."bookingId"
           JOIN "Trip" t ON t.id = b."tripId"
-          WHERE b.status <> 'CANCELLED' AND p.status = 'COMPLETED' AND ${scope.sql}
+          WHERE b.status <> 'CANCELLED' AND p.status = 'COMPLETED' AND ${scope.moneySql}
         ) received
         WHERE EXTRACT(EPOCH FROM received."at") >= ${from}::double precision
         GROUP BY bucket`,
@@ -193,7 +209,7 @@ class DashboardService {
       this.prisma.booking.groupBy({ by: ['status'], where: scope.bookings, _count: true }),
       this.prisma.booking.count({ where: { AND: [scope.bookings, { status: 'PENDING_CANCELLATION_REVIEW' }] } }),
       // Collected money and occupancy come from the shared metrics, the same functions the trips page and reports read.
-      this.metrics.collected(scope.bookings),
+      this.metrics.collected(scope.money),
       this.metrics.occupancy(scope.trips, undefined, now),
       this.prisma.trip.findMany({
         where: { tripStatus: 'PUBLISHED', departureTime: { gte: todayStart, lt: tomorrow }, AND: [scope.trips] },
@@ -244,10 +260,14 @@ class DashboardService {
     };
   }
 
-  async getAuditLog({ limit = 100, skip = 0, section, search, recordType, record }: AuditQuery) {
+  async getAuditLog({ limit = 100, skip = 0, section, search, recordType, record }: AuditQuery, actor?: DashboardActor) {
     const recordIds = record ? await this.auditRecordIds(record.trim()) : null;
+    // Without finance.all_branches or hr.all_branches, only what the employee's own branch's staff did (the head office's
+    // staff for an employee without a branch). Each row is tied to a branch through the account that acted.
+    const reach = await branchLimitOf(this.prisma, actor, [FINANCE_ALL_BRANCHES, 'hr.all_branches']);
     const rows = await this.prisma.auditLog.findMany({
       where: {
+        ...(reach.all ? {} : { AND: [{ user: { branchId: reach.branchId, role: { not: 'PASSENGER' } } }] }),
         action: section ? { in: auditActionsInSection(section) } : { notIn: HIDDEN_AUDIT_ACTIONS },
         ...(search ? { user: { OR: [{ name: { contains: search, mode: 'insensitive' as const } }, { phone: { contains: search } }] } } : {}),
         ...(recordType ? { recordType } : {}),
@@ -323,8 +343,8 @@ class DashboardController {
   @Get('audit-log')
   @RequirePermission('audit.view')
   @ApiOperation({ summary: 'Latest administrative actions, each described in words' })
-  getAuditLog(@Query() query: AuditQuery) {
-    return this.dashboard.getAuditLog(query);
+  getAuditLog(@Req() req, @Query() query: AuditQuery) {
+    return this.dashboard.getAuditLog(query, req.user);
   }
 
   @Get('audit-log/sections')

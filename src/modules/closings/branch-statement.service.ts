@@ -1,6 +1,7 @@
 import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { CashMovementType, Prisma } from '@prisma/client';
 import { PrismaService } from '../../common/services/prisma.service';
+import { branchLimitOf, FINANCE_ALL_BRANCHES } from '../../common/utils/branch-scope.util';
 import { halalas, netBookingFigures } from '../../common/utils/payment.util';
 import { riyadhDaysRange } from '../../common/utils/time.util';
 import { CashActor, CashService, custodyCode } from '../cash/cash.service';
@@ -64,11 +65,14 @@ export class BranchStatementService {
     private settlement: SettlementService,
   ) {}
 
-  /** Branches the actor may open: every branch for finance and the owner, otherwise only their own. */
+  /**
+   * Branches the actor may open: every branch for whoever holds the drawers or the finance of every branch (and the owner
+   * and an admin), otherwise only their own. Viewing closings or performance alone no longer opens other branches.
+   */
   private async visible(actor: CashActor): Promise<string[] | null> {
-    if (['cash.all_branches', 'owner.confirm', 'closings.view', 'performance.view'].some((permission) => actor.permissions.includes(permission))) return null;
-    const me = await this.prisma.user.findUnique({ where: { id: actor.userId }, select: { branchId: true } });
-    return me?.branchId ? [me.branchId] : [];
+    const limit = await branchLimitOf(this.prisma, actor, ['cash.all_branches', FINANCE_ALL_BRANCHES]);
+    if (limit.all) return null;
+    return limit.branchId ? [limit.branchId] : [];
   }
 
   async branches(actor: CashActor) {

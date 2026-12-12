@@ -1,7 +1,8 @@
-import { BadRequestException, Injectable } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Injectable } from '@nestjs/common';
 import { GeneralExpenseCategory, Prisma } from '@prisma/client';
 import { InvoiceLedgerService } from '../../common/services/invoice-ledger.service';
 import { PrismaService } from '../../common/services/prisma.service';
+import { branchLimitOf, FINANCE_ALL_BRANCHES, ScopedActor } from '../../common/utils/branch-scope.util';
 import { halalas } from '../../common/utils/payment.util';
 import { riyadhDate, riyadhDaysRange } from '../../common/utils/time.util';
 import { TripAccountsService } from '../invoices/trip-accounts.service';
@@ -64,7 +65,9 @@ export class FinancialIndicatorsService {
     private ledger: InvoiceLedgerService,
   ) {}
 
-  async report(from: string, to: string) {
+  async report(from: string, to: string, actor?: ScopedActor) {
+    // The whole company's figures, which cannot be split by branch: only for whoever sees every branch.
+    if (!(await branchLimitOf(this.prisma, actor, FINANCE_ALL_BRANCHES)).all) throw new ForbiddenException('هذا التقرير لكل الشركة ويحتاج صلاحية الحسابات المالية لكل الفروع');
     if (from > to) [from, to] = [to, from];
     const range = riyadhDaysRange(from, to);
     if (!range) throw new BadRequestException('التاريخ غير صحيح');
