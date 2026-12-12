@@ -22,6 +22,7 @@ import { BranchBookingsService } from '../branches/branch-bookings.service';
 import { CashActor, CashService } from '../cash/cash.service';
 import { MAX_STAY_NIGHTS } from './stays.dto';
 import { assertMarketerMayBook, sellingMarketer } from '../marketers/marketer-booking.util';
+import { assertMarketerUnderCap } from '../marketers/marketer-custody.util';
 import { AdminCancelStayDto, AdminStaysQuery, BranchStayQuoteDto, CollectStayDto, CreateBranchStayDto, CreateStayDto, RateStayDto, StayHotelsQuery, StayPaymentDto, StayQuoteDto } from './stays.dto';
 
 const DEFAULT_VAT_RATE = 15;
@@ -790,7 +791,10 @@ export class StaysService {
     if (seller) {
       assertMarketerMayBook(seller, 'stays');
       if (payments.length > 0) throw new ForbiddenException('المسوّق لا يستلم دفعات، يُسجَّل الحجز غير مدفوع ويدفع العميل في الفرع');
+      await assertMarketerUnderCap(this.prisma, this.appSettings, seller);
     }
+    // A marketer allowed to book directly confirms the stay at once; any other waits for a cashier's approval.
+    const awaitsApproval = !!seller && !seller.powers.direct;
     const branchId = seller ? null : await this.branchBookings.sellingBranch(actor, dto.branchId);
     const takesCash = payments.some((payment) => payment.method === 'CASH');
     if (takesCash) await this.cash.assertBranchAccess(actor, branchId!);
@@ -836,7 +840,14 @@ export class StaysService {
             source: 'BRANCH',
             branchId,
             // A marketer's own stay waits for a cashier's approval before it is confirmed to the customer.
-            ...(seller && { marketerId: seller.id, marketerCode: seller.code, marketerEmployeeId: seller.employeeId, marketerApproval: 'PENDING' as const }),
+            ...(seller && {
+              marketerId: seller.id,
+              marketerCode: seller.code,
+              marketerEmployeeId: seller.employeeId,
+              ...(awaitsApproval
+                ? { marketerApproval: 'PENDING' as const }
+                : { marketerApproval: 'APPROVED' as const, marketerApprovedById: actor.userId, marketerApprovedByName: `حجز مباشر من المسوّق ${seller.employeeName ?? seller.name}`, marketerApprovedAt: new Date() }),
+            }),
             createdById: actor.userId,
             createdByName: actor.name ?? null,
             idempotencyKey: key,
@@ -845,7 +856,7 @@ export class StaysService {
         for (const payment of payments) await this.collectInTx(tx, actor, stay.id, { ...payment, branchId: branchId! });
         // The customer's first booking through a marketer makes them that marketer's, as with trips.
         if (seller) await tx.user.updateMany({ where: { id: customer.id, attributedMarketerId: null }, data: { attributedMarketerId: seller.id } });
-        if (!seller) await this.notifications.toUser(tx, 'STAY_CONFIRMED', customer.id, {
+        if (!awaitsApproval) await this.notifications.toUser(tx, 'STAY_CONFIRMED', customer.id, {
           bookingReference: reference,
           hotelName: quote.hotel.name,
           checkInDate: dayOf(quote.checkInDate),

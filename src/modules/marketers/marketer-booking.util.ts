@@ -100,10 +100,36 @@ export async function recordMarketerBooking(db: Db, input: BookingMarketer & { c
 
 /** What a marketer may book themselves from the cashier program, as switched on for them in the panel. */
 export type MarketerRights = { trips: boolean; packages: boolean; visits: boolean; stays: boolean };
+/**
+ * What the marketer may do beyond asking the counter: book confirmed at once, print their bookings' invoices and tickets,
+ * and collect cash from their customers into their own custody. Each is the marketer's own setting when one was made in
+ * their profile, else what their job (permissions marketers.book_direct, marketers.print, marketers.collect) gives.
+ */
+export type MarketerPowers = { direct: boolean; print: boolean; collect: boolean };
 /** A marketer (or a marketing company's employee) booking for themselves: always unpaid, never from a branch. */
-export type SellingMarketer = { id: string; code: string; name: string; employeeId: string | null; employeeName: string | null; rights: MarketerRights };
+export type SellingMarketer = { id: string; code: string; name: string; employeeId: string | null; employeeName: string | null; rights: MarketerRights; powers: MarketerPowers; blockBookingOverCap: boolean };
 
-const RIGHTS_SELECT = { id: true, code: true, name: true, status: true, bookTrips: true, bookPackages: true, bookVisits: true, bookStays: true } as const;
+const RIGHTS_SELECT = {
+  id: true,
+  code: true,
+  name: true,
+  status: true,
+  bookTrips: true,
+  bookPackages: true,
+  bookVisits: true,
+  bookStays: true,
+  allowDirect: true,
+  allowPrint: true,
+  allowCollect: true,
+  blockBookingOverCap: true,
+} as const;
+
+/** The marketer's own setting wins; left unset, their job's permission decides. */
+export const powersOf = (row: { allowDirect: boolean | null; allowPrint: boolean | null; allowCollect: boolean | null }, permissions: string[]): MarketerPowers => ({
+  direct: row.allowDirect ?? permissions.includes('marketers.book_direct'),
+  print: row.allowPrint ?? permissions.includes('marketers.print'),
+  collect: row.allowCollect ?? permissions.includes('marketers.collect'),
+});
 
 /**
  * The marketer behind a sign-in that books as a marketer: one holding marketers.request without bookings.create (a branch's
@@ -115,13 +141,22 @@ export async function sellingMarketer(db: Db | Prisma.TransactionClient, actor: 
   const own = await db.marketer.findUnique({ where: { userId: actor.userId }, select: RIGHTS_SELECT });
   if (own) {
     if (own.status !== 'ACTIVE') throw new ForbiddenException('حساب المسوّق موقوف');
-    return { id: own.id, code: own.code, name: own.name, employeeId: null, employeeName: null, rights: rights(own) };
+    return { id: own.id, code: own.code, name: own.name, employeeId: null, employeeName: null, rights: rights(own), powers: powersOf(own, actor.permissions), blockBookingOverCap: own.blockBookingOverCap };
   }
   const employee = await db.marketerEmployee.findUnique({ where: { userId: actor.userId }, select: { id: true, name: true, status: true, marketer: { select: RIGHTS_SELECT } } });
   if (!employee) throw new ForbiddenException('هذا الحساب غير مربوط بملف مسوّق');
   if (employee.status !== 'ACTIVE' || employee.marketer.status !== 'ACTIVE') throw new ForbiddenException('حساب المسوّق موقوف');
   const marketer = employee.marketer;
-  return { id: marketer.id, code: marketer.code, name: marketer.name, employeeId: employee.id, employeeName: employee.name, rights: rights(marketer) };
+  return {
+    id: marketer.id,
+    code: marketer.code,
+    name: marketer.name,
+    employeeId: employee.id,
+    employeeName: employee.name,
+    rights: rights(marketer),
+    powers: powersOf(marketer, actor.permissions),
+    blockBookingOverCap: marketer.blockBookingOverCap,
+  };
 }
 
 /** Trips, fixed packages, trips with visits and hotel-only stays are each switched on for the marketer separately. */

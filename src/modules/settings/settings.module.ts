@@ -418,6 +418,18 @@ class UpdateSettingsDto {
 
   @IsOptional()
   @IsInt()
+  @Min(0)
+  @Max(10_000_000)
+  marketerCustodyLimit?: number;
+
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(365)
+  marketerCustodyMaxDays?: number;
+
+  @IsOptional()
+  @IsInt()
   @Min(1)
   @Max(168)
   boardingOpensBeforeHours?: number;

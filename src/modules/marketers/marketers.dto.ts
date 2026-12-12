@@ -46,6 +46,15 @@ export class MarketerDto {
   @IsOptional() @IsBoolean() bookPackages?: boolean;
   @IsOptional() @IsBoolean() bookVisits?: boolean;
   @IsOptional() @IsBoolean() bookStays?: boolean;
+  /** Powers beyond asking the counter; null follows the marketer's job (حسابات المسوّقين) permissions. */
+  @IsOptional() @IsBoolean() allowDirect?: boolean | null;
+  @IsOptional() @IsBoolean() allowPrint?: boolean | null;
+  @IsOptional() @IsBoolean() allowCollect?: boolean | null;
+  /** Their own custody cap in SAR and days; null follows the company setting, 0 means none. */
+  @IsOptional() @Type(() => Number) @IsNumber({ maxDecimalPlaces: 2 }) @Min(0) @Max(10_000_000) custodyLimit?: number | null;
+  @IsOptional() @Type(() => Number) @IsInt() @Min(0) @Max(365) custodyMaxDays?: number | null;
+  /** Past the cap, booking stops too (collecting always stops). */
+  @IsOptional() @IsBoolean() blockBookingOverCap?: boolean;
 }
 
 export class UpdateMarketerDto {
@@ -63,6 +72,15 @@ export class UpdateMarketerDto {
   @IsOptional() @IsBoolean() bookPackages?: boolean;
   @IsOptional() @IsBoolean() bookVisits?: boolean;
   @IsOptional() @IsBoolean() bookStays?: boolean;
+  /** Powers beyond asking the counter; null follows the marketer's job (حسابات المسوّقين) permissions. */
+  @IsOptional() @IsBoolean() allowDirect?: boolean | null;
+  @IsOptional() @IsBoolean() allowPrint?: boolean | null;
+  @IsOptional() @IsBoolean() allowCollect?: boolean | null;
+  /** Their own custody cap in SAR and days; null follows the company setting, 0 means none. */
+  @IsOptional() @Type(() => Number) @IsNumber({ maxDecimalPlaces: 2 }) @Min(0) @Max(10_000_000) custodyLimit?: number | null;
+  @IsOptional() @Type(() => Number) @IsInt() @Min(0) @Max(365) custodyMaxDays?: number | null;
+  /** Past the cap, booking stops too (collecting always stops). */
+  @IsOptional() @IsBoolean() blockBookingOverCap?: boolean;
 }
 
 export class CommissionTierDto {
@@ -94,6 +112,8 @@ export class PayoutDto {
   @IsOptional() @trimmed() @IsString() @MaxLength(100) reference?: string;
   @Matches(/^\d{4}-\d{2}-\d{2}$/, { message: 'تاريخ الصرف غير صحيح' }) paidOn: string;
   @IsOptional() @trimmed() @IsString() @MaxLength(300) notes?: string;
+  /** Part of the commission kept against the cash the marketer still holds; paid out is the rest. */
+  @IsOptional() @Type(() => Number) @IsNumber({ maxDecimalPlaces: 2 }) @Min(0) custodyOffset?: number;
   @IsString() @MinLength(8) @MaxLength(80) idempotencyKey: string;
 }
 
@@ -149,4 +169,26 @@ export class CodeQuery {
 
 export class PhoneQuery {
   @trimmed() @IsString() @MaxLength(20) phone: string;
+}
+
+/** The marketer collects cash from their own customer into their custody. */
+export class MarketerCollectDto {
+  @Type(() => Number) @IsNumber({ maxDecimalPlaces: 2 }) @Min(0.01) amount: number;
+  @IsString() @MinLength(8) @MaxLength(80) idempotencyKey: string;
+}
+
+/** A cashier receives the custody of a marketer in cash into their own box. */
+export class CustodyCashDto {
+  @IsString() @MaxLength(60) branchId: string;
+  @Type(() => Number) @IsNumber({ maxDecimalPlaces: 2 }) @Min(0.01) amount: number;
+  @IsOptional() @trimmed() @IsString() @MaxLength(300) note?: string;
+  @IsString() @MinLength(8) @MaxLength(80) idempotencyKey: string;
+}
+
+/** A bank transfer of custody to the company, sent with its receipt (multipart form fields). */
+export class CustodyTransferDto {
+  @Type(() => Number) @IsNumber({ maxDecimalPlaces: 2 }) @Min(0.01) amount: number;
+  @IsOptional() @trimmed() @IsString() @MaxLength(100) reference?: string;
+  @IsOptional() @trimmed() @IsString() @MaxLength(300) note?: string;
+  @IsString() @MinLength(8) @MaxLength(80) idempotencyKey: string;
 }

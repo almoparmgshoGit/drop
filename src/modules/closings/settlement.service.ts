@@ -8,7 +8,8 @@ import { halalas, netBookingFigures } from '../../common/utils/payment.util';
 import { riyadhDate, riyadhDaysRange } from '../../common/utils/time.util';
 import { toSar } from '../bookings/bookings.service';
 import { CashActor, CashService, custodyCode as custodyCodeOf } from '../cash/cash.service';
-import { columnOf, SHARED_COLUMN, TripAccountsService } from '../invoices/trip-accounts.service';
+import { marketersHeldTotal } from '../marketers/marketer-custody.util';
+import { columnOf, MARKETERS_COLUMN, SHARED_COLUMN, TripAccountsService } from '../invoices/trip-accounts.service';
 import { ClosingsService } from './closings.service';
 import { addMonths, FixedExpensesService, monthName } from './fixed-expenses.service';
 import { remittanceCode, RemittancesService } from './remittances.service';
@@ -31,7 +32,7 @@ const monthsFrom = (first: string, last: string) => {
 };
 
 /** A column of the branch statement: a branch, the app's own bookings, or the head office's sales without a branch. */
-type ColumnKind = 'BRANCH' | 'APP' | 'HQ';
+type ColumnKind = 'BRANCH' | 'APP' | 'MARKETERS' | 'HQ';
 type Column = { key: string; name: string; kind: ColumnKind; isActive: boolean };
 
 /** One column's money for a period, in halalas. */
@@ -138,6 +139,7 @@ export class SettlementService {
               tripId: true,
               source: true,
               branchId: true,
+              marketerId: true,
               status: true,
               totalPrice: true,
               vatAmount: true,
@@ -191,6 +193,8 @@ export class SettlementService {
       f.tripCosts += costs;
     }
     if (figures.has(HQ_KEY)) columns.set(HQ_KEY, { key: HQ_KEY, name: 'الإدارة العامة', kind: 'HQ', isActive: true });
+    // «المسوّقون»: what marketers sold themselves (no branch), with their commission as its cost.
+    if (figures.has(MARKETERS_COLUMN)) columns.set(MARKETERS_COLUMN, { key: MARKETERS_COLUMN, name: 'المسوّقون', kind: 'MARKETERS', isActive: true });
 
     const activeBranches = [...columns.values()].filter((column) => column.kind === 'BRANCH' && column.isActive);
     const charge = (branchId: string | null, line: keyof Figures, amount: number, everyBranch = false) => {
@@ -201,7 +205,10 @@ export class SettlementService {
         activeBranches.forEach((column, index) => (of(column.key)[line] += each + (index === 0 ? amount - each * activeBranches.length : 0)));
       } else pool += amount;
     };
-    for (const row of generals) charge(row.branchId, lineOf(row.category), halalas(row.amount));
+    for (const row of generals) {
+      const toMarketers = !row.branchId && row.category === 'MARKETER_COMMISSION' && columns.has(MARKETERS_COLUMN);
+      charge(toMarketers ? MARKETERS_COLUMN : row.branchId, lineOf(row.category), halalas(row.amount));
+    }
     for (const row of custodies) charge(row.branchId, 'other', halalas(row.spentAmount ?? 0));
     for (const row of fixedRows) charge(row.branchId, lineOf(row.category), row.amount, row.allBranches);
     const branchByName = new Map(branches.map((branch) => [branch.name, branch.id]));
@@ -223,7 +230,7 @@ export class SettlementService {
 
     // Every active branch and the app show, even on a quiet month; an inactive branch or the head office only with figures.
     const shown = [...columns.values()].filter((column) => column.kind === 'APP' || (column.kind === 'BRANCH' && column.isActive) || figures.has(column.key));
-    const order: Record<ColumnKind, number> = { BRANCH: 0, APP: 1, HQ: 2 };
+    const order: Record<ColumnKind, number> = { BRANCH: 0, APP: 1, MARKETERS: 2, HQ: 3 };
     shown.sort((a, b) => order[a.kind] - order[b.kind] || (figures.get(b.key)?.revenue ?? 0) - (figures.get(a.key)?.revenue ?? 0));
     const total = zero();
     for (const column of shown) {
@@ -270,11 +277,17 @@ export class SettlementService {
 
   /** Where the period's money went, branch by branch: cash into drawers, cards straight to the bank, remitted, and still waiting. */
   private async cashFlow(columns: Column[], range: { gte: Date; lt: Date }, withWaiting: boolean) {
-    const [collections, online, remitted] = await Promise.all([
+    const hasMarketers = columns.some((column) => column.kind === 'MARKETERS');
+    const [collections, online, remitted, marketerSettled, marketerHeld] = await Promise.all([
       this.prisma.bookingCollection.groupBy({ by: ['branchId', 'method'], where: { createdAt: range }, _sum: { amount: true } }),
       this.prisma.paymentTransaction.aggregate({ where: { type: 'CHARGE', status: 'SUCCEEDED', processedById: null, createdAt: range }, _sum: { amount: true } }),
       this.remittances.periodFigures(range),
+      // Marketers' custody reaches the company by cash at a branch (that branch's cash), a bank transfer, or off their commission.
+      this.prisma.marketerSettlement.groupBy({ by: ['kind', 'branchId'], where: { status: 'CONFIRMED', decidedAt: range }, _sum: { amount: true } }),
+      hasMarketers && withWaiting ? marketersHeldTotal(this.prisma) : Promise.resolve(0),
     ]);
+    const settledBy = (kind: string, branchId?: string) =>
+      marketerSettled.filter((row) => row.kind === kind && (branchId === undefined || row.branchId === branchId)).reduce((sum, row) => sum + halalas(row._sum.amount ?? 0), 0);
     const waiting = new Map<string, number>();
     if (withWaiting) {
       for (const column of columns.filter((row) => row.kind === 'BRANCH')) {
@@ -284,9 +297,17 @@ export class SettlementService {
     const branchCols = columns.filter((column) => column.kind !== 'HQ');
     const sumOf = (branchId: string, methods: string[]) =>
       collections.filter((row) => row.branchId === branchId && methods.includes(row.method)).reduce((sum, row) => sum + halalas(row._sum.amount ?? 0), 0);
-    const cell = (column: Column, key: 'cash' | 'bank' | 'remitted' | 'waiting'): number | null => {
+    type Key = 'cash' | 'bank' | 'remitted' | 'offset' | 'waiting';
+    const cell = (column: Column, key: Key): number | null => {
       if (column.kind === 'APP') return key === 'bank' ? halalas(online._sum.amount ?? 0) : null;
-      if (key === 'cash') return sumOf(column.key, ['CASH']);
+      if (column.kind === 'MARKETERS') {
+        if (key === 'bank') return settledBy('BANK_TRANSFER');
+        if (key === 'offset') return settledBy('COMMISSION');
+        if (key === 'waiting') return marketerHeld;
+        return null;
+      }
+      if (key === 'offset') return null;
+      if (key === 'cash') return sumOf(column.key, ['CASH']) + settledBy('BRANCH_CASH', column.key);
       if (key === 'bank') return sumOf(column.key, ['NETWORK', 'TRANSFER']);
       if (key === 'remitted') return remitted.byBranch.get(column.key) ?? 0;
       return waiting.get(column.key) ?? 0;
@@ -296,8 +317,9 @@ export class SettlementService {
         { key: 'cash', label: 'النقد المحصّل في الصناديق' },
         { key: 'bank', label: 'شبكة ومدى وحوالات (يدخل البنك مباشرة)' },
         { key: 'remitted', label: 'المورَّد للمالك أو البنك' },
-        ...(withWaiting ? [{ key: 'waiting', label: 'نقد لم يُورَّد بعد', emphasis: true }] : []),
-      ] as { key: 'cash' | 'bank' | 'remitted' | 'waiting'; label: string; emphasis?: boolean }[]
+        ...(hasMarketers ? [{ key: 'offset', label: 'عهد المسوّقين المخصومة من عمولاتهم' }] : []),
+        ...(withWaiting ? [{ key: 'waiting', label: 'نقد لم يُورَّد بعد (وعند المسوّقين: ما في عهدتهم الآن)', emphasis: true }] : []),
+      ] as { key: Key; label: string; emphasis?: boolean }[]
     ).map((row) => {
       const values = Object.fromEntries(branchCols.map((column) => [column.key, cell(column, row.key)]));
       return {

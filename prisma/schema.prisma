@@ -2395,39 +2395,41 @@ model CashSession {
 
 /// Append-only ledger of a drawer; a database trigger rejects UPDATE and DELETE. The expected balance is always summed from here.
 model CashMovement {
-  id                 String           @id @default(uuid())
-  sessionId          String
-  session            CashSession      @relation(fields: [sessionId], references: [id], onDelete: Restrict)
-  type               CashMovementType
-  amount             Decimal          @db.Decimal(12, 2)
-  custodyId          String?
-  custody            Custody?         @relation(fields: [custodyId], references: [id], onDelete: Restrict)
-  bookingId          String?
-  booking            Booking?         @relation(fields: [bookingId], references: [id], onDelete: Restrict)
+  id                   String           @id @default(uuid())
+  sessionId            String
+  session              CashSession      @relation(fields: [sessionId], references: [id], onDelete: Restrict)
+  type                 CashMovementType
+  amount               Decimal          @db.Decimal(12, 2)
+  custodyId            String?
+  custody              Custody?         @relation(fields: [custodyId], references: [id], onDelete: Restrict)
+  bookingId            String?
+  booking              Booking?         @relation(fields: [bookingId], references: [id], onDelete: Restrict)
   /// The hotel-only stay (سكن فقط) this cash was taken for at a branch.
-  stayBookingId      String?
-  stayBooking        StayBooking?     @relation(fields: [stayBookingId], references: [id], onDelete: Restrict)
-  advanceId          String?
-  advance            SalaryAdvance?   @relation(fields: [advanceId], references: [id], onDelete: Restrict)
+  stayBookingId        String?
+  stayBooking          StayBooking?     @relation(fields: [stayBookingId], references: [id], onDelete: Restrict)
+  advanceId            String?
+  advance              SalaryAdvance?   @relation(fields: [advanceId], references: [id], onDelete: Restrict)
   /// The employee a salary or settlement was paid to, so the drawer's ledger names them.
-  employeeId         String?
+  employeeId           String?
   /// The fixed-expense payment (rent, bills) this cash paid or put back.
-  fixedPaymentId     String?
+  fixedPaymentId       String?
   /// The general (office or trip) expense this cash was paid out for, or put back on its voiding.
-  generalExpenseId   String?
+  generalExpenseId     String?
   /// The trip-account expense line (مصاريف الرحلة) this cash was paid out for, or put back on its voiding.
-  tripAccountEntryId String?
+  tripAccountEntryId   String?
   /// The remittance this cash left with or came back from.
-  remittanceId       String?
+  remittanceId         String?
   /// The cashier box a float went out to, or whose closing cash came back in.
-  cashierSessionId   String?
+  cashierSessionId     String?
   /// The receipt or payment voucher (سند) this cash came in or went out with.
-  voucherId          String?
+  voucherId            String?
   /// The cashier's handover (تسليم أو إقفال) this cash moved with, received by the treasurer.
-  handoverId         String?
-  createdById        String
-  createdByName      String?
-  createdAt          DateTime         @default(now())
+  handoverId           String?
+  /// The marketer's custody handed in at the counter (تسليم عهدة مسوّق) this cash came in with.
+  marketerSettlementId String?
+  createdById          String
+  createdByName        String?
+  createdAt            DateTime         @default(now())
 
   @@index([sessionId, type])
   @@index([custodyId])
@@ -4958,40 +4960,54 @@ enum MarketerStatus {
 
 /// An outside person who brings customers to the counter and earns a fixed commission per transport seat; not an employee.
 model Marketer {
-  id              String                 @id @default(uuid())
+  id                  String                 @id @default(uuid())
   /// Typed at the counter and printed on the invoice, e.g. DRB-NAS. Always upper case.
-  code            String                 @unique
-  name            String
-  phone           String
-  status          MarketerStatus         @default(ACTIVE)
-  notes           String?
+  code                String                 @unique
+  name                String
+  phone               String
+  status              MarketerStatus         @default(ACTIVE)
+  notes               String?
   /// Their own sign-in to the cashier program, holding only marketers.request.
-  userId          String?                @unique
-  user            User?                  @relation("MarketerAccount", fields: [userId], references: [id], onDelete: SetNull)
-  createdById     String?
-  createdAt       DateTime               @default(now())
-  updatedAt       DateTime               @updatedAt
-  bookings        Booking[]
-  customers       User[]                 @relation("MarketerCustomers")
-  holdRequests    MarketerHoldRequest[]
+  userId              String?                @unique
+  user                User?                  @relation("MarketerAccount", fields: [userId], references: [id], onDelete: SetNull)
+  createdById         String?
+  createdAt           DateTime               @default(now())
+  updatedAt           DateTime               @updatedAt
+  bookings            Booking[]
+  customers           User[]                 @relation("MarketerCustomers")
+  holdRequests        MarketerHoldRequest[]
   /// A marketing company has employees who sign in and bring customers; an individual works alone.
-  kind            MarketerKind           @default(INDIVIDUAL)
+  kind                MarketerKind           @default(INDIVIDUAL)
   /// The contract: SAR per boarded seat, or a percent of the booking's transport amount.
-  commissionType  MarketerCommissionType @default(PER_SEAT)
+  commissionType      MarketerCommissionType @default(PER_SEAT)
   /// The flat rate when the marketer has no tiers of their own (SAR per seat, or percent).
-  commissionValue Decimal?               @db.Decimal(10, 2)
+  commissionValue     Decimal?               @db.Decimal(10, 2)
   /// Their own monthly tiers [{fromSeats, amount}], amount in the contract's unit. Empty: the flat rate, else the global tiers.
-  commissionTiers Json?
+  commissionTiers     Json?
   /// What the marketer may book themselves from the cashier program (never paid there: the branches collect).
   /// Not tied to any branch: a branch's own sellers are its cashiers.
-  bookTrips       Boolean                @default(true)
-  bookPackages    Boolean                @default(false)
-  bookVisits      Boolean                @default(false)
-  bookStays       Boolean                @default(false)
-  stayBookings    StayBooking[]
-  employees       MarketerEmployee[]
-  commissions     MarketerCommission[]
-  payouts         MarketerPayout[]
+  bookTrips           Boolean                @default(true)
+  bookPackages        Boolean                @default(false)
+  bookVisits          Boolean                @default(false)
+  bookStays           Boolean                @default(false)
+  /// This marketer's own answer to a power the marketers' job gives by default: null follows the job, true or false overrides it.
+  /// Direct: their bookings are confirmed at once, without a cashier's approval.
+  allowDirect         Boolean?
+  /// Print: their bookings' invoices and tickets.
+  allowPrint          Boolean?
+  /// Collect: cash from their customers, held as their custody (عهدة) until handed in.
+  allowCollect        Boolean?
+  /// The most cash they may hold at once, and for how many days; empty means the settings' defaults (none when those are empty).
+  custodyLimit        Decimal?               @db.Decimal(12, 2)
+  custodyMaxDays      Int?
+  /// Over either cap they can no longer collect; with this set they cannot book or ask to hold seats either.
+  blockBookingOverCap Boolean                @default(false)
+  custodyCollections  MarketerCollection[]
+  custodySettlements  MarketerSettlement[]
+  stayBookings        StayBooking[]
+  employees           MarketerEmployee[]
+  commissions         MarketerCommission[]
+  payouts             MarketerPayout[]
 
   @@index([phone])
 }
@@ -5075,6 +5091,8 @@ model MarketerPayout {
   marketerId       String
   marketer         Marketer             @relation(fields: [marketerId], references: [id], onDelete: Restrict)
   amount           Decimal              @db.Decimal(12, 2)
+  /// The part of this commission kept against the cash the marketer still holds (خصم من العهدة); the rest was paid out.
+  custodyOffset    Decimal              @default(0) @db.Decimal(12, 2)
   method           CollectionMethod     @default(TRANSFER)
   reference        String?
   paidOn           DateTime             @db.Date
@@ -5091,6 +5109,93 @@ model MarketerPayout {
   commissions      MarketerCommission[]
 
   @@index([marketerId, paidOn])
+}
+
+/// Cash a marketer took from a customer against one of their bookings (one row per record of the journey it settled).
+/// The BookingCollection is the payment itself; this row is the marketer's custody until it is handed in.
+model MarketerCollection {
+  id                 String                         @id @default(uuid())
+  marketerId         String
+  marketer           Marketer                       @relation(fields: [marketerId], references: [id], onDelete: Restrict)
+  /// Set when a marketing company's employee took it.
+  marketerEmployeeId String?
+  holderId           String
+  holderName         String?
+  bookingId          String
+  /// The BookingCollection this created.
+  collectionId       String                         @unique
+  amount             Decimal                        @db.Decimal(12, 2)
+  createdAt          DateTime                       @default(now())
+  allocations        MarketerSettlementAllocation[]
+
+  @@index([marketerId, createdAt])
+  @@index([bookingId])
+}
+
+enum MarketerSettlementKind {
+  /// Cash handed in at a branch, into the receiving cashier's box.
+  BRANCH_CASH
+  /// A bank transfer, with its receipt, confirmed by finance.
+  BANK_TRANSFER
+  /// Kept out of a commission payout.
+  COMMISSION
+}
+
+enum MarketerSettlementStatus {
+  PENDING
+  CONFIRMED
+  REJECTED
+  /// A commission offset whose payout was voided.
+  VOIDED
+}
+
+/// The marketer's custody going back to the company. Only CONFIRMED ones lower what they hold, oldest collections first.
+model MarketerSettlement {
+  id             String                         @id @default(uuid())
+  number         Int                            @unique @default(autoincrement())
+  marketerId     String
+  marketer       Marketer                       @relation(fields: [marketerId], references: [id], onDelete: Restrict)
+  kind           MarketerSettlementKind
+  status         MarketerSettlementStatus       @default(PENDING)
+  amount         Decimal                        @db.Decimal(12, 2)
+  /// BRANCH_CASH: the branch and the cashier's box that received it.
+  branchId       String?
+  sessionId      String?
+  /// COMMISSION: the payout it was kept from.
+  payoutId       String?                        @unique
+  reference      String?
+  note           String?
+  /// BANK_TRANSFER: the receipt, kept in the database so it is reached only through the API's checks.
+  receiptData    Bytes?
+  receiptName    String?
+  receiptType    String?
+  createdById    String
+  createdByName  String?
+  createdAt      DateTime                       @default(now())
+  decidedById    String?
+  decidedByName  String?
+  decidedAt      DateTime?
+  rejectReason   String?
+  /// A repeated submit of the same form finds this settlement instead of recording a second one.
+  idempotencyKey String?                        @unique
+  allocations    MarketerSettlementAllocation[]
+
+  @@index([marketerId, status])
+  @@index([status, createdAt])
+  @@index([branchId, decidedAt])
+}
+
+/// Which collections a confirmed settlement covered, and how much of each.
+model MarketerSettlementAllocation {
+  id           String             @id @default(uuid())
+  settlementId String
+  settlement   MarketerSettlement @relation(fields: [settlementId], references: [id], onDelete: Cascade)
+  collectionId String
+  collection   MarketerCollection @relation(fields: [collectionId], references: [id], onDelete: Restrict)
+  amount       Decimal            @db.Decimal(12, 2)
+
+  @@index([collectionId])
+  @@index([settlementId])
 }
 
 enum MarketerHoldStatus {

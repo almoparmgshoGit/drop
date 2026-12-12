@@ -3,7 +3,7 @@ import { BookingCategory, MarketerKind, MarketerStatus, Prisma } from '@prisma/c
 import * as argon2 from 'argon2';
 import { AppSettingsService } from '../../common/services/app-settings.service';
 import { PrismaService } from '../../common/services/prisma.service';
-import { MARKETER_RANK_ID } from '../../common/permissions';
+import { MARKETER_JOB_ID, MARKETER_RANK_ID, permissionsOf, RANK_PERMISSIONS_SELECT } from '../../common/permissions';
 import { lockTripsWithLinked } from '../../common/utils/linked-seats.util';
 import { halalas, netBookingFigures } from '../../common/utils/payment.util';
 import { normalizeSaudiPhone } from '../../common/utils/phone.util';
@@ -12,7 +12,8 @@ import { isSinglesSeat, singlesOverflow } from '../../common/utils/singles-seats
 import { riyadhDate, riyadhMonth, riyadhMonthRange, startOfRiyadhDay } from '../../common/utils/time.util';
 import { BranchBookingsService } from '../branches/branch-bookings.service';
 import { assertPeriodOpen } from '../closings/period-lock';
-import { MARKETER_HOLD_MINUTES, normalizeMarketerCode } from './marketer-booking.util';
+import { MARKETER_HOLD_MINUTES, normalizeMarketerCode, powersOf } from './marketer-booking.util';
+import { allocateOldestFirst, assertMarketerUnderCap, custodyLimits, custodyStandings, overCap } from './marketer-custody.util';
 import {
   boardedOf,
   COMMISSION_BOOKING_SELECT,
@@ -96,11 +97,18 @@ type ContractMarketer = ContractSource & { id: string };
 
 /** What the marketer may book themselves from the cashier program. */
 export const rightsOf = (row: { bookTrips: boolean; bookPackages: boolean; bookVisits: boolean; bookStays: boolean }) => ({ trips: row.bookTrips, packages: row.bookPackages, visits: row.bookVisits, stays: row.bookStays });
-const rightsData = (dto: { bookTrips?: boolean; bookPackages?: boolean; bookVisits?: boolean; bookStays?: boolean }) => ({
+const rightsData = (dto: Pick<UpdateMarketerDto, 'bookTrips' | 'bookPackages' | 'bookVisits' | 'bookStays' | 'allowDirect' | 'allowPrint' | 'allowCollect' | 'custodyLimit' | 'custodyMaxDays' | 'blockBookingOverCap'>) => ({
   ...(dto.bookTrips !== undefined && { bookTrips: dto.bookTrips }),
   ...(dto.bookPackages !== undefined && { bookPackages: dto.bookPackages }),
   ...(dto.bookVisits !== undefined && { bookVisits: dto.bookVisits }),
   ...(dto.bookStays !== undefined && { bookStays: dto.bookStays }),
+  // null puts a power or a cap back on the default (the job's permission, the company's setting).
+  ...(dto.allowDirect !== undefined && { allowDirect: dto.allowDirect }),
+  ...(dto.allowPrint !== undefined && { allowPrint: dto.allowPrint }),
+  ...(dto.allowCollect !== undefined && { allowCollect: dto.allowCollect }),
+  ...(dto.custodyLimit !== undefined && { custodyLimit: dto.custodyLimit }),
+  ...(dto.custodyMaxDays !== undefined && { custodyMaxDays: dto.custodyMaxDays }),
+  ...(dto.blockBookingOverCap !== undefined && { blockBookingOverCap: dto.blockBookingOverCap }),
 });
 
 const sar = (halalasValue: number) => Math.round(halalasValue) / 100;
@@ -424,7 +432,14 @@ export class MarketersService {
         notes: marketer.notes,
         rights: rightsOf(marketer),
         hasAccount: !!marketer.userId,
+        // The marketer's own settings (null = the job's default), and what they come to with it.
+        powerSettings: { direct: marketer.allowDirect, print: marketer.allowPrint, collect: marketer.allowCollect },
+        powers: powersOf(marketer, await this.jobPowers(marketer.userId)),
+        custodyLimit: marketer.custodyLimit === null ? null : Number(marketer.custodyLimit),
+        custodyMaxDays: marketer.custodyMaxDays,
+        blockBookingOverCap: marketer.blockBookingOverCap,
       },
+      custody: await this.custodyView(marketer),
       // An employee's own screen never lists the company's other employees.
       employees: employeeId
         ? []
@@ -436,6 +451,39 @@ export class MarketersService {
       tiers: effective.tiers,
       account: employeeId ? null : balances.get(marketer.id),
       bookings: bookings.map((booking) => this.bookingRow(booking, effective, sold.get(`${marketer.id}|${riyadhMonth(booking.createdAt)}`) ?? 0)),
+    };
+  }
+
+  // ---------------------------------------------------------------- powers and custody (عهدة المسوّق)
+
+  /** The permissions the marketer's sign-in holds, for the powers left on their job's default; no sign-in reads the job. */
+  private async jobPowers(userId: string | null) {
+    if (userId) {
+      const user = await this.prisma.user.findUnique({
+        where: { id: userId },
+        select: { role: true, extraPermissions: true, revokedPermissions: true, canSupervise: true, canDrive: true, rank: { select: { ...RANK_PERMISSIONS_SELECT, canSupervise: true, canDrive: true } } },
+      });
+      if (user) return permissionsOf(user);
+    }
+    return (await this.prisma.jobType.findUnique({ where: { id: MARKETER_JOB_ID }, select: { permissions: true } }))?.permissions ?? [];
+  }
+
+  /** The custody figures a profile shows: what the marketer holds, pending transfers, and the cap that applies. */
+  async custodyView(marketer: { id: string; custodyLimit: Prisma.Decimal | null; custodyMaxDays: number | null }) {
+    const [standing, limits] = await Promise.all([custodyStandings(this.prisma, [marketer.id]).then((map) => map.get(marketer.id)!), custodyLimits(this.appSettings, marketer)]);
+    const state = overCap(standing, limits);
+    return {
+      collected: sar(standing.collected),
+      settled: sar(standing.settled),
+      pending: sar(standing.pending),
+      held: sar(standing.held),
+      open: sar(standing.open),
+      oldestAt: standing.oldestAt,
+      days: state.days,
+      limit: limits.limit > 0 ? sar(limits.limit) : null,
+      maxDays: limits.maxDays > 0 ? limits.maxDays : null,
+      overAmount: state.overAmount,
+      overDays: state.overDays,
     };
   }
 
@@ -769,6 +817,10 @@ export class MarketersService {
         if (dto.commissionIds?.length && rows.length !== new Set(dto.commissionIds).size) throw new ConflictException('بعض العمولات المختارة صُرفت أو أُلغيت، حدّث الصفحة');
         const amount = rows.reduce((sum, row) => sum + halalas(row.amount), 0);
         if (rows.length === 0 || amount <= 0) throw new BadRequestException('لا توجد عمولات مستحقة غير مصروفة');
+        // Part of the commission may be kept against the cash the marketer still holds: paid out is only the rest.
+        const offset = Math.round((dto.custodyOffset ?? 0) * 100);
+        if (offset > amount) throw new BadRequestException(`الخصم من العهدة أكبر من العمولة المصروفة (${sar(amount)} ر.س)`);
+        const offsetParts = offset > 0 ? await allocateOldestFirst(tx, id, offset) : [];
         const now = new Date();
         const expense = await tx.generalExpense.create({
           data: {
@@ -779,7 +831,7 @@ export class MarketersService {
             method: dto.method,
             supplierName: `${marketer.name} (${marketer.code})`,
             description: `صرف عمولة المسوّق ${marketer.code} — ${rows.length} حجز`,
-            notes: [dto.reference && `المرجع: ${dto.reference}`, dto.notes].filter(Boolean).join(' — ') || null,
+            notes: [dto.reference && `المرجع: ${dto.reference}`, offset > 0 && `خُصم منها ${sar(offset)} ر.س من عهدة المسوّق، والمدفوع له ${sar(amount - offset)} ر.س`, dto.notes].filter(Boolean).join(' — ') || null,
             spentOn: new Date(`${dto.paidOn}T00:00:00Z`),
             createdById: actor.userId,
             createdByName: actor.name ?? null,
@@ -795,10 +847,29 @@ export class MarketersService {
             notes: dto.notes || null,
             generalExpenseId: expense.id,
             idempotencyKey,
+            custodyOffset: sar(offset),
             createdById: actor.userId,
             createdByName: actor.name ?? null,
           },
         });
+        if (offset > 0) {
+          await tx.marketerSettlement.create({
+            data: {
+              marketerId: id,
+              kind: 'COMMISSION',
+              status: 'CONFIRMED',
+              amount: sar(offset),
+              payoutId: payout.id,
+              note: `خصم من صرف العمولة بتاريخ ${dto.paidOn}`,
+              createdById: actor.userId,
+              createdByName: actor.name ?? null,
+              decidedById: actor.userId,
+              decidedByName: actor.name ?? null,
+              decidedAt: now,
+              allocations: { create: offsetParts.map((part) => ({ collectionId: part.collectionId, amount: sar(part.amount) })) },
+            },
+          });
+        }
         // Paid rows are frozen: what was paid never changes after.
         const marked = await tx.marketerCommission.updateMany({
           where: { id: { in: rows.map((row) => row.id) }, status: 'EARNED', payoutId: null },
@@ -830,6 +901,12 @@ export class MarketersService {
         await tx.generalExpense.updateMany({ where: { id: payout.generalExpenseId, voidedAt: null }, data: { voidedAt: new Date(), voidedByName: actor.name ?? null, voidReason: `إلغاء صرف عمولة مسوّق: ${reason}` } });
       }
       await tx.marketerCommission.updateMany({ where: { payoutId }, data: { status: 'EARNED', payoutId: null } });
+      // Custody kept off this payout is the marketer's to hand in again.
+      const kept = await tx.marketerSettlement.findUnique({ where: { payoutId }, select: { id: true } });
+      if (kept) {
+        await tx.marketerSettlementAllocation.deleteMany({ where: { settlementId: kept.id } });
+        await tx.marketerSettlement.update({ where: { id: kept.id }, data: { status: 'VOIDED', decidedById: actor.userId, decidedByName: actor.name ?? null, decidedAt: new Date(), rejectReason: `إلغاء صرف العمولة: ${reason}` } });
+      }
     }, TX_OPTIONS);
     return this.statementOf(await this.scopedMarketer(actor, payout.marketerId), { from: riyadhMonth(payout.paidOn) });
   }
@@ -1131,6 +1208,7 @@ export class MarketersService {
     const { marketer, employee } = await this.ownMarketer(actor);
     if (marketer.status !== 'ACTIVE') throw new ForbiddenException('حسابك كمسوّق موقوف');
     if (employee && employee.status !== 'ACTIVE') throw new ForbiddenException('حسابك موقوف لدى شركة التسويق');
+    await assertMarketerUnderCap(this.prisma, this.appSettings, marketer);
     const open = await this.prisma.marketerHoldRequest.count({ where: { marketerId: marketer.id, status: 'PENDING', ...(employee && { marketerEmployeeId: employee.id }) } });
     if (open >= MAX_OPEN_REQUESTS) throw new BadRequestException(`لديك ${open} طلبات بانتظار الرد، انتظر الرد عليها أولًا`);
     const trip = await this.prisma.trip.findUnique({ where: { id: dto.tripId }, select: { tripStatus: true, departureTime: true, maxSeatsPerBooking: true } });

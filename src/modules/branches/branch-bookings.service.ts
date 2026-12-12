@@ -35,6 +35,7 @@ import { compareSeats, seatLabel } from '../../common/utils/seat-label.util';
 import { oneBusPerConvoy } from '../../common/utils/convoy.util';
 import { assertIdsFreeOnTrips } from '../../common/utils/passenger-ids.util';
 import { assertMarketerMayBook, marketerBookingKind, marketerForBooking, recordMarketerBooking, seatsAvailableWithHold, sellingMarketer } from '../marketers/marketer-booking.util';
+import { assertMarketerUnderCap } from '../marketers/marketer-custody.util';
 
 type Db = Prisma.TransactionClient;
 
@@ -169,7 +170,7 @@ export class BranchBookingsService {
         canTakePayment: false,
         vatRate: await this.invoices.vatRate(this.prisma),
         branches: [],
-        marketer: { code: seller.code, name: seller.name, employeeName: seller.employeeName, rights: seller.rights },
+        marketer: { code: seller.code, name: seller.name, employeeName: seller.employeeName, rights: seller.rights, powers: seller.powers },
       };
     }
     const me = await this.prisma.user.findUnique({ where: { id: actor.userId }, select: { name: true, branchId: true } });
@@ -957,7 +958,11 @@ export class BranchBookingsService {
 
     // A marketer's own booking: unpaid, from no branch, credited to them; the branches collect it.
     const seller = edit ? null : await sellingMarketer(this.prisma, actor);
-    if (seller && payments.length > 0) throw new ForbiddenException('المسوّق لا يستلم دفعات، يُسجَّل الحجز غير مدفوع ويدفع العميل في الفرع');
+    if (seller && payments.length > 0) throw new ForbiddenException('المسوّق لا يستلم دفعات عند الحجز، يُسجَّل الحجز غير مدفوع ثم يحصّله الفرع أو يحصّله المسوّق في عهدته إن كان مسموحًا له');
+    // A marketer set to stop booking past their custody cap books nothing until they hand it in.
+    if (seller) await assertMarketerUnderCap(this.prisma, this.appSettings, seller);
+    // A marketer allowed to book directly confirms at once; any other waits for a cashier's approval.
+    const awaitsApproval = !!seller && !seller.powers.direct;
     const branchId = seller ? null : await this.sellingBranch(actor, dto.branchId);
     // A cheaper edit handed back in cash leaves the employee's box too.
     const takesCash = payments.some((payment) => payment.method === 'CASH') || edit?.excess === 'CASH';
@@ -1059,10 +1064,17 @@ export class BranchBookingsService {
               userId: customer.id,
               tripId: leg.trip.id,
               // A marketer's own booking holds its seats unconfirmed until a cashier approves it.
-              status: seller ? 'PENDING' : 'CONFIRMED',
+              status: awaitsApproval ? 'PENDING' : 'CONFIRMED',
               source: 'BRANCH',
               branchId,
-              ...(seller && { marketerApproval: 'PENDING' as const }),
+              ...(awaitsApproval && { marketerApproval: 'PENDING' as const }),
+              ...(seller &&
+                !awaitsApproval && {
+                  marketerApproval: 'APPROVED' as const,
+                  marketerApprovedById: actor.userId,
+                  marketerApprovedByName: `حجز مباشر من المسوّق ${seller.employeeName ?? seller.name}`,
+                  marketerApprovedAt: new Date(),
+                }),
               category,
               kind: dto.kind,
               // Sold as a fixed package: its outbound and its return both carry it.
@@ -1148,10 +1160,10 @@ export class BranchBookingsService {
         if (edit) await this.carryOver(tx, actor, edit, created.map((row) => row.id), carried, walletShares, quote.legs.map((leg) => leg.total - leg.housing));
         if (payments.length > 0) await this.takePayments(tx, actor, branchId!, created, payments);
         // A marketer's booking is confirmed to the customer, and invoiced, only once a cashier approves it.
-        if (!seller) await this.notifications.toBookingOwners(tx, 'BOOKING_CONFIRMED', created.map((booking) => booking.id));
+        if (!awaitsApproval) await this.notifications.toBookingOwners(tx, 'BOOKING_CONFIRMED', created.map((booking) => booking.id));
         if (!edit && branchId) for (const booking of created) await this.notifications.toBranchStaffAboutBooking(tx, 'STAFF_NEW_BOOKING', branchId, booking.id, { exceptUserId: actor.userId });
         // Last, so a failure earlier in the booking does not burn an invoice number.
-        if (!seller) for (const booking of created) await this.invoices.ensure(tx, booking.id);
+        if (!awaitsApproval) for (const booking of created) await this.invoices.ensure(tx, booking.id);
         return groupReference;
       }, TX_OPTIONS);
       return await this.summary(group);

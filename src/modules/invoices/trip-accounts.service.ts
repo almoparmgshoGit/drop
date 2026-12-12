@@ -37,6 +37,7 @@ const ACCOUNT_SELECT = {
       status: true,
       source: true,
       branchId: true,
+      marketerId: true,
       totalPrice: true,
       /** Wallet credit for a stopped ticket: a credit note on the sale, so it comes off the ticket revenue. */
       compensation: { select: { amount: true } },
@@ -191,7 +192,10 @@ export const APP_COLUMN = 'APP';
 export const HQ_COLUMN = 'HQ';
 /** A journey nobody sold: its result is the company's, shared out in the settlement like head-office costs. */
 export const SHARED_COLUMN = 'SHARED';
-export const columnOf = (booking: { source: string; branchId: string | null }) => (booking.source === 'APP' ? APP_COLUMN : booking.branchId ?? HQ_COLUMN);
+/** A marketer's own booking (no branch) is the marketers' channel, «المسوّقون», not the head office's. */
+export const MARKETERS_COLUMN = 'MARKETERS';
+export const columnOf = (booking: { source: string; branchId: string | null; marketerId?: string | null }) =>
+  booking.source === 'APP' ? APP_COLUMN : booking.branchId ?? (booking.marketerId ? MARKETERS_COLUMN : HQ_COLUMN);
 
 /** Shares `total` by `weights`, rounding so the parts add up to it exactly (the largest weight takes the halalas left over). */
 function shareOut(total: number, weights: Map<string, number>) {
@@ -920,9 +924,9 @@ export class TripAccountsService {
     const before = await tx.tripProfitPosting.groupBy({ by: ['columnKey'], where: { tripId: outboundId }, _sum: { revenue: true, costs: true } });
     const posted = new Map(before.map((row) => [row.columnKey, { revenue: halalas(row._sum.revenue ?? 0), costs: halalas(row._sum.costs ?? 0) }]));
     const keys = new Set([...weights.keys(), ...posted.keys()]);
-    const branchIds = [...keys].filter((key) => key !== APP_COLUMN && key !== HQ_COLUMN && key !== SHARED_COLUMN);
+    const branchIds = [...keys].filter((key) => key !== APP_COLUMN && key !== HQ_COLUMN && key !== SHARED_COLUMN && key !== MARKETERS_COLUMN);
     const branches = await tx.branch.findMany({ where: { id: { in: branchIds } }, select: { id: true, name: true } });
-    const nameOf = (key: string) => (key === APP_COLUMN ? 'التطبيق' : key === HQ_COLUMN ? 'الإدارة العامة' : key === SHARED_COLUMN ? 'مشتركة على الفروع (لم يُبع منها شيء)' : branches.find((branch) => branch.id === key)?.name ?? 'فرع');
+    const nameOf = (key: string) => (key === APP_COLUMN ? 'التطبيق' : key === MARKETERS_COLUMN ? 'المسوّقون' : key === HQ_COLUMN ? 'الإدارة العامة' : key === SHARED_COLUMN ? 'مشتركة على الفروع (لم يُبع منها شيء)' : branches.find((branch) => branch.id === key)?.name ?? 'فرع');
 
     const kind = before.length > 0 ? 'ADJUSTMENT' : 'CLOSE';
     const rows: Prisma.TripProfitPostingCreateManyInput[] = [];

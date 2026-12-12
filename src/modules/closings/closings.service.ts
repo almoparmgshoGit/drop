@@ -385,6 +385,22 @@ export class ClosingsService {
       entry.count += row._count;
       perBranch.set(key, entry);
     }
+    // Cash a marketer took from their customers belongs to no branch: shown as «المسوّقون» rather than «بدون فرع».
+    const noBranch = perBranch.get('none');
+    if (noBranch) {
+      const byMarketers = await this.prisma.marketerCollection.aggregate({
+        where: byBooking ? { bookingId: { in: (await this.prisma.booking.findMany({ where: { tripId: { in: filter.legIds }, marketerId: { not: null } }, select: { id: true } })).map((row) => row.id) } } : { createdAt: filter.range },
+        _sum: { amount: true },
+        _count: true,
+      });
+      const amount = money(byMarketers._sum.amount);
+      if (amount > 0) {
+        noBranch.cash -= amount;
+        noBranch.count -= byMarketers._count;
+        perBranch.set('marketers', { name: 'المسوّقون (تحصيلهم في عهدتهم)', cash: amount, network: 0, transfer: 0, count: byMarketers._count });
+        if (noBranch.cash + noBranch.network + noBranch.transfer <= 0) perBranch.delete('none');
+      }
+    }
 
     const refundOf = (match: (row: (typeof refunds)[number]) => boolean) => {
       const rows = refunds.filter(match);

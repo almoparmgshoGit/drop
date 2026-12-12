@@ -86,6 +86,10 @@ export const NUMBER_SETTINGS = {
   tripsHideEndedAfterDays: 30,
   /** Days after its account was closed that a trip leaves the trips page's default view; 0 hides it at once. */
   tripsHideClosedAfterDays: 3,
+  /** The most cash a marketer may hold uncollected by the company, in SAR; 0 = no cap. Each marketer may have their own. */
+  marketerCustodyLimit: 0,
+  /** Days a marketer may keep collected cash before handing it in; 0 = no limit. Each marketer may have their own. */
+  marketerCustodyMaxDays: 0,
 } as const;
 
 /**

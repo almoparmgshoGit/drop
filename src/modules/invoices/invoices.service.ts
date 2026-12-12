@@ -1,6 +1,6 @@
 import { ConfigService } from '@nestjs/config';
 import { paperReferenceOf, signPaperCode } from '../../common/utils/ticket-token.util';
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { InvoiceLedgerService } from '../../common/services/invoice-ledger.service';
 import { PrismaService } from '../../common/services/prisma.service';
@@ -205,6 +205,7 @@ export class InvoicesService {
     if (seller) {
       const own = await this.prisma.booking.findUnique({ where: { id: bookingId }, select: { marketerId: true } });
       if (!own || own.marketerId !== seller.id) throw new NotFoundException('لا توجد فاتورة لهذا الحجز');
+      if (!seller.powers.print) throw new ForbiddenException('طباعة الفواتير والتذاكر غير مفعّلة لحسابك، تواصل مع الإدارة');
       return this.buildPrintable(bookingId);
     }
     // Whoever collects may print the receipt of any branch's booking they collected (client note 4).
