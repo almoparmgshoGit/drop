@@ -60,8 +60,48 @@ export function cleanLetterElements(raw: unknown, { blocks = LETTER_BLOCKS as re
       hidden: item?.hidden === true || undefined,
       locked: item?.locked === true || undefined,
       zoom: num(item?.zoom, 0.4, 2.5, 1),
+      table: cleanBlockTable(item?.table),
     };
   });
+}
+
+const color = (value: unknown, fallback: string) => (typeof value === 'string' && COLOR.test(value) ? value : fallback);
+const label = (value: unknown) => (typeof value === 'string' && value.trim() ? value.trim().slice(0, 40) : undefined);
+
+/**
+ * How staff laid out a block's table (BlockTable in durob-admin/lib/roomCard.ts): columns in order with width, titles and
+ * alignment, the header and the rows. Missing or broken means the built-in table.
+ */
+function cleanBlockTable(raw: any) {
+  if (!raw || typeof raw !== 'object' || !Array.isArray(raw.columns)) return undefined;
+  const seen = new Set<string>();
+  const columns = raw.columns
+    .slice(0, 20)
+    .filter((col: any) => typeof col?.key === 'string' && /^\w{1,30}$/.test(col.key) && !seen.has(col.key) && seen.add(col.key))
+    .map((col: any) => ({
+      key: col.key,
+      visible: col.visible !== false,
+      width: num(col.width, 1, 100, 10),
+      label: label(col.label),
+      labelEn: label(col.labelEn),
+      align: ['start', 'center', 'end'].includes(col.align) ? col.align : undefined,
+    }));
+  if (!columns.length) return undefined;
+  return {
+    columns,
+    showHeader: raw.showHeader !== false,
+    showEnglish: raw.showEnglish !== false,
+    headerHeight: num(raw.headerHeight, 16, 200, 46),
+    headerBackground: color(raw.headerBackground, '#0F2A5C'),
+    headerColor: color(raw.headerColor, '#FFFFFF'),
+    rowHeight: num(raw.rowHeight, 16, 200, 52),
+    valueColor: color(raw.valueColor, '#0F2A5C'),
+    subColor: color(raw.subColor, '#5A6170'),
+    accentColor: color(raw.accentColor, '#7A5C24'),
+    stripe: color(raw.stripe, '#FAF7F0'),
+    border: color(raw.border, '#E6E0D2'),
+    frame: raw.frame !== false,
+  };
 }
 
 const trimmed = () => Transform(({ value }) => (typeof value === 'string' ? value.trim() : value));

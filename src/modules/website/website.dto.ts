@@ -180,3 +180,52 @@ export class UpdateContactMessageDto {
   @MaxLength(500, { message: 'الملاحظة 500 حرف على الأكثر' })
   staffNote?: string;
 }
+
+// ─── Website content: من نحن, licences, our services, the site's fixed photos ───
+
+/** The fixed photos of the website the panel can replace (an empty value keeps the site's own photo). */
+export const WEBSITE_PHOTO_SLOTS = ['home', 'hotels', 'hotelsSide1', 'hotelsSide2', 'landmarks', 'login', 'notFound', 'about', 'services', 'fallback'] as const;
+const url = () => [IsOptional(), IsString(), MaxLength(500)];
+const apply = (decorators: PropertyDecorator[]): PropertyDecorator => (target, key) => decorators.forEach((d) => d(target, key));
+
+export class WebsiteAboutDto {
+  @IsOptional() @trimmed() @IsString() @MaxLength(120) title?: string;
+  @IsOptional() @trimmed() @IsString() @MaxLength(400) intro?: string;
+  @IsOptional() @trimmed() @IsString() @MaxLength(8000) body?: string;
+  @apply(url()) image?: string;
+}
+
+export class WebsiteLicenceDto {
+  @trimmed() @IsString() @Length(1, 150, { message: 'اكتب اسم الترخيص' }) name: string;
+  @IsOptional() @trimmed() @IsString() @MaxLength(80) number?: string;
+  @IsOptional() @trimmed() @IsString() @MaxLength(150) issuer?: string;
+  @IsOptional() @trimmed() @IsString() @MaxLength(600) description?: string;
+  @apply(url()) image?: string;
+}
+
+export class WebsiteServiceDto {
+  @trimmed() @IsString() @Length(1, 120, { message: 'اكتب عنوان الخدمة' }) title: string;
+  @IsOptional() @trimmed() @IsString() @MaxLength(800) description?: string;
+  @IsOptional() @IsString() @MaxLength(40) icon?: string;
+  @apply(url()) image?: string;
+}
+
+export class WebsitePhotosDto {
+  @apply(url()) home?: string;
+  @apply(url()) hotels?: string;
+  @apply(url()) hotelsSide1?: string;
+  @apply(url()) hotelsSide2?: string;
+  @apply(url()) landmarks?: string;
+  @apply(url()) login?: string;
+  @apply(url()) notFound?: string;
+  @apply(url()) about?: string;
+  @apply(url()) services?: string;
+  @apply(url()) fallback?: string;
+}
+
+export class SaveWebsiteContentDto {
+  @ValidateNested() @Type(() => WebsiteAboutDto) about: WebsiteAboutDto;
+  @IsArray() @ArrayMaxSize(30) @ValidateNested({ each: true }) @Type(() => WebsiteLicenceDto) licences: WebsiteLicenceDto[];
+  @IsArray() @ArrayMaxSize(40) @ValidateNested({ each: true }) @Type(() => WebsiteServiceDto) services: WebsiteServiceDto[];
+  @ValidateNested() @Type(() => WebsitePhotosDto) photos: WebsitePhotosDto;
+}

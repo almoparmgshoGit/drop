@@ -15,6 +15,7 @@ import {
   SaveFaqItemDto,
   UpdateContactMessageDto,
   UpdateFaqItemDto,
+  SaveWebsiteContentDto,
 } from './website.dto';
 import { WebsiteService } from './website.service';
 
@@ -29,6 +30,13 @@ class WebsitePublicController {
   @ApiOperation({ summary: 'The published FAQ items, in order' })
   faq() {
     return this.website.publishedFaq();
+  }
+
+  @Public()
+  @Get('settings/website-content')
+  @ApiOperation({ summary: 'The website\'s «من نحن», licences, «خدماتنا» and replaced fixed photos' })
+  content() {
+    return this.website.websiteContent();
   }
 
   @Public()
@@ -105,6 +113,20 @@ class WebsiteStaffController {
   @ApiOperation({ summary: 'Mark an edit request done (after the rebook) or refused, with a note for the customer' })
   resolveRequest(@Req() req, @Param('id') id: string, @Body() dto: ResolveEditRequestDto) {
     return this.requests.resolve(req.user, id, dto);
+  }
+
+  @Get('website-content')
+  @RequirePermission('website.content')
+  @ApiOperation({ summary: 'The website content for the panel editor' })
+  getContent() {
+    return this.website.websiteContent();
+  }
+
+  @Put('website-content')
+  @RequirePermission('website.content')
+  @ApiOperation({ summary: 'Save the website\'s «من نحن», licences, «خدماتنا» and fixed photos' })
+  saveContent(@Body() dto: SaveWebsiteContentDto) {
+    return this.website.saveWebsiteContent(dto);
   }
 
   @Get('faq-items')

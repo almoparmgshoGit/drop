@@ -206,6 +206,7 @@ export const PERMISSION_GROUPS = [
     items: [
       { key: 'website.faq', label: 'إدارة الأسئلة الشائعة في الموقع: إضافتها وتعديلها وترتيبها ونشرها' },
       { key: 'website.messages', label: 'عرض رسائل «تواصل معنا» من الموقع ومتابعتها' },
+      { key: 'website.content', label: 'محتوى الموقع: «من نحن» والتراخيص و«خدماتنا» وصور الموقع الثابتة' },
     ],
   },
   {

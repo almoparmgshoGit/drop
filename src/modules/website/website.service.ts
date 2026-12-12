@@ -6,12 +6,16 @@ import { PrismaService } from '../../common/services/prisma.service';
 import { normalizeSaudiPhone } from '../../common/utils/phone.util';
 import { JwtStrategy } from '../auth/jwt.strategy';
 import { mapLinkOf } from '../trip-followup/followup.util';
-import { CreateContactMessageDto, ListContactMessagesQuery, ReorderFaqDto, SaveFaqItemDto, UpdateContactMessageDto, UpdateFaqItemDto } from './website.dto';
+import { CreateContactMessageDto, ListContactMessagesQuery, ReorderFaqDto, SaveFaqItemDto, UpdateContactMessageDto, UpdateFaqItemDto, SaveWebsiteContentDto } from './website.dto';
 
 const FAQ_SELECT = { id: true, category: true, question: true, answer: true, sortOrder: true } satisfies Prisma.FaqItemSelect;
 
 /** CT-12: the number the customer quotes when they call about their message. */
 export const contactReference = (number: number) => `CT-${number}`;
+
+/** The Setting row holding the website's «من نحن», licences, services and fixed photos as one JSON document. */
+const CONTENT_KEY = 'website.content';
+const EMPTY_CONTENT: SaveWebsiteContentDto = { about: {}, licences: [], services: [], photos: {} };
 
 /** The FAQ page, the contact form and the branches list of the customer website. */
 @Injectable()
@@ -141,4 +145,24 @@ export class WebsiteService {
     // Without a link of its own, a branch placed on the map gets one to its coordinates.
     return branches.map((branch) => ({ ...branch, mapUrl: branch.mapUrl ?? (branch.lat !== null && branch.lng !== null ? mapLinkOf({ lat: branch.lat, lng: branch.lng }) : null) }));
   }
+
+  // ---------------------------------------------------------------- website content
+
+  /** «من نحن», licences, «خدماتنا» and the fixed photos, as the panel saved them (empty until first saved). */
+  async websiteContent(): Promise<SaveWebsiteContentDto> {
+    const row = await this.prisma.setting.findUnique({ where: { key: CONTENT_KEY } });
+    if (!row) return EMPTY_CONTENT;
+    try {
+      return { ...EMPTY_CONTENT, ...JSON.parse(row.value) };
+    } catch {
+      return EMPTY_CONTENT;
+    }
+  }
+
+  async saveWebsiteContent(dto: SaveWebsiteContentDto) {
+    const value = JSON.stringify({ about: dto.about ?? {}, licences: dto.licences ?? [], services: dto.services ?? [], photos: dto.photos ?? {} });
+    await this.prisma.setting.upsert({ where: { key: CONTENT_KEY }, create: { key: CONTENT_KEY, value }, update: { value } });
+    return this.websiteContent();
+  }
 }
+

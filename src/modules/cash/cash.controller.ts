@@ -3,7 +3,7 @@ import { FilesInterceptor } from '@nestjs/platform-express';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
 import { RequirePermission } from '../../common/decorators/auth.decorators';
-import { CloseSessionDto, HandOverDto, ReceiveHandoverDto, IssueCustodyDto, OpenCashierBoxDto, OpenSessionDto, PageQuery, SaveBranchDto, SettleCustodyDto, UpdateBranchDto, VoidCustodyExpenseDto } from './cash.dto';
+import { CloseSessionDto, HandOverDto, ReceiveHandoverDto, IssueCustodyDto, OpenCashierBoxDto, OpenOwnBoxDto, OpenSessionDto, PageQuery, SaveBranchDto, SettleCustodyDto, UpdateBranchDto, VoidCustodyExpenseDto } from './cash.dto';
 import { CustodyExpensesService } from './custody-expenses.service';
 import { CashService, MAX_INVOICE_BYTES, MAX_INVOICES, UploadedInvoice } from './cash.service';
 
@@ -77,6 +77,19 @@ export class CashController {
   @ApiOperation({ summary: "Open a cashier's own box with a float taken out of the main box" })
   openCashierBox(@Req() req, @Param('branchId') branchId: string, @Body() dto: OpenCashierBoxDto) {
     return this.cash.openCashierBox(req.user, branchId, dto);
+  }
+
+  @Get('my-box')
+  @ApiOperation({ summary: "The caller's own open cashier box, or null" })
+  myBox(@Req() req) {
+    return this.cash.myOpenBox(req.user);
+  }
+
+  @Post('my-box')
+  @RequirePermission('bookings.create')
+  @ApiOperation({ summary: 'A booking employee opens their own box with a float taken out of the main box' })
+  openOwnBox(@Req() req, @Body() dto: OpenOwnBoxDto) {
+    return this.cash.openOwnBox(req.user, dto.openingBalance);
   }
 
   @Post('sessions/:id/close')

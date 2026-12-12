@@ -351,12 +351,13 @@ export class CashService {
   }
 
   /** A booking employee's own box for today, opened by the branch manager with a float taken out of the main box. */
-  async openCashierBox(actor: CashActor, branchId: string, dto: OpenCashierBoxDto) {
+  async openCashierBox(actor: CashActor, branchId: string, dto: OpenCashierBoxDto, self = false) {
     await this.assertBranchAccess(actor, branchId);
     return this.prisma.$transaction(async (tx) => {
       const branch = await this.lockBranch(tx, branchId);
       if (!branch.isActive) throw new ConflictException('هذا الفرع موقوف');
-      if (!this.managesBranch(actor, branch)) throw new ForbiddenException('يفتح صناديق الكاشير مدير الفرع');
+      // A cashier may open their own box from the cashier app (self); anyone else's box is opened by the branch manager.
+      if (!self && !this.managesBranch(actor, branch)) throw new ForbiddenException('يفتح صناديق الكاشير مدير الفرع');
       const main = await this.currentMain(tx, branchId);
 
       const holder = await tx.user.findFirst({ where: { id: dto.holderId, branchId, role: { not: 'PASSENGER' }, blockedAt: null }, select: HOLDER_FIELDS });
@@ -386,6 +387,22 @@ export class CashService {
       }
       return box;
     }, TX_OPTIONS);
+  }
+
+  /** The caller's own box in their branch, opened from the cashier app's shift screen with a float out of the main box. */
+  async openOwnBox(actor: CashActor, openingBalance: number) {
+    if (!actor.permissions.includes(CASHIER_PERMISSION)) throw new ForbiddenException('صندوق الكاشير لموظف الحجوزات فقط');
+    const me = await this.prisma.user.findUnique({ where: { id: actor.userId }, select: { branchId: true } });
+    if (!me?.branchId) throw new BadRequestException('حسابك غير مربوط بفرع، اطلب من الإدارة ربطه');
+    return this.openCashierBox(actor, me.branchId, { holderId: actor.userId, openingBalance }, true);
+  }
+
+  /** The caller's open cashier box, if any: the cashier app does not sign out while it is open. */
+  myOpenBox(actor: CashActor) {
+    return this.prisma.cashSession.findFirst({
+      where: { holderId: actor.userId, kind: 'CASHIER', status: 'OPEN' },
+      select: { id: true, branchId: true, businessDate: true, openedAt: true },
+    });
   }
 
   async closeSession(actor: CashActor, sessionId: string, dto: CloseSessionDto) {
