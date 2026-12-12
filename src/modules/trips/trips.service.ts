@@ -1027,7 +1027,7 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
   }
 
   /** Unpublished weekly copies beyond next month, left by the old year-ahead rule; publishing a series skips them. */
-  private farFutureDraftsWhere(now: Date, city?: string | null): Prisma.TripWhereInput {
+  private farFutureDraftsWhere(now: Date, city?: string[] | null): Prisma.TripWhereInput {
     return {
       seriesId: { not: null },
       tripStatus: 'DRAFT',
@@ -1707,19 +1707,23 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
    * An employee limited to their own branch gets only it, locked; whoever works across branches picks any or none.
    */
   async getTripBranchFilter(actor: RentActor) {
-    const all = actor.permissions.includes('bookings.all_branches');
     const me = actor.userId
       ? await this.prisma.user.findUnique({ where: { id: actor.userId }, select: { branch: { select: { id: true, name: true, city: true } } } })
       : null;
     const own = me?.branch?.city?.trim() ? { id: me.branch.id, name: me.branch.name, city: me.branch.city.trim() } : null;
-    if (!all && own) return { branches: [own], ownBranchId: own.id, locked: true };
+    // «نطاق المدن» on the employee's account decides which cities' branches they may pick.
+    const cities = actor.userId ? await servedCity(this.prisma, { userId: actor.userId }) : null;
+    if (own && cities && cities.length === 1) return { branches: [own], ownBranchId: own.id, locked: true };
     const branches = await this.prisma.branch.findMany({
       where: { isActive: true, city: { not: null } },
       orderBy: { name: 'asc' },
       select: { id: true, name: true, city: true },
     });
+    const wanted = cities?.map((city) => city.toLowerCase());
     return {
-      branches: branches.filter((b) => b.city?.trim()).map((b) => ({ id: b.id, name: b.name, city: b.city!.trim() })),
+      branches: branches
+        .filter((b) => b.city?.trim() && (!wanted || wanted.some((city) => b.city!.trim().toLowerCase().includes(city))))
+        .map((b) => ({ id: b.id, name: b.name, city: b.city!.trim() })),
       ownBranchId: own?.id ?? null,
       locked: false,
     };

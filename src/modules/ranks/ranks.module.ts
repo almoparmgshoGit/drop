@@ -1,10 +1,10 @@
-import { BadRequestException, Body, ConflictException, Controller, Delete, ForbiddenException, Get, Injectable, Module, NotFoundException, Param, Post, Put, Req } from '@nestjs/common';
+import { BadRequestException, Body, ConflictException, Controller, Delete, ForbiddenException, Get, Injectable, Logger, Module, NotFoundException, OnModuleDestroy, OnModuleInit, Param, Post, Put, Req } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
-import { ArrayUnique, IsArray, IsEnum, IsIn, IsNotEmpty, IsNumber, IsOptional, IsString, Length, Max, MaxLength, Min } from 'class-validator';
+import { ArrayUnique, IsArray, IsBoolean, IsEnum, IsIn, IsNotEmpty, IsNumber, IsOptional, IsString, Length, Max, MaxLength, Min } from 'class-validator';
 import { JobTripRole, Role } from '@prisma/client';
 import { PrismaService } from '../../common/services/prisma.service';
 import { RequirePermission } from '../../common/decorators/auth.decorators';
-import { ALL_PERMISSIONS, PERMISSION_GROUPS, permissionsOf } from '../../common/permissions';
+import { ALL_PERMISSIONS, DRIVER_JOB_ID, MARKETER_JOB_ID, PERMISSION_APPS, PERMISSION_GROUPS_BY_APP, SUPERVISOR_JOB_ID, permissionsOf, setCrewJobPermissions } from '../../common/permissions';
 
 class CreateRankDto {
   @IsString()
@@ -24,6 +24,15 @@ class CreateRankDto {
   @ArrayUnique()
   @IsIn(ALL_PERMISSIONS, { each: true })
   permissions: string[];
+
+  /** Holders can be put on trips as supervisors / drivers, whatever their job. */
+  @IsOptional()
+  @IsBoolean()
+  canSupervise?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  canDrive?: boolean;
 
   /** Paid for each trip crewed in a month; empty for none. */
   @IsOptional()
@@ -56,6 +65,14 @@ class UpdateRankDto {
   permissions?: string[];
 
   @IsOptional()
+  @IsBoolean()
+  canSupervise?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  canDrive?: boolean;
+
+  @IsOptional()
   @IsNumber({ maxDecimalPlaces: 2 })
   @Min(0)
   @Max(100_000)
@@ -75,6 +92,13 @@ class CreateJobTypeDto {
   @IsOptional()
   @IsEnum(JobTripRole)
   tripRole?: JobTripRole;
+
+  /** What every employee of the job holds, whatever their rank. */
+  @IsOptional()
+  @IsArray()
+  @ArrayUnique()
+  @IsIn(ALL_PERMISSIONS, { each: true })
+  permissions?: string[];
 }
 
 class UpdateJobTypeDto {
@@ -91,6 +115,12 @@ class UpdateJobTypeDto {
   @IsOptional()
   @IsEnum(JobTripRole)
   tripRole?: JobTripRole;
+
+  @IsOptional()
+  @IsArray()
+  @ArrayUnique()
+  @IsIn(ALL_PERMISSIONS, { each: true })
+  permissions?: string[];
 }
 
 interface RankActor {
@@ -100,14 +130,45 @@ interface RankActor {
 /** The account type behind a job: only drivers differ, every other job is a staff account. */
 const accountRoleOf = (tripRole: JobTripRole): Role => (tripRole === 'DRIVER' ? 'DRIVER' : 'STAFF');
 
+/** Jobs the system itself relies on: their permissions are edited freely, but they are never deleted or given another trip role. */
+const BUILT_IN_JOBS: Record<string, string> = {
+  [SUPERVISOR_JOB_ID]: 'المشرفون المعلَّمون على حساباتهم يأخذون صلاحيات هذه الوظيفة',
+  [DRIVER_JOB_ID]: 'السائقون المعلَّمون على حساباتهم يأخذون صلاحيات هذه الوظيفة',
+  [MARKETER_JOB_ID]: 'حسابات المسوّقين تُنشأ في هذه الوظيفة',
+};
+
 @Injectable()
-class RanksService {
+class RanksService implements OnModuleInit, OnModuleDestroy {
+  private readonly logger = new Logger(RanksService.name);
+  private refreshTimer?: NodeJS.Timeout;
+
   constructor(private prisma: PrismaService) {}
+
+  onModuleInit() {
+    void this.refreshCrewJobs();
+    // Another server instance may have edited the jobs.
+    this.refreshTimer = setInterval(() => void this.refreshCrewJobs(), 60_000);
+  }
+
+  onModuleDestroy() {
+    if (this.refreshTimer) clearInterval(this.refreshTimer);
+  }
+
+  /** Reads the supervisor and driver jobs' permissions, which employees marked as one take. */
+  private async refreshCrewJobs() {
+    try {
+      const jobs = await this.prisma.jobType.findMany({ where: { id: { in: [SUPERVISOR_JOB_ID, DRIVER_JOB_ID] } }, select: { id: true, permissions: true } });
+      const of = (id: string) => jobs.find((job) => job.id === id)?.permissions ?? null;
+      setCrewJobPermissions({ supervisor: of(SUPERVISOR_JOB_ID), driver: of(DRIVER_JOB_ID) });
+    } catch (error) {
+      this.logger.warn(`Could not read the crew jobs' permissions: ${(error as Error).message}`);
+    }
+  }
 
   list() {
     return this.prisma.rank.findMany({
       orderBy: [{ isSystem: 'desc' }, { createdAt: 'asc' }],
-      include: { job: { select: { id: true, name: true, tripRole: true } }, _count: { select: { users: true } } },
+      include: { job: { select: { id: true, name: true, tripRole: true, permissions: true } }, _count: { select: { users: true } } },
     });
   }
 
@@ -138,8 +199,28 @@ class RanksService {
     if (!actor.permissions.includes('hr.manage')) throw new ForbiddenException('بدل الرحلة يُعدّله من يملك إدارة الملفات الوظيفية');
   }
 
+  /** Putting holders on trips brings the crew app's permissions, so it is granted like them. */
+  private assertCanGrantCrew(actor: RankActor, dto: { canSupervise?: boolean; canDrive?: boolean }) {
+    this.assertWithinOwnAccess(actor, permissionsOf({ role: 'STAFF', canSupervise: !!dto.canSupervise, canDrive: !!dto.canDrive }));
+  }
+
+  /**
+   * Turning a rank's trip role off: a holder still on an upcoming trip in that role, who has it from nowhere else
+   * (their own mark or their job), would keep work they can no longer see.
+   */
+  private async assertRoleRemovable(rankId: string, role: 'SUPERVISOR' | 'DRIVER') {
+    const upcoming = { tripStatus: { in: ['DRAFT', 'PUBLISHED'] as ('DRAFT' | 'PUBLISHED')[] }, arrivalTime: { gte: new Date() } };
+    const holder = { rankId, ...(role === 'SUPERVISOR' ? { canSupervise: false } : { canDrive: false }), NOT: { rank: { job: { tripRole: role } } } };
+    const open =
+      role === 'SUPERVISOR'
+        ? await this.prisma.tripSupervisor.findFirst({ where: { user: holder, trip: upcoming }, select: { trip: { select: { tripCode: true } }, user: { select: { name: true } } } })
+        : await this.prisma.tripDriver.findFirst({ where: { user: holder, trip: upcoming }, select: { trip: { select: { tripCode: true } }, user: { select: { name: true } } } });
+    if (open) throw new ConflictException(`${open.user.name ?? 'أحد موظفي الرتبة'} ${role === 'SUPERVISOR' ? 'مشرف' : 'سائق'} في الرحلة ${open.trip.tripCode}، غيّر إسنادها أولًا`);
+  }
+
   async create(actor: RankActor, dto: CreateRankDto) {
     this.assertWithinOwnAccess(actor, dto.permissions);
+    this.assertCanGrantCrew(actor, dto);
     this.assertCanSetAllowance(actor, dto.tripAllowance);
     const job = await this.assignableJob(dto.jobId);
     return this.prisma.rank.create({ data: { ...dto, name: dto.name.trim(), role: accountRoleOf(job.tripRole) } });
@@ -148,6 +229,11 @@ class RanksService {
   async update(actor: RankActor, id: string, dto: UpdateRankDto) {
     const existing = await this.editable(actor, id);
     if (dto.permissions) this.assertWithinOwnAccess(actor, dto.permissions);
+    this.assertCanGrantCrew(actor, { canSupervise: dto.canSupervise && !existing.canSupervise, canDrive: dto.canDrive && !existing.canDrive });
+    const stopsSupervising = dto.canSupervise === false && existing.canSupervise;
+    const stopsDriving = dto.canDrive === false && existing.canDrive;
+    if (stopsSupervising) await this.assertRoleRemovable(id, 'SUPERVISOR');
+    if (stopsDriving) await this.assertRoleRemovable(id, 'DRIVER');
     this.assertCanSetAllowance(actor, dto.tripAllowance, existing.tripAllowance);
     const job = dto.jobId ? await this.assignableJob(dto.jobId) : null;
     const role = job ? accountRoleOf(job.tripRole) : undefined;
@@ -155,6 +241,8 @@ class RanksService {
     return this.prisma.$transaction(async (tx) => {
       // Moving a rank to another job can change the account type of everyone holding it.
       if (role) await tx.user.updateMany({ where: { rankId: id }, data: { role } });
+      // Holders who no longer drive by any means stop holding a bus.
+      if (stopsDriving) await tx.bus.updateMany({ where: { fixedDriver: { rankId: id, canDrive: false, NOT: { rank: { job: { tripRole: 'DRIVER' } } } } }, data: { fixedDriverId: null } });
       // A draft payroll priced trips at the old allowance.
       if (dto.tripAllowance !== undefined) await tx.payrollRun.updateMany({ where: { status: 'DRAFT' }, data: { stale: true } });
       return tx.rank.update({
@@ -172,14 +260,24 @@ class RanksService {
     return { success: true };
   }
 
-  listJobs() {
-    return this.prisma.jobType.findMany({
+  async listJobs() {
+    const jobs = await this.prisma.jobType.findMany({
       orderBy: [{ isSystem: 'desc' }, { createdAt: 'asc' }],
       include: { _count: { select: { ranks: true } } },
     });
+    // How many employees each job has, through its ranks.
+    const counts = await this.prisma.user.groupBy({ by: ['rankId'], where: { rankId: { not: null }, role: { not: 'PASSENGER' } }, _count: { _all: true } });
+    const ranks = await this.prisma.rank.findMany({ select: { id: true, jobId: true } });
+    const employees = new Map<string, number>();
+    for (const row of counts) {
+      const jobId = ranks.find((rank) => rank.id === row.rankId)?.jobId;
+      if (jobId) employees.set(jobId, (employees.get(jobId) ?? 0) + row._count._all);
+    }
+    return jobs.map((job) => ({ ...job, employees: employees.get(job.id) ?? 0, builtIn: BUILT_IN_JOBS[job.id] ?? null }));
   }
 
-  createJob(dto: CreateJobTypeDto) {
+  async createJob(actor: RankActor, dto: CreateJobTypeDto) {
+    if (dto.permissions) this.assertWithinOwnAccess(actor, dto.permissions);
     return this.prisma.jobType.create({ data: { ...dto, name: dto.name.trim() } });
   }
 
@@ -190,20 +288,29 @@ class RanksService {
     return job;
   }
 
-  async updateJob(id: string, dto: UpdateJobTypeDto) {
+  async updateJob(actor: RankActor, id: string, dto: UpdateJobTypeDto) {
     const job = await this.editableJob(id);
+    if (dto.permissions) {
+      // Neither what is given nor what is taken away may go beyond the editor's own permissions.
+      const changed = [...dto.permissions.filter((p) => !job.permissions.includes(p)), ...job.permissions.filter((p) => !dto.permissions!.includes(p))];
+      this.assertWithinOwnAccess(actor, changed);
+    }
+    if (BUILT_IN_JOBS[id] && dto.tripRole && dto.tripRole !== job.tripRole) throw new BadRequestException('لا يتغير دور هذه الوظيفة في الرحلات');
     // The role decides the account type and who appears on trips, so it is settled before ranks depend on it.
     if (dto.tripRole && dto.tripRole !== job.tripRole && job._count.ranks > 0) {
       throw new ConflictException('انقل رتب هذه الوظيفة إلى وظيفة أخرى قبل تغيير دورها في الرحلات');
     }
-    return this.prisma.jobType.update({
+    const saved = await this.prisma.jobType.update({
       where: { id },
       data: { ...dto, ...(dto.name !== undefined && { name: dto.name.trim() }) },
     });
+    if (id === SUPERVISOR_JOB_ID || id === DRIVER_JOB_ID) await this.refreshCrewJobs();
+    return saved;
   }
 
   async removeJob(id: string) {
     const job = await this.editableJob(id);
+    if (BUILT_IN_JOBS[id]) throw new BadRequestException(`لا تُحذف هذه الوظيفة: ${BUILT_IN_JOBS[id]}`);
     if (job._count.ranks > 0) throw new ConflictException('انقل رتب هذه الوظيفة إلى وظيفة أخرى قبل حذفها');
     await this.prisma.jobType.delete({ where: { id } });
     return { success: true };
@@ -227,7 +334,14 @@ class RanksController {
   @RequirePermission('employees.view', 'branches.staff')
   @ApiOperation({ summary: 'Every permission a rank can be granted, grouped for display' })
   permissions() {
-    return PERMISSION_GROUPS;
+    return PERMISSION_GROUPS_BY_APP;
+  }
+
+  @Get('permission-apps')
+  @RequirePermission('employees.view', 'branches.staff')
+  @ApiOperation({ summary: 'The programs permissions are grouped under on the jobs screen' })
+  permissionApps() {
+    return PERMISSION_APPS;
   }
 
   @Post()
@@ -268,15 +382,15 @@ class JobTypesController {
   @Post()
   @RequirePermission('employees.manage')
   @ApiOperation({ summary: 'Create a job type' })
-  create(@Body() dto: CreateJobTypeDto) {
-    return this.ranks.createJob(dto);
+  create(@Req() req, @Body() dto: CreateJobTypeDto) {
+    return this.ranks.createJob(req.user, dto);
   }
 
   @Put(':id')
   @RequirePermission('employees.manage')
   @ApiOperation({ summary: 'Update a job type' })
-  update(@Param('id') id: string, @Body() dto: UpdateJobTypeDto) {
-    return this.ranks.updateJob(id, dto);
+  update(@Req() req, @Param('id') id: string, @Body() dto: UpdateJobTypeDto) {
+    return this.ranks.updateJob(req.user, id, dto);
   }
 
   @Delete(':id')

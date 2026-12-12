@@ -118,16 +118,16 @@ export class UrgentBroadcastsService implements OnModuleInit, OnModuleDestroy {
       where: {
         branchId,
         role: { not: 'PASSENGER' },
-        OR: [{ canDrive: true }, { canSupervise: true }, { rank: { job: { tripRole: { in: ['DRIVER', 'SUPERVISOR'] } } } }],
+        OR: [{ canDrive: true }, { canSupervise: true }, { rank: { canDrive: true } }, { rank: { canSupervise: true } }, { rank: { job: { tripRole: { in: ['DRIVER', 'SUPERVISOR'] } } } }],
         NOT: { driverProfile: { is: { isActive: false } } },
       },
-      select: { id: true, name: true, phone: true, canSupervise: true, rank: { select: { job: { select: { tripRole: true } } } } },
+      select: { id: true, name: true, phone: true, canSupervise: true, rank: { select: { canSupervise: true, job: { select: { tripRole: true } } } } },
     });
     return staff.map((user) => ({
       userId: user.id,
       userName: user.name ?? user.phone,
       phone: user.phone,
-      crewRole: user.canSupervise || user.rank?.job.tripRole === 'SUPERVISOR' ? 'SUPERVISOR' : 'DRIVER',
+      crewRole: user.canSupervise || user.rank?.canSupervise || user.rank?.job.tripRole === 'SUPERVISOR' ? 'SUPERVISOR' : 'DRIVER',
       tripId: null,
       tripCode: null,
     }));

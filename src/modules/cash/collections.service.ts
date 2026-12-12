@@ -615,7 +615,7 @@ export class CollectionsService {
         revokedPermissions: true,
         canSupervise: true,
         canDrive: true,
-        rank: { select: { permissions: true } },
+        rank: { select: { permissions: true, canSupervise: true, canDrive: true, job: { select: { permissions: true } } } },
         branch: { select: { name: true } },
       },
     });

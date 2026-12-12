@@ -3,6 +3,7 @@ import { BookingCategory, MarketerKind, MarketerStatus, Prisma } from '@prisma/c
 import * as argon2 from 'argon2';
 import { AppSettingsService } from '../../common/services/app-settings.service';
 import { PrismaService } from '../../common/services/prisma.service';
+import { MARKETER_RANK_ID } from '../../common/permissions';
 import { lockTripsWithLinked } from '../../common/utils/linked-seats.util';
 import { halalas, netBookingFigures } from '../../common/utils/payment.util';
 import { normalizeSaudiPhone } from '../../common/utils/phone.util';
@@ -460,18 +461,23 @@ export class MarketersService {
 
   // ---------------------------------------------------------------- managing marketers
 
-  /** A marketer's (or their employee's) sign-in holds only marketers.request: no rank, so nothing of the counter or the panel comes with it. */
+  /**
+   * A marketer's (or their employee's) sign-in is put in the marketers' job (حسابات المسوّقين), so what they may do is
+   * edited from the jobs screen like any job; without that rank it holds only marketers.request.
+   */
   private async createAccount(tx: Prisma.TransactionClient, data: { name: string; phone: string; password: string; blocked: boolean }) {
     const taken = await tx.user.findUnique({ where: { phone: data.phone }, select: { id: true } });
     if (taken) throw new ConflictException('هذا الجوال مسجّل بحساب آخر في النظام (عميل أو موظف)، فلا يُنشأ به حساب دخول للمسوّق');
+    const marketerRank = await tx.rank.findUnique({ where: { id: MARKETER_RANK_ID }, select: { id: true } });
     const user = await tx.user.create({
       data: {
         name: data.name,
         phone: data.phone,
         role: 'STAFF',
-        // A marketer is an outside seller: no branch, no rank.
+        // A marketer is an outside seller: no branch.
         branchId: null,
-        extraPermissions: ['marketers.request'],
+        rankId: marketerRank?.id ?? null,
+        extraPermissions: marketerRank ? [] : ['marketers.request'],
         passwordHash: await argon2.hash(data.password),
         isVerified: true,
         blockedAt: data.blocked ? new Date() : null,

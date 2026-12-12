@@ -90,6 +90,8 @@ export const AUDIT_EVENTS: Record<string, Event> = {
   'DELETE /branches/:id/employees/:userId': on('branches', 'إخراج موظف من فرع'),
   'PUT /branches/:id/employees/:userId/access': on('branches', 'تعديل رتبة موظف وصلاحياته'),
   'PUT /users/:id/access': on('customers', 'تعديل رتبة موظف وصلاحياته'),
+  'PUT /users/:id/city-scope': on('customers', 'تعديل نطاق المدن لموظف'),
+  'PUT /users/:id/crew-roles': on('customers', 'تعديل إسناد موظف كمشرف أو سائق'),
   'POST /branch-bookings': on('bookings', 'تسجيل حجز من الفرع'),
   'POST /branch-bookings/quote': on('bookings', 'حساب سعر حجز', true),
   'PUT /marketers/tiers': on('bookings', 'تعديل شرائح عمولة المسوّقين'),
@@ -197,7 +199,7 @@ export const AUDIT_EVENTS: Record<string, Event> = {
   'PUT /ranks/:id': on('ranks', 'تعديل رتبة وصلاحياتها'),
   'DELETE /ranks/:id': on('ranks', 'حذف رتبة'),
   'POST /job-types': on('ranks', 'إضافة وظيفة'),
-  'PUT /job-types/:id': on('ranks', 'تعديل وظيفة'),
+  'PUT /job-types/:id': on('ranks', 'تعديل وظيفة أو صلاحياتها'),
   'DELETE /job-types/:id': on('ranks', 'حذف وظيفة'),
 
   'POST /app-events': on('settings', 'تسجيل حدث من التطبيق', true),

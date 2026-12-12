@@ -10,7 +10,7 @@ import { goOnlyBookings, returningBookingIds, reverseSeatsSummary } from '../../
 import { tripRatingSummaries } from '../../common/utils/trip-ratings.util';
 import { hotelBookingCost, paymentFigures } from '../../common/utils/payment.util';
 import { passengerWeights } from '../../common/utils/housing-price.util';
-import { cityTripWhere, servedCity, tripInCity } from '../../common/utils/branch-city.util';
+import { cityTripWhere, loadCityScope, servedCity, tripInCity } from '../../common/utils/branch-city.util';
 import { riyadhDate, riyadhDayRange } from '../../common/utils/time.util';
 import { boardingCities, isMultiCity, routeDestinations } from '../../common/utils/route.util';
 import { POINT_AREA_SELECT, bookingRoute, cityRank, returnRideRoute } from '../../common/utils/booking-route.util';
@@ -147,11 +147,12 @@ export class ManifestsService {
   ) {}
 
   /** The branch whose passengers this employee may see on a manifest, or null for every branch, the same rule as branch bookings. */
-  private async visibleBranch(actor: ManifestActor): Promise<{ branchId: string; city: string | null } | null> {
+  private async visibleBranch(actor: ManifestActor): Promise<{ branchId: string; city: string[] | null } | null> {
     if (actor.permissions.includes('bookings.all_branches')) return null;
-    const me = await this.prisma.user.findUnique({ where: { id: actor.userId }, select: { branchId: true, branch: { select: { city: true } } } });
-    if (!me?.branchId) throw new ForbiddenException('هذا الفرع خارج نطاق صلاحيتك');
-    return { branchId: me.branchId, city: me.branch?.city?.trim() || null };
+    const scope = await loadCityScope(this.prisma, actor.userId);
+    if (scope.all) return null;
+    if (!scope.branchId) throw new ForbiddenException('هذا الفرع خارج نطاق صلاحيتك');
+    return { branchId: scope.branchId, city: scope.cities.length ? scope.cities : null };
   }
 
   async getManifest(actor: ManifestActor, tripId: string) {

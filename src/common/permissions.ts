@@ -295,9 +295,48 @@ export const PERMISSION_GROUPS = [
 
 export type Permission = (typeof PERMISSION_GROUPS)[number]['items'][number]['key'];
 
-/** What the default supervisor and driver ranks hold in the crew app, given to any employee marked as one. */
+/** The program each permission group is used in, so the jobs screen can show them app by app. */
+export const PERMISSION_APPS = {
+  team: 'تطبيق الفريق (المشرفون والسائقون)',
+  counter: 'الكاونتر: اللوحة وبرنامج الكاشير',
+  panel: 'لوحة التحكم',
+} as const;
+export type PermissionApp = keyof typeof PERMISSION_APPS;
+
+const GROUP_APPS: Record<string, PermissionApp> = {
+  'طاقم الرحلة (التطبيق)': 'team',
+  'اللاسلكي': 'team',
+  'الحجوزات': 'counter',
+  'الصندوق والعهد': 'counter',
+  'المسوّقون': 'counter',
+};
+
+/** PERMISSION_GROUPS with the app each belongs to, as the panel draws them. */
+export const PERMISSION_GROUPS_BY_APP = PERMISSION_GROUPS.map((group) => ({ ...group, app: GROUP_APPS[group.title] ?? ('panel' as PermissionApp) }));
+
+/** The jobs whose permissions an employee marked as a supervisor or a driver takes, whatever their own job. */
+export const SUPERVISOR_JOB_ID = 'job-supervisor';
+export const DRIVER_JOB_ID = 'job-driver';
+/** The job every marketer's sign-in is put in. */
+export const MARKETER_JOB_ID = 'job-marketer';
+export const MARKETER_RANK_ID = 'rank-marketer';
+
+/** Used until the supervisor and driver jobs are read from the database (and if they were deleted). */
 export const SUPERVISOR_CREW_PERMISSIONS: Permission[] = ['crew.trips', 'crew.manifest', 'crew.board', 'crew.track', 'crew.status', 'crew.notify', 'crew.custody', 'crew.housing', 'radio.use'];
 export const DRIVER_CREW_PERMISSIONS: Permission[] = ['crew.trips', 'crew.manifest', 'crew.board', 'crew.track', 'crew.status', 'crew.custody', 'radio.use'];
+
+/**
+ * What the supervisor and driver jobs hold, kept in memory so permissionsOf stays synchronous. The ranks module loads it
+ * at start, after every job edit, and every minute (another server instance may have changed it).
+ */
+const crewJobPermissions = { supervisor: [...SUPERVISOR_CREW_PERMISSIONS] as string[], driver: [...DRIVER_CREW_PERMISSIONS] as string[] };
+export function setCrewJobPermissions(next: { supervisor?: string[] | null; driver?: string[] | null }) {
+  if (next.supervisor) crewJobPermissions.supervisor = next.supervisor;
+  if (next.driver) crewJobPermissions.driver = next.driver;
+}
+
+/** What to select on a user's rank for permissionsOf: the rank's own permissions and its job's. */
+export const RANK_PERMISSIONS_SELECT = { permissions: true, job: { select: { permissions: true } } } as const;
 
 export const ALL_PERMISSIONS =PERMISSION_GROUPS.flatMap((group) => group.items.map((item) => item.key)) as Permission[];
 
@@ -308,12 +347,12 @@ export const NOTIFICATION_SECTIONS = PERMISSION_GROUPS.filter((group) => group.t
 }));
 
 /**
- * Admins hold everything, so a new permission can never lock the owner out. Anyone else holds their rank's
+ * Admins hold everything, so a new permission can never lock the owner out. Anyone else holds their job's and their rank's
  * permissions, adjusted by what was added or removed for them personally; a staff account without a rank holds only what was added.
  */
 export function permissionsOf(user: {
   role: Role | string;
-  rank?: { permissions: string[] } | null;
+  rank?: { permissions: string[]; canSupervise?: boolean; canDrive?: boolean; job?: { permissions: string[] } | null } | null;
   extraPermissions?: string[];
   revokedPermissions?: string[];
   canSupervise?: boolean;
@@ -323,6 +362,10 @@ export function permissionsOf(user: {
   if (user.role === 'PASSENGER') return [];
   const revoked = new Set(user.revokedPermissions ?? []);
   // An employee marked as a supervisor or a driver works their trips from the crew app, whatever their rank.
-  const crew = [...(user.canSupervise ? SUPERVISOR_CREW_PERMISSIONS : []), ...(user.canDrive ? DRIVER_CREW_PERMISSIONS : [])];
-  return [...new Set([...(user.rank?.permissions ?? []), ...crew, ...(user.extraPermissions ?? [])])].filter((permission) => !revoked.has(permission));
+  // Marked on the account, or by a rank set to be put on trips.
+  const supervises = user.canSupervise || !!user.rank?.canSupervise;
+  const drives = user.canDrive || !!user.rank?.canDrive;
+  const crew = [...(supervises ? crewJobPermissions.supervisor : []), ...(drives ? crewJobPermissions.driver : [])];
+  const job = user.rank?.job?.permissions ?? [];
+  return [...new Set([...job, ...(user.rank?.permissions ?? []), ...crew, ...(user.extraPermissions ?? [])])].filter((permission) => !revoked.has(permission));
 }

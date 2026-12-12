@@ -522,10 +522,10 @@ export class ChatService {
         role: { not: 'PASSENGER' },
         blockedAt: null,
         NOT: { driverProfile: { is: { isActive: false } } },
-        OR: [{ role: 'ADMIN' }, { rank: { permissions: { has: 'chat.reply' } } }, { extraPermissions: { has: 'chat.reply' } }],
+        OR: [{ role: 'ADMIN' }, { rank: { permissions: { has: 'chat.reply' } } }, { rank: { job: { permissions: { has: 'chat.reply' } } } }, { extraPermissions: { has: 'chat.reply' } }],
       },
       orderBy: { name: 'asc' },
-      select: { id: true, name: true, phone: true, role: true, extraPermissions: true, revokedPermissions: true, rank: { select: { name: true, permissions: true } } },
+      select: { id: true, name: true, phone: true, role: true, extraPermissions: true, revokedPermissions: true, rank: { select: { name: true, permissions: true, canSupervise: true, canDrive: true, job: { select: { permissions: true } } } } },
     });
     return staff
       .filter((user) => permissionsOf(user).includes('chat.reply'))

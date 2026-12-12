@@ -8,6 +8,7 @@ import { CommonModule } from './common/common.module';
 import { JwtAuthGuard } from './common/guards/jwt-auth.guard';
 import { PermissionsGuard } from './common/guards/permissions.guard';
 import { BranchAccessGuard } from './common/guards/branch-access.guard';
+import { TripScopeGuard } from './common/guards/trip-scope.guard';
 import { PrismaExceptionFilter } from './common/filters/prisma-exception.filter';
 import { AuditInterceptor } from './common/interceptors/audit.interceptor';
 import { validateEnv } from './config/env.validation';
@@ -144,6 +145,7 @@ import { WebsiteModule } from './modules/website/website.module';
     { provide: APP_GUARD, useClass: JwtAuthGuard },
     { provide: APP_GUARD, useClass: PermissionsGuard },
     { provide: APP_GUARD, useClass: BranchAccessGuard },
+    { provide: APP_GUARD, useClass: TripScopeGuard },
     { provide: APP_INTERCEPTOR, useClass: AuditInterceptor },
     // The catch-all comes first so Nest tries the database filter before it; it also hands database errors on to it.
     { provide: APP_FILTER, useClass: AllExceptionsFilter },

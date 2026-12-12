@@ -12,6 +12,7 @@ import { CashActor, CashService, readInvoiceFiles, UploadedInvoice } from '../ca
 import { incomeView } from '../cash/crew-money.service';
 import { EXPENSE_CATEGORY_LABELS } from '../closings/general-expenses.service';
 import { AccountView, CreateCategoryDto, CreateEntryDto, TripAccountsQuery, UpdateCategoryDto, UpdateTaxFlagsDto } from './trip-accounts.dto';
+import { cityTripWhere, servedCity } from '../../common/utils/branch-city.util';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const BY_TRIP_LIMIT = 100;
@@ -433,7 +434,9 @@ export class TripAccountsService {
     return branchId ? this.cash.generalExpenseDrawer(tx, actor, branchId) : null;
   }
 
-  async list(query: TripAccountsQuery) {
+  async list(query: TripAccountsQuery, actor?: { userId: string }) {
+    // «نطاق المدن»: an employee sees the accounts of their cities' trips only.
+    const cities = actor?.userId ? await servedCity(this.prisma, actor) : null;
     // A trip whose bus has a price for its route shows that rent here without anyone entering it on the account.
     await fillContractRent(this.prisma, { busId: { not: null } });
     const view = query.view ?? 'trip';
@@ -451,6 +454,7 @@ export class TripAccountsService {
           ? [{ OR: [{ tripCode: { contains: query.q, mode: 'insensitive' as const } }, { reverseTrip: { tripCode: { contains: query.q, mode: 'insensitive' as const } } }] }]
           : []),
         ON_ACCOUNTS_PAGE,
+        ...(cities ? [cityTripWhere(cities)] : []),
       ],
     };
 
@@ -521,9 +525,14 @@ export class TripAccountsService {
    * Profit on money actually received, for the trips list: what paid bookings brought in (after refunds), plus other income,
    * less the trip's costs as they stand. Unlike the accounts page's net, an unpaid seat adds nothing here yet.
    */
-  async currentProfits() {
+  async currentProfits(actor?: { userId: string }) {
+    const cities = actor?.userId ? await servedCity(this.prisma, actor) : null;
     const trips = await this.prisma.trip.findMany({
-      where: { reverseOfTripId: null, OR: [{ tripStatus: { in: ['PUBLISHED', 'COMPLETED'] } }, { reverseTrip: { tripStatus: { in: ['PUBLISHED', 'COMPLETED'] } } }] },
+      where: {
+        reverseOfTripId: null,
+        OR: [{ tripStatus: { in: ['PUBLISHED', 'COMPLETED'] } }, { reverseTrip: { tripStatus: { in: ['PUBLISHED', 'COMPLETED'] } } }],
+        ...(cities && { AND: [cityTripWhere(cities)] }),
+      },
       select: JOURNEY_SELECT,
     });
     const profitOf = (figures: Figures) => {

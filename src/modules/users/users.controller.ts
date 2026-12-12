@@ -1,9 +1,9 @@
 import { Controller, Get, Header, Post, Put, Delete, Param, Body, Query, Req, StreamableFile, UploadedFile, UseInterceptors } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
-import { Gender, IdType } from '@prisma/client';
+import { CityScope, Gender, IdType } from '@prisma/client';
 import { Transform, Type } from 'class-transformer';
-import { ArrayUnique, IsArray, IsBoolean, IsEmail, IsIn, IsInt, IsString, IsNotEmpty, IsNumber, IsOptional, Length, Matches, Max, MaxLength, Min, NotEquals, ValidateIf } from 'class-validator';
+import { ArrayMaxSize, ArrayUnique, IsArray, IsEnum, IsBoolean, IsEmail, IsIn, IsInt, IsString, IsNotEmpty, IsNumber, IsOptional, Length, Matches, Max, MaxLength, Min, NotEquals, ValidateIf } from 'class-validator';
 import { MAX_PHOTO_BYTES, UploadedPhoto, UsersService } from './users.service';
 import { StaffAchievementsService } from './staff-achievements.service';
 import { CustomerMergeService, DuplicateReason } from './customer-merge.service';
@@ -131,6 +131,18 @@ class CreateStaffDto {
   @IsOptional()
   @IsString()
   branchId?: string;
+}
+
+class UpdateCityScopeDto {
+  @IsEnum(CityScope)
+  cityScope: CityScope;
+
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(50)
+  @IsString({ each: true })
+  @MaxLength(60, { each: true })
+  scopeCities?: string[];
 }
 
 class UpdateCrewRolesDto {
@@ -715,6 +727,13 @@ export class UsersController {
   @ApiOperation({ summary: 'Update a customer or employee' })
   async updateUserAdmin(@Req() req, @Param('id') id: string, @Body() dto: UpdateUserAdminDto) {
     return this.usersService.updateUserAdmin(req.user, id, dto);
+  }
+
+  @Put(':id/city-scope')
+  @RequirePermission('employees.manage')
+  @ApiOperation({ summary: "Set whose cities' trips, operations and trip accounts the employee sees" })
+  async updateCityScope(@Req() req, @Param('id') id: string, @Body() dto: UpdateCityScopeDto) {
+    return this.usersService.updateCityScope(req.user, id, dto);
   }
 
   @Put(':id/crew-roles')

@@ -56,7 +56,7 @@ class SupervisorsService {
         passwordHash: true,
         canSupervise: true,
         canDrive: true,
-        rank: { select: { name: true, permissions: true, job: { select: { tripRole: true } } } },
+        rank: { select: { name: true, permissions: true, canSupervise: true, canDrive: true, job: { select: { tripRole: true, permissions: true } } } },
         refreshTokens: { orderBy: { createdAt: 'desc' }, take: 1, select: { createdAt: true } },
         tripSupervisors: {
           where: { trip: { ...LIVE_TRIP, arrivalTime: { gte: now } } },
@@ -70,10 +70,10 @@ class SupervisorsService {
       rankName: rank?.name ?? null,
       // Marked from their account rather than by their rank's job; such a person can be taken off the list again.
       addedAsSupervisor: canSupervise && rank?.job.tripRole !== 'SUPERVISOR',
-      alsoDrives: canDrive || rank?.job.tripRole === 'DRIVER',
+      alsoDrives: canDrive || !!rank?.canDrive || rank?.job.tripRole === 'DRIVER',
       hasPassword: !!passwordHash,
       // A rank without this cannot open trips in the app, so a trip given to them would go unseen.
-      canWorkTrips: canSupervise || !!rank?.permissions.includes('crew.trips'),
+      canWorkTrips: canSupervise || !!rank?.canSupervise || !!rank?.permissions.includes('crew.trips') || !!rank?.job.permissions.includes('crew.trips'),
       lastLoginAt: refreshTokens[0]?.createdAt ?? null,
       trips: tripSupervisors.map((row) => row.trip),
     }));

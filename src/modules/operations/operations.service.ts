@@ -7,7 +7,7 @@ import { NotificationsService } from '../../common/services/notifications.servic
 import { PrismaService } from '../../common/services/prisma.service';
 import { RealtimeService } from '../../common/services/realtime.service';
 import { SmsService } from '../../common/services/sms.service';
-import { cityTripWhere, servedCity } from '../../common/utils/branch-city.util';
+import { cityTripWhere, servedCity, tripInCity } from '../../common/utils/branch-city.util';
 import { returningBookingIds } from '../../common/utils/linked-seats.util';
 import { journeyLegs, journeyOwedByBooking, legOwed } from '../../common/utils/journey-money.util';
 import { compareSeats, seatLabel } from '../../common/utils/seat-label.util';
@@ -500,7 +500,7 @@ export class OperationsService {
     const now = new Date();
     const trip = await this.readTrip(id);
     const city = await servedCity(this.prisma, actor);
-    if (city && !(trip.origin.includes(city) || trip.destination.includes(city))) throw new ForbiddenException('هذه الرحلة خارج نطاق فرعك');
+    if (city && !tripInCity(trip, city)) throw new ForbiddenException('هذه الرحلة خارج نطاق مدينتك');
     const [riders, incidents, money, crewRows, log, trackingGraceHours, readyWindowMinutes] = await Promise.all([
       this.ridersOf([trip]).then((map) => map.get(trip.id) ?? []),
       this.incidentCounts([trip.id]),
@@ -965,7 +965,7 @@ export class OperationsService {
 
   private async assertTripInScope(actor: OpsActor, trip: Pick<OpsTripRow, 'origin' | 'destination'>) {
     const city = await servedCity(this.prisma, actor);
-    if (city && !(trip.origin.includes(city) || trip.destination.includes(city))) throw new ForbiddenException('هذه الرحلة خارج نطاق فرعك');
+    if (city && !tripInCity(trip, city)) throw new ForbiddenException('هذه الرحلة خارج نطاق مدينتك');
   }
 
   /**

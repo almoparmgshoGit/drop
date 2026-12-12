@@ -69,23 +69,23 @@ export class OfficeReportsController {
   @Get()
   @RequirePermission('reports.view')
   @ApiOperation({ summary: 'Every report from trip crews, what still needs someone first' })
-  list(@Query() query: ReportsQuery) {
-    return this.reports.list(query);
+  list(@Req() req, @Query() query: ReportsQuery) {
+    return this.reports.list(query, req.user);
   }
 
   @Get('counts')
   @RequirePermission('reports.view')
   @ApiOperation({ summary: 'How many reports wait, for the menu badge' })
-  counts() {
-    return this.reports.openCount();
+  counts(@Req() req) {
+    return this.reports.openCount(req.user);
   }
 
   // Before ':id', so the path is not read as a report id.
   @Get('sos/active')
   @RequirePermission('reports.view')
   @ApiOperation({ summary: 'Open SOS calls, split by acknowledged or not, for the dashboard alarm' })
-  activeSos() {
-    return this.reports.activeSos();
+  activeSos(@Req() req) {
+    return this.reports.activeSos(req.user);
   }
 
   @Get('attachments/:id')
@@ -98,14 +98,16 @@ export class OfficeReportsController {
   @Get(':id')
   @RequirePermission('reports.view')
   @ApiOperation({ summary: 'A report with the reporter, the trip, its crew, position and latest updates' })
-  details(@Param('id') id: string) {
+  async details(@Req() req, @Param('id') id: string) {
+    await this.reports.assertInScope(req.user, id);
     return this.reports.detailsForOffice(id);
   }
 
   @Post(':id/updates')
   @RequirePermission('reports.manage')
   @ApiOperation({ summary: 'Change the state of a report or reply to the crew' })
-  addUpdate(@Req() req, @Param('id') id: string, @Body() dto: OfficeReportUpdateDto) {
+  async addUpdate(@Req() req, @Param('id') id: string, @Body() dto: OfficeReportUpdateDto) {
+    await this.reports.assertInScope(req.user, id);
     return this.reports.addOfficeUpdate(req.user, id, dto);
   }
 
@@ -113,7 +115,8 @@ export class OfficeReportsController {
   @Post(':id/acknowledge')
   @RequirePermission('reports.view')
   @ApiOperation({ summary: 'Acknowledge receiving a report (an SOS): stops the alarm and the escalation, and tells the crew who took it' })
-  acknowledge(@Req() req, @Param('id') id: string) {
+  async acknowledge(@Req() req, @Param('id') id: string) {
+    await this.reports.assertInScope(req.user, id);
     return this.reports.acknowledge(req.user, id);
   }
 }

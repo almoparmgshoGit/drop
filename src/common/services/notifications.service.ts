@@ -255,10 +255,10 @@ export class NotificationsService {
     const staff = await db.user.findMany({
       where: {
         // Admins hold every permission without it being listed on a rank.
-        OR: [{ role: 'ADMIN' }, { role: { not: 'PASSENGER' }, OR: [{ rank: { permissions: { hasSome: permissions } } }, { extraPermissions: { hasSome: permissions } }] }],
+        OR: [{ role: 'ADMIN' }, { role: { not: 'PASSENGER' }, OR: [{ rank: { permissions: { hasSome: permissions } } }, { rank: { job: { permissions: { hasSome: permissions } } } }, { extraPermissions: { hasSome: permissions } }] }],
         NOT: [...(exceptUserId ? [{ id: exceptUserId }] : []), { driverProfile: { is: { isActive: false } } }],
       },
-      select: { id: true, name: true, role: true, extraPermissions: true, revokedPermissions: true, rank: { select: { permissions: true } } },
+      select: { id: true, name: true, role: true, extraPermissions: true, revokedPermissions: true, rank: { select: { permissions: true, canSupervise: true, canDrive: true, job: { select: { permissions: true } } } } },
     });
     return staff.filter((user) => permissions.some((permission) => permissionsOf(user).includes(permission))).map(({ id, name }) => ({ id, name }));
   }

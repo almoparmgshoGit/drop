@@ -1,6 +1,6 @@
 import { Controller, Get, Injectable, Module, Query, Req } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
-import { cityTripWhere } from '../../common/utils/branch-city.util';
+import { cityTripWhere, loadCityScope } from '../../common/utils/branch-city.util';
 import { BOOKING_TYPE_LABELS } from '../../common/booking-type-labels';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
@@ -82,10 +82,13 @@ class DashboardService {
    */
   async scope(actor: DashboardActor): Promise<DashboardScope> {
     if (actor.permissions?.includes('bookings.all_branches')) return { all: true, bookings: {}, trips: {}, sql: Prisma.sql`TRUE` };
-    const me = await this.prisma.user.findUnique({ where: { id: actor.userId }, select: { branchId: true, branch: { select: { city: true } } } });
-    if (!me?.branchId) return { all: false, bookings: { id: { in: [] } }, trips: { id: { in: [] } }, sql: Prisma.sql`FALSE` };
-    const city = me.branch?.city?.trim();
-    if (!city) {
+    const mine = await loadCityScope(this.prisma, actor.userId);
+    // «كل المدن» on the employee's account: the whole company's operations.
+    if (mine.all) return { all: true, bookings: {}, trips: {}, sql: Prisma.sql`TRUE` };
+    const me = { branchId: mine.branchId };
+    if (!me.branchId) return { all: false, bookings: { id: { in: [] } }, trips: { id: { in: [] } }, sql: Prisma.sql`FALSE` };
+    const cities = mine.cities;
+    if (!cities.length) {
       return {
         all: false,
         bookings: { branchId: me.branchId },
@@ -93,12 +96,12 @@ class DashboardService {
         sql: Prisma.sql`b."branchId" = ${me.branchId}`,
       };
     }
-    const like = `%${city}%`;
+    const likes = cities.flatMap((city) => [Prisma.sql`t.origin ILIKE ${`%${city}%`}`, Prisma.sql`t.destination ILIKE ${`%${city}%`}`]);
     return {
       all: false,
-      bookings: { AND: [{ OR: [{ branchId: me.branchId }, { trip: cityTripWhere(city) }] }] },
-      trips: cityTripWhere(city),
-      sql: Prisma.sql`(b."branchId" = ${me.branchId} OR t.origin ILIKE ${like} OR t.destination ILIKE ${like})`,
+      bookings: { AND: [{ OR: [{ branchId: me.branchId }, { trip: cityTripWhere(cities) }] }] },
+      trips: cityTripWhere(cities),
+      sql: Prisma.sql`(b."branchId" = ${me.branchId} OR ${Prisma.join(likes, ' OR ')})`,
     };
   }
 

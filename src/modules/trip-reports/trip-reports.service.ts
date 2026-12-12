@@ -6,6 +6,7 @@ import { RealtimeService } from '../../common/services/realtime.service';
 import { CREW_WINDOW_SELECT, crewWindow } from '../../common/utils/crew-window.util';
 import { cleanFileName } from '../cash/cash.service';
 import { CreateReportDto, CrewReportUpdateDto, OfficeReportUpdateDto, ReportsQuery } from './trip-reports.dto';
+import { cityTripWhere, servedCity } from '../../common/utils/branch-city.util';
 
 export interface ReportActor {
   userId: string;
@@ -228,9 +229,23 @@ export class TripReportsService {
 
   // ---------------------------------------------------------------- the office
 
-  async list(query: ReportsQuery) {
+  /** «نطاق المدن»: the office sees the reports of its cities' trips only. */
+  private async cityScope(actor?: { userId: string }): Promise<Prisma.TripReportWhereInput> {
+    const cities = actor?.userId ? await servedCity(this.prisma, actor) : null;
+    return cities ? { trip: cityTripWhere(cities) } : {};
+  }
+
+  /** A report of a trip outside the employee's cities reads as missing. */
+  async assertInScope(actor: { userId: string } | undefined, reportId: string) {
+    const scope = await this.cityScope(actor);
+    if (!scope.trip) return;
+    if (!(await this.prisma.tripReport.count({ where: { id: reportId, ...scope } }))) throw new NotFoundException('البلاغ غير موجود');
+  }
+
+  async list(query: ReportsQuery, actor?: { userId: string }) {
     const page = query.page ?? 1;
     const where: Prisma.TripReportWhereInput = {
+      ...(await this.cityScope(actor)),
       ...(query.status && { status: query.status }),
       ...(query.category && { category: query.category }),
     };
@@ -418,9 +433,9 @@ export class TripReportsService {
   }
 
   /** Every SOS still open, for the dashboard's alarm and banner, split by whether someone acknowledged it. */
-  async activeSos() {
+  async activeSos(actor?: { userId: string }) {
     const rows = await this.prisma.tripReport.findMany({
-      where: { category: 'SOS', status: { not: 'RESOLVED' } },
+      where: { category: 'SOS', status: { not: 'RESOLVED' }, ...(await this.cityScope(actor)) },
       orderBy: { createdAt: 'desc' },
       take: 50,
       select: {
@@ -447,11 +462,12 @@ export class TripReportsService {
     return file;
   }
 
-  async openCount() {
+  async openCount(actor?: { userId: string }) {
+    const scope = await this.cityScope(actor);
     const [open, sos, unacknowledgedSos] = await Promise.all([
-      this.prisma.tripReport.count({ where: { status: 'OPEN' } }),
-      this.prisma.tripReport.count({ where: { category: 'SOS', status: { not: 'RESOLVED' } } }),
-      this.prisma.tripReport.count({ where: { category: 'SOS', status: { not: 'RESOLVED' }, acknowledgedAt: null } }),
+      this.prisma.tripReport.count({ where: { status: 'OPEN', ...scope } }),
+      this.prisma.tripReport.count({ where: { category: 'SOS', status: { not: 'RESOLVED' }, ...scope } }),
+      this.prisma.tripReport.count({ where: { category: 'SOS', status: { not: 'RESOLVED' }, acknowledgedAt: null, ...scope } }),
     ]);
     return { open, sos, unacknowledgedSos };
   }

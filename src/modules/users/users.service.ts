@@ -1,5 +1,6 @@
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
-import { Gender, IdType, Prisma } from '@prisma/client';
+import { CityScope, Gender, IdType, Prisma } from '@prisma/client';
+import { loadCityScope } from '../../common/utils/branch-city.util';
 import * as argon2 from 'argon2';
 import { AppSettingsService } from '../../common/services/app-settings.service';
 import { startOfRiyadhDay } from '../../common/utils/time.util';
@@ -490,7 +491,7 @@ export class UsersService implements OnModuleInit, OnModuleDestroy {
     const [items, total] = await Promise.all([
       this.prisma.user.findMany({
         where,
-        select: { id: true, phone: true, email: true, name: true, role: true, blockedAt: true, branchId: true, branch: { select: { id: true, name: true } }, extraPermissions: true, revokedPermissions: true, rank: { select: { id: true, name: true, permissions: true, job: { select: { id: true, name: true } } } }, createdAt: true },
+        select: { id: true, phone: true, email: true, name: true, role: true, blockedAt: true, branchId: true, branch: { select: { id: true, name: true } }, extraPermissions: true, revokedPermissions: true, rank: { select: { id: true, name: true, permissions: true, canSupervise: true, canDrive: true, job: { select: { id: true, name: true, permissions: true } } } }, createdAt: true },
         orderBy: { createdAt: 'desc' },
         skip: (page - 1) * limit,
         take: limit,
@@ -507,7 +508,12 @@ export class UsersService implements OnModuleInit, OnModuleDestroy {
     // An employee marked as a supervisor or a driver on their account gets the crew app with it, whatever their rank.
     const crewRank = (tripRole: 'DRIVER' | 'SUPERVISOR') => ({
       role: { not: 'PASSENGER' as const },
-      OR: [{ rank: { job: { tripRole }, permissions: { has: 'crew.trips' } } }, tripRole === 'DRIVER' ? { canDrive: true } : { canSupervise: true }],
+      OR: [
+        { rank: { job: { tripRole }, permissions: { has: 'crew.trips' } } },
+        { rank: { job: { tripRole, permissions: { has: 'crew.trips' } } } },
+        tripRole === 'DRIVER' ? { rank: { canDrive: true } } : { rank: { canSupervise: true } },
+        tripRole === 'DRIVER' ? { canDrive: true } : { canSupervise: true },
+      ],
     });
     // Blocked, suspended and departed staff cannot be given a trip, so they are not offered.
     const working = { blockedAt: null, NOT: { employeeProfile: { is: { status: { in: ['TERMINATED', 'SUSPENDED'] as ('TERMINATED' | 'SUSPENDED')[] } } } } };
@@ -611,6 +617,8 @@ export class UsersService implements OnModuleInit, OnModuleDestroy {
         lastLoginAt: true,
         mergedIntoId: true,
         mergedAt: true,
+        cityScope: true,
+        scopeCities: true,
         conversation: { select: { id: true } },
         bookings: {
           // Field by field: a ticket's signed token boards whoever holds it, and costs are not a support employee's concern.
@@ -644,7 +652,7 @@ export class UsersService implements OnModuleInit, OnModuleDestroy {
   }
 
   private async assignableRank(actor: UserActor, rankId: string) {
-    const rank = await this.prisma.rank.findUnique({ where: { id: rankId } });
+    const rank = await this.prisma.rank.findUnique({ where: { id: rankId }, include: { job: { select: { permissions: true } } } });
     if (!rank) throw new BadRequestException('الرتبة غير موجودة');
     this.assertWithinOwnAccess(actor, permissionsOf({ role: rank.role, rank }));
     return rank;
@@ -653,7 +661,7 @@ export class UsersService implements OnModuleInit, OnModuleDestroy {
   /** A rank plus what was added or removed for this one employee. Nobody can give more than they hold or change their own. */
   async updateAccess(actor: UserActor, userId: string, data: { rankId?: string; extraPermissions: string[]; revokedPermissions: string[] }) {
     if (actor.userId === userId) throw new BadRequestException('لا يمكنك تعديل صلاحيات حسابك بنفسك');
-    const target = await this.prisma.user.findUnique({ where: { id: userId }, include: { rank: true } });
+    const target = await this.prisma.user.findUnique({ where: { id: userId }, include: { rank: { include: { job: { select: { permissions: true } } } } } });
     if (!target || target.role === 'PASSENGER') throw new NotFoundException('الموظف غير موجود');
     if (target.role === 'ADMIN') throw new BadRequestException('المدير العام يملك كل الصلاحيات');
     this.assertWithinOwnAccess(actor, permissionsOf(target));
@@ -662,8 +670,8 @@ export class UsersService implements OnModuleInit, OnModuleDestroy {
     if (rank?.role === 'ADMIN') throw new BadRequestException('رتبة المدير العام لا تُسند من هنا');
     this.assertWithinOwnAccess(actor, data.extraPermissions);
 
-    // Saving only what differs from the rank, so a later edit of the rank still reaches this employee.
-    const fromRank = rank?.permissions ?? [];
+    // Saving only what differs from the rank and its job, so a later edit of either still reaches this employee.
+    const fromRank = [...(rank?.job?.permissions ?? []), ...(rank?.permissions ?? [])];
     const extraPermissions = data.extraPermissions.filter((permission) => !fromRank.includes(permission));
     const revokedPermissions = data.revokedPermissions.filter((permission) => fromRank.includes(permission));
     const rankChanges = rank?.id !== target.rankId;
@@ -671,7 +679,7 @@ export class UsersService implements OnModuleInit, OnModuleDestroy {
     const updated = await this.prisma.user.update({
       where: { id: userId },
       data: { extraPermissions, revokedPermissions, ...(rankChanges && rank && { rankId: rank.id, role: rank.role }) },
-      select: { id: true, name: true, extraPermissions: true, revokedPermissions: true, rank: { select: { id: true, name: true, permissions: true } } },
+      select: { id: true, name: true, extraPermissions: true, revokedPermissions: true, rank: { select: { id: true, name: true, permissions: true, canSupervise: true, canDrive: true, job: { select: { permissions: true } } } } },
     });
     if (rankChanges) await this.prisma.refreshToken.updateMany({ where: { userId }, data: { revoked: true } });
     return updated;
@@ -683,28 +691,50 @@ export class UsersService implements OnModuleInit, OnModuleDestroy {
    * is on an upcoming trip in that role, unless their rank's job already makes them one.
    */
   async updateCrewRoles(actor: UserActor, userId: string, data: { canSupervise?: boolean; canDrive?: boolean }) {
-    const target = await this.prisma.user.findUnique({ where: { id: userId }, include: { rank: { include: { job: { select: { tripRole: true } } } } } });
+    const target = await this.prisma.user.findUnique({ where: { id: userId }, include: { rank: { include: { job: { select: { tripRole: true, permissions: true } } } } } });
     if (!target || target.role === 'PASSENGER') throw new NotFoundException('الموظف غير موجود');
     const next = { canSupervise: data.canSupervise ?? target.canSupervise, canDrive: data.canDrive ?? target.canDrive };
     // Nobody hands out access beyond their own, the crew app's included.
     this.assertWithinOwnAccess(actor, permissionsOf({ ...target, ...next }));
 
-    const jobRole = target.rank?.job.tripRole;
+    // A role the rank or its job already gives stays when the account's own mark is taken away.
+    const rankSupervises = !!target.rank?.canSupervise || target.rank?.job.tripRole === 'SUPERVISOR';
+    const rankDrives = !!target.rank?.canDrive || target.rank?.job.tripRole === 'DRIVER';
     const upcoming = { tripStatus: { in: ['DRAFT', 'PUBLISHED'] as ('DRAFT' | 'PUBLISHED')[] }, arrivalTime: { gte: new Date() } };
-    if (target.canSupervise && !next.canSupervise && jobRole !== 'SUPERVISOR') {
+    if (target.canSupervise && !next.canSupervise && !rankSupervises) {
       const open = await this.prisma.tripSupervisor.findFirst({ where: { userId, trip: upcoming }, select: { trip: { select: { tripCode: true } } } });
       if (open) throw new ConflictException(`الموظف مشرف على الرحلة ${open.trip.tripCode}، غيّر إسنادها أولًا`);
     }
-    if (target.canDrive && !next.canDrive && jobRole !== 'DRIVER') {
+    if (target.canDrive && !next.canDrive && !rankDrives) {
       const open = await this.prisma.tripDriver.findFirst({ where: { userId, trip: upcoming }, select: { trip: { select: { tripCode: true } } } });
       if (open) throw new ConflictException(`الموظف سائق في الرحلة ${open.trip.tripCode}، غيّر إسنادها أولًا`);
     }
 
     return this.prisma.$transaction(async (tx) => {
       // Someone who stops driving no longer holds a bus, unless their job is driving.
-      if (target.canDrive && !next.canDrive && jobRole !== 'DRIVER') await tx.bus.updateMany({ where: { fixedDriverId: userId }, data: { fixedDriverId: null } });
+      if (target.canDrive && !next.canDrive && !rankDrives) await tx.bus.updateMany({ where: { fixedDriverId: userId }, data: { fixedDriverId: null } });
       return tx.user.update({ where: { id: userId }, data: next, select: { id: true, name: true, canSupervise: true, canDrive: true } });
     });
+  }
+
+  /**
+   * «نطاق المدن»: whose trips, operations and trip accounts the employee sees. Nobody grants a city outside their own
+   * scope, and only someone who sees every city can grant every city.
+   */
+  async updateCityScope(actor: UserActor, userId: string, data: { cityScope: CityScope; scopeCities?: string[] }) {
+    const target = await this.prisma.user.findUnique({ where: { id: userId }, select: { id: true, role: true } });
+    if (!target || target.role === 'PASSENGER') throw new NotFoundException('الموظف غير موجود');
+    if (target.role === 'ADMIN') throw new BadRequestException('المدير العام يرى كل المدن دائمًا');
+    const cities = data.cityScope === 'CITIES' ? [...new Set((data.scopeCities ?? []).map((city) => city.trim()).filter(Boolean))] : [];
+    if (data.cityScope === 'CITIES' && cities.length === 0) throw new BadRequestException('اختر مدينة واحدة على الأقل');
+    const mine = await loadCityScope(this.prisma, actor.userId);
+    if (!mine.all) {
+      if (data.cityScope === 'ALL') throw new ForbiddenException('لا يمنح «كل المدن» إلا من يرى كل المدن');
+      const own = mine.cities.map((city) => city.toLowerCase());
+      const outside = cities.filter((city) => !own.includes(city.toLowerCase()));
+      if (outside.length) throw new ForbiddenException(`هذه المدن خارج نطاقك: ${outside.join('، ')}`);
+    }
+    return this.prisma.user.update({ where: { id: userId }, data: { cityScope: data.cityScope, scopeCities: cities }, select: { id: true, name: true, cityScope: true, scopeCities: true } });
   }
 
   /** Working employees not yet able to take this role, to add them from the supervisors or drivers page. */

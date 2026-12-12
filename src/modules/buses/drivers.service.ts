@@ -47,7 +47,7 @@ export class DriversService {
         phone: true,
         canDrive: true,
         canSupervise: true,
-        rank: { select: { name: true, job: { select: { tripRole: true } } } },
+        rank: { select: { name: true, canSupervise: true, job: { select: { tripRole: true } } } },
         driverProfile: true,
         gender: true,
         birthDate: true,
@@ -63,7 +63,7 @@ export class DriversService {
       ...driver,
       // Marked from their account rather than by their rank's job; such a person can be taken off the list again.
       addedAsDriver: canDrive && rank?.job.tripRole !== 'DRIVER',
-      alsoSupervises: canSupervise || rank?.job.tripRole === 'SUPERVISOR',
+      alsoSupervises: canSupervise || !!rank?.canSupervise || rank?.job.tripRole === 'SUPERVISOR',
       fixedBus,
       fixedBusId: fixedBus?.id ?? null,
       rankName: rank?.name ?? null,
@@ -84,7 +84,8 @@ export class DriversService {
 
   async create(actor: DriverActor, dto: CreateDriverDto) {
     const rank = await this.prisma.rank.findFirst({
-      where: { job: { tripRole: 'DRIVER' }, permissions: { has: 'crew.trips' } },
+      where: { job: { tripRole: 'DRIVER' }, OR: [{ permissions: { has: 'crew.trips' } }, { job: { permissions: { has: 'crew.trips' } } }] },
+      include: { job: { select: { permissions: true } } },
       orderBy: { createdAt: 'asc' },
     });
     if (!rank) throw new ConflictException('أضف رتبة لوظيفة السائق من صفحة الوظائف والرتب أولًا');

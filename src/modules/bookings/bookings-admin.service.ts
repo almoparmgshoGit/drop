@@ -18,7 +18,7 @@ import { CustomerLookup, parseCustomerLookup } from '../../common/utils/identity
 import { CustomerLookupService, LOOKUP_RESULT_LIMIT } from '../../common/services/customer-lookup.service';
 import { signTicketToken } from '../../common/utils/ticket-token.util';
 import { AdminBookingsQuery, BoardingOverrideDto, ChangeBoardingPointDto, ChangeSeatDto, QUICK_SEARCH_FIELDS, QuickSearchField, UpdatePassengerDto } from './bookings.dto';
-import { cityTripWhere, tripInCity } from '../../common/utils/branch-city.util';
+import { cityBookingsWhere, loadCityScope, tripInCity } from '../../common/utils/branch-city.util';
 import { riyadhDayRange, startOfRiyadhMonth } from '../../common/utils/time.util';
 import { compareSeats, NO_SEAT_LABEL, seatLabel } from '../../common/utils/seat-label.util';
 import { assertIdsFreeOnTrips } from '../../common/utils/passenger-ids.util';
@@ -124,13 +124,12 @@ export class BookingsAdminService {
   /** A branch with a city also serves its city's trips: their bookings from the app and other branches show there too. */
   private async branchScope(actor: BookingsActor, requested?: string): Promise<Prisma.BookingWhereInput> {
     if (actor.permissions.includes('bookings.all_branches')) return requested ? { branchId: requested } : {};
-    const me = await this.prisma.user.findUnique({ where: { id: actor.userId }, select: { branchId: true, branch: { select: { city: true } } } });
-    if (!me?.branchId || (requested && requested !== me.branchId)) throw new ForbiddenException('لا يمكنك عرض حجوزات خارج فرعك');
-    const city = me.branch?.city?.trim();
+    const scope = await loadCityScope(this.prisma, actor.userId);
+    if (!scope.branchId || (requested && requested !== scope.branchId)) throw new ForbiddenException('لا يمكنك عرض حجوزات خارج فرعك');
     // Under AND, so it never replaces an OR the search itself builds.
     // A marketer's own booking belongs to no branch, so every branch sees it (to collect it and serve the customer).
     const marketers: Prisma.BookingWhereInput = { branchId: null, marketerId: { not: null } };
-    return { AND: [{ OR: [{ branchId: me.branchId }, marketers, ...(city ? [{ trip: cityTripWhere(city) }] : [])] }] };
+    return { AND: [{ OR: [{ branchId: scope.branchId }, marketers, ...cityBookingsWhere(scope)] }] };
   }
 
   /** The branch limit for «المسندة لي»'s summary counts; without a branch, just the bookings assigned to the actor. */
@@ -161,15 +160,14 @@ export class BookingsAdminService {
   /** A booking of another branch reads as missing or refused the same way everywhere on these routes. */
   async assertVisible(actor: BookingsActor, bookingId: string) {
     if (actor.permissions.includes('bookings.all_branches')) return;
-    const [booking, me] = await Promise.all([
+    const [booking, scope] = await Promise.all([
       this.prisma.booking.findUnique({ where: { id: bookingId }, select: { branchId: true, marketerId: true, trip: { select: { origin: true, destination: true, departureAreas: { select: { city: true } }, destinationStops: { select: { city: true } } } } } }),
-      this.prisma.user.findUnique({ where: { id: actor.userId }, select: { branchId: true, branch: { select: { city: true } } } }),
+      loadCityScope(this.prisma, actor.userId),
     ]);
     if (!booking) throw new NotFoundException('Booking not found');
-    const city = me?.branch?.city?.trim();
-    const inMyCity = !!city && tripInCity(booking.trip, city);
+    const inMyCity = scope.all || (scope.cities.length > 0 && tripInCity(booking.trip, scope.cities));
     const marketersOwn = !booking.branchId && !!booking.marketerId;
-    if (!me?.branchId || (booking.branchId !== me.branchId && !inMyCity && !marketersOwn)) throw new ForbiddenException('هذا الحجز خارج نطاق فرعك');
+    if (!scope.branchId || (booking.branchId !== scope.branchId && !inMyCity && !marketersOwn)) throw new ForbiddenException('هذا الحجز خارج نطاق فرعك');
   }
 
   private buildWhere(query: AdminBookingsQuery, actorId?: string): Prisma.BookingWhereInput {

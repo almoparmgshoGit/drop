@@ -15,16 +15,16 @@ export class TripAccountsController {
   @Get()
   @RequirePermission('trip_accounts.view')
   @ApiOperation({ summary: 'Revenue, costs and net of each trip in a period' })
-  list(@Query() query: TripAccountsQuery) {
-    return this.accounts.list(query);
+  list(@Req() req, @Query() query: TripAccountsQuery) {
+    return this.accounts.list(query, req.user);
   }
 
   // Before ':id', or Nest would read "current-profits" as a trip id.
   @Get('current-profits')
   @RequirePermission('trip_accounts.view')
   @ApiOperation({ summary: "Each live or finished trip's money actually paid so far, its costs, and the profit on that paid money" })
-  currentProfits() {
-    return this.accounts.currentProfits();
+  currentProfits(@Req() req) {
+    return this.accounts.currentProfits(req.user);
   }
 
   @Get('categories')

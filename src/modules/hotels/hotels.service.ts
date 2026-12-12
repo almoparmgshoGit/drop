@@ -18,7 +18,7 @@ import { NATIONALITIES } from '../../common/profile-options';
 import { riyadhDaysRange } from '../../common/utils/time.util';
 import { PROFILE_ACCOUNT_SELECT, PROFILE_PASSENGER_SELECT, passengerProfiles } from '../../common/utils/passenger-profile.util';
 import { compareSeats } from '../../common/utils/seat-label.util';
-import { cityTripWhere } from '../../common/utils/branch-city.util';
+import { cityBookingsWhere, loadCityScope } from '../../common/utils/branch-city.util';
 import {
   AssignBookingRoomDto,
   AssignRoomDto,
@@ -1663,10 +1663,9 @@ export class HotelsService {
     // As in the bookings list: without bookings.all_branches an employee sees their branch's bookings (and their branch city's trips).
     let scope: Prisma.BookingWhereInput = {};
     if (!actor.permissions.includes('bookings.all_branches')) {
-      const me = await this.prisma.user.findUnique({ where: { id: actor.userId }, select: { branchId: true, branch: { select: { city: true } } } });
-      if (!me?.branchId) return [];
-      const city = me.branch?.city?.trim();
-      scope = city ? { AND: [{ OR: [{ branchId: me.branchId }, { trip: cityTripWhere(city) }] }] } : { branchId: me.branchId };
+      const mine = await loadCityScope(this.prisma, actor.userId);
+      if (!mine.branchId) return [];
+      scope = { AND: [{ OR: [{ branchId: mine.branchId }, ...cityBookingsWhere(mine)] }] };
     }
     const rows = await this.prisma.booking.findMany({
       where: {

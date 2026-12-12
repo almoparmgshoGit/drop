@@ -158,7 +158,7 @@ class NotificationsCenterService {
   async sendableSections(sender: Sender) {
     const staff = await this.prisma.user.findMany({
       where: { role: { not: 'PASSENGER' }, id: { not: sender.userId }, NOT: { driverProfile: { is: { isActive: false } } } },
-      select: { id: true, name: true, role: true, extraPermissions: true, revokedPermissions: true, rank: { select: { name: true, permissions: true } } },
+      select: { id: true, name: true, role: true, extraPermissions: true, revokedPermissions: true, rank: { select: { name: true, permissions: true, canSupervise: true, canDrive: true, job: { select: { permissions: true } } } } },
       orderBy: { name: 'asc' },
     });
     const withPermissions = staff.map((user) => ({ user, held: permissionsOf(user) }));

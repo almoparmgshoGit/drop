@@ -24,7 +24,7 @@ const EMPLOYEE_SELECT = {
   extraPermissions: true,
   revokedPermissions: true,
   createdAt: true,
-  rank: { select: { id: true, name: true, permissions: true, job: { select: { id: true, name: true } } } },
+  rank: { select: { id: true, name: true, permissions: true, canSupervise: true, canDrive: true, job: { select: { id: true, name: true, permissions: true } } } },
 } satisfies Prisma.UserSelect;
 
 type EmployeeRow = Prisma.UserGetPayload<{ select: typeof EMPLOYEE_SELECT }>;

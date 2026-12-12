@@ -81,7 +81,7 @@ export const cleanFileName = (name: string) => {
 
 /** A cashier's box is for whoever registers bookings at the branch. */
 const CASHIER_PERMISSION = 'bookings.create';
-const HOLDER_FIELDS = { id: true, name: true, role: true, extraPermissions: true, revokedPermissions: true, canSupervise: true, canDrive: true, rank: { select: { permissions: true } } } satisfies Prisma.UserSelect;
+const HOLDER_FIELDS = { id: true, name: true, role: true, extraPermissions: true, revokedPermissions: true, canSupervise: true, canDrive: true, rank: { select: { permissions: true, canSupervise: true, canDrive: true, job: { select: { permissions: true } } } } } satisfies Prisma.UserSelect;
 
 type Balance = Awaited<ReturnType<CashService['balanceOf']>>;
 const linesOf = (balance: Balance) => ({

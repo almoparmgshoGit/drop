@@ -18,6 +18,8 @@ import { formatRiyadhTime } from '../../common/utils/time.util';
 import { boardingOfBookings } from '../../common/utils/ticket-boarding.util';
 import { tripDayWindow } from '../../common/utils/trip-day.util';
 import { clockMinutes, markPassedLegs, minutesAfterDeparture, orderRouteLegs } from '../../common/utils/trip-route.util';
+import { Prisma } from '@prisma/client';
+import { cityTripWhere, servedCity } from '../../common/utils/branch-city.util';
 
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
@@ -240,22 +242,25 @@ class TrackingService {
    * sending its position. Bounded by the same window the crew may broadcast in, so a trip nobody closed does not
    * stay on the map for days. The map follows later positions over the staff tracking room.
    */
-  async live() {
+  async live(actor?: { userId: string }) {
     const now = Date.now();
+    // «نطاق المدن»: the map shows the employee's cities' trips only.
+    const cities = actor?.userId ? await servedCity(this.prisma, actor) : null;
+    const inCity: Prisma.TripWhereInput = cities ? { AND: [cityTripWhere(cities)] } : {};
     const settings = await this.appSettings.numbers('panelTrackingOpensBeforeHours', 'panelTrackingClosesAfterHours', 'supervisorAppCheckBeforeMinutes', 'gpsDeviceStaleMinutes');
     // The panel's own window: how long before departure a trip joins this map and how long after arrival it stays.
     const limits = { ...settings, trackingOpensBeforeHours: settings.panelTrackingOpensBeforeHours, trackingClosesAfterHours: settings.panelTrackingClosesAfterHours };
     const today = riyadhDay(now);
     const [trips, waiting, arrived, unsupervised, crewAlerts] = await Promise.all([
-      this.liveTrips(now, limits),
+      this.liveTrips(now, limits, inCity),
       // Published for today and not yet moving, the earliest first: the next ones the office has to watch go out.
       this.prisma.trip.findMany({
-        where: { tripStatus: 'PUBLISHED', liveStatus: 'NOT_STARTED', location: { is: null }, departureTime: { gte: today.start, lt: today.end } },
+        where: { tripStatus: 'PUBLISHED', liveStatus: 'NOT_STARTED', location: { is: null }, departureTime: { gte: today.start, lt: today.end }, ...inCity },
         orderBy: { departureTime: 'asc' },
         select: { id: true, tripCode: true, departureTime: true },
       }),
       this.prisma.trip.findMany({
-        where: { liveStatus: 'ARRIVED', liveStatusAt: { gte: today.start, lt: today.end } },
+        where: { liveStatus: 'ARRIVED', liveStatusAt: { gte: today.start, lt: today.end }, ...inCity },
         orderBy: { liveStatusAt: 'desc' },
         select: { id: true, tripCode: true, liveStatusAt: true },
       }),
@@ -265,6 +270,7 @@ class TrackingService {
           liveStatus: { not: 'ARRIVED' },
           departureTime: { gte: new Date(now - limits.trackingClosesAfterHours * HOUR_MS), lte: new Date(now + SUPERVISOR_ALERT_HOURS * HOUR_MS) },
           supervisors: { none: {} },
+          ...inCity,
         },
         orderBy: { departureTime: 'asc' },
         take: MAX_ALERTS,
@@ -272,7 +278,7 @@ class TrackingService {
       }),
       // Raised by the crew watchdog and still standing: a supervisor who has not opened the app, a bus gone silent.
       this.prisma.tripCrewAlert.findMany({
-        where: { resolvedAt: null, createdAt: { gte: new Date(now - DAY_MS) } },
+        where: { resolvedAt: null, createdAt: { gte: new Date(now - DAY_MS) }, ...(cities && { trip: cityTripWhere(cities) }) },
         orderBy: { createdAt: 'desc' },
         take: MAX_ALERTS,
         select: {
@@ -345,9 +351,10 @@ class TrackingService {
     };
   }
 
-  private async liveTrips(now: number, limits: { trackingOpensBeforeHours: number; trackingClosesAfterHours: number; supervisorAppCheckBeforeMinutes: number; gpsDeviceStaleMinutes: number }) {
+  private async liveTrips(now: number, limits: { trackingOpensBeforeHours: number; trackingClosesAfterHours: number; supervisorAppCheckBeforeMinutes: number; gpsDeviceStaleMinutes: number }, inCity: Prisma.TripWhereInput = {}) {
     const trips = await this.prisma.trip.findMany({
       where: {
+        ...inCity,
         tripStatus: 'PUBLISHED',
         liveStatus: { not: 'ARRIVED' },
         departureTime: { lte: new Date(now + limits.trackingOpensBeforeHours * HOUR_MS) },
@@ -645,8 +652,8 @@ class TrackingController {
   @Get('live')
   @RequirePermission('trips.view', 'trips.manage')
   @ApiOperation({ summary: 'Trips out now with their last bus position, for the operations map' })
-  live() {
-    return this.tracking.live();
+  live(@Req() req) {
+    return this.tracking.live(req.user);
   }
 
   @Get('bookings/:bookingId')
