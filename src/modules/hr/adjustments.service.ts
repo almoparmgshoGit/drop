@@ -75,6 +75,7 @@ export class AdjustmentsService {
     this.core.assertNotSelf(actor, input.userId, 'تسجيل إضافة أو خصم على راتبك');
     await this.core.activeEmployee(actor, input.userId);
     if (input.category === 'PENALTY') throw new BadRequestException('خصومات الجزاءات تُسجَّل من صفحة الجزاءات');
+    if (input.category === 'UNCOLLECTED_BOOKING') throw new BadRequestException('خصم المبالغ غير المحصّلة يُسجَّل من صفحة «غير محصّل بعد الرحلة»');
     const month = input.month ? parseMonth(input.month) : currentMonth();
     if (month < currentMonth()) throw new BadRequestException('لا تُسجَّل إضافة أو خصم على شهر مضى');
     if (input.category === 'ABSENCE') {
@@ -135,10 +136,48 @@ export class AdjustmentsService {
     await this.core.markStaleFrom(month, tx);
   }
 
+  /**
+   * «غير محصّل بعد الرحلة»: the part of a finished booking's balance a manager charged to an employee, as a deduction on
+   * the first payroll not approved yet (as a penalty is), in the decision's own transaction. Not capped like a penalty:
+   * the payroll's own monthly limits still apply when it is worked out. Returns the adjustment's id.
+   */
+  async fromUncollectedBooking(tx: Tx, input: { userId: string; amount: number; reason: string; details: string }, createdBy: { userId: string; name?: string | null }) {
+    let month = currentMonth();
+    while (await tx.payrollRun.findFirst({ where: { month, status: { not: 'DRAFT' } }, select: { id: true } })) month = nextMonth(month);
+    const row = await tx.payrollAdjustment.create({
+      data: { userId: input.userId, kind: 'DEDUCTION', category: 'UNCOLLECTED_BOOKING', amount: input.amount, month, reason: input.reason, createdById: createdBy.userId, createdByName: createdBy.name ?? null },
+      select: { id: true, month: true },
+    });
+    await this.core.markStaleFrom(month, tx);
+    await this.notifications.toUser(tx, 'SALARY_ADJUSTMENT_ADDED', input.userId, {
+      adjustmentLabel: ADJUSTMENT_LABELS.UNCOLLECTED_BOOKING,
+      adjustmentDetails: `${formatRiyals(halalas(input.amount))} على راتب شهر ${month}. ${input.details}`,
+    });
+    return row;
+  }
+
+  /**
+   * Drops the deduction of a cancelled «غير محصّل» decision, in its transaction. Refused once an approved payroll took any
+   * of it (it is on a payslip then). Returns false when it had already been dropped.
+   */
+  async cancelUncollected(tx: Tx, id: string, cancelledBy: { name?: string | null }, reason: string) {
+    const row = await tx.payrollAdjustment.findUnique({ where: { id }, select: ADJUSTMENT_SELECT });
+    if (!row || row.status === 'CANCELLED') return false;
+    if (row.status !== 'PENDING' || adjustmentProgress(row).applied > 0) throw new ConflictException('طُبّق الخصم على مسيّر رواتب معتمد، فلا يُلغى القرار');
+    const { count } = await tx.payrollAdjustment.updateMany({
+      where: { id, status: 'PENDING' },
+      data: { status: 'CANCELLED', cancelledAt: new Date(), cancelledByName: cancelledBy.name ?? null, cancelReason: reason },
+    });
+    if (!count) throw new ConflictException('تغيّر الخصم للتو، حدّث الصفحة');
+    await this.core.markStaleFrom(row.month, tx);
+    return true;
+  }
+
   /** What no approved payroll has taken yet is dropped; what was taken stays on the payslips it is on. */
   async cancel(actor: HrActor, id: string, reason: string) {
     const row = await this.prisma.payrollAdjustment.findUnique({ where: { id }, select: ADJUSTMENT_SELECT });
     if (!row) throw new NotFoundException('السجل غير موجود');
+    if (row.category === 'UNCOLLECTED_BOOKING') throw new ConflictException('هذا الخصم من قرار مبلغ غير محصّل، ويُلغى بإلغاء القرار من صفحة «غير محصّل بعد الرحلة»');
     await this.core.employee(actor, row.userId);
     this.core.assertNotSelf(actor, row.userId, 'إلغاء خصم أو إضافة على راتبك');
     if (!reason?.trim()) throw new BadRequestException('اكتب سبب الإلغاء');

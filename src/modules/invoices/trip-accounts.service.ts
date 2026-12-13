@@ -3,7 +3,7 @@ import { AccountCategoryGroup, AccountParty, EntrySettlement, Prisma, TripStatus
 import { InvoiceLedgerService } from '../../common/services/invoice-ledger.service';
 import { PrismaService } from '../../common/services/prisma.service';
 import { vatInside } from '../../common/utils/invoice.util';
-import { halalas, hotelBookingCost, hotelCostByType, netBookingFigures } from '../../common/utils/payment.util';
+import { halalas, hotelBookingCost, hotelCostByType, MONEY_COLLECTION_METHODS, netBookingFigures } from '../../common/utils/payment.util';
 import { riyadhDate, riyadhDayRange, riyadhDaysRange, riyadhMonthRange } from '../../common/utils/time.util';
 import { journeyCodeOf } from '../../common/utils/trip-code.util';
 import { legOwed } from '../../common/utils/journey-money.util';
@@ -591,7 +591,8 @@ export class TripAccountsService {
     const own = onlyBranch !== undefined;
     const [collections, online] = await Promise.all([
       this.prisma.bookingCollection.findMany({
-        where: { booking: { tripId: { in: tripIds } }, ...(own && { branchId: Array.isArray(onlyBranch) ? { in: onlyBranch } : onlyBranch }) },
+        // Money taken in only: a salary deduction («غير محصّل بعد الرحلة») was nobody's collection.
+        where: { booking: { tripId: { in: tripIds } }, method: { in: [...MONEY_COLLECTION_METHODS] }, ...(own && { branchId: Array.isArray(onlyBranch) ? { in: onlyBranch } : onlyBranch }) },
         select: {
           amount: true,
           method: true,

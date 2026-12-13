@@ -271,6 +271,9 @@ enum CollectionMethod {
   CASH
   NETWORK
   TRANSFER
+  /// «غير محصّل بعد الرحلة»: the unpaid part of a finished booking charged to an employee's salary (UncollectedDecision).
+  /// Only on BookingCollection, never chosen on a form; no drawer or bank moves for it.
+  SALARY_DEDUCTION
 }
 
 enum CashSessionStatus {
@@ -764,6 +767,7 @@ model Trip {
   custodies                  Custody[]
   /// Other income the crew recorded on the bus (extra luggage and the like), besides the tickets.
   incomes                    TripIncome[]
+  uncollectedDecisions       UncollectedDecision[]
   invoices                   Invoice[]
   accountEntries             TripAccountEntry[]
   generalExpenses            GeneralExpense[]
@@ -1367,33 +1371,33 @@ model Seat {
 }
 
 model Booking {
-  id                       String               @id @default(uuid())
-  bookingReference         String               @unique
+  id                       String                @id @default(uuid())
+  bookingReference         String                @unique
   userId                   String
-  user                     User                 @relation(fields: [userId], references: [id])
+  user                     User                  @relation(fields: [userId], references: [id])
   tripId                   String
-  trip                     Trip                 @relation(fields: [tripId], references: [id])
-  status                   BookingStatus        @default(PENDING)
+  trip                     Trip                  @relation(fields: [tripId], references: [id])
+  status                   BookingStatus         @default(PENDING)
   groupReference           String?
-  category                 BookingCategory      @default(FAMILY)
+  category                 BookingCategory       @default(FAMILY)
   /// The room type the customer asked for; staff place them in actual rooms later.
   roomChoice               RoomType?
   /// How many private rooms the booking took: more than one when the travellers outnumber what one room holds.
-  privateRooms             Int                  @default(1)
+  privateRooms             Int                   @default(1)
   /// What housing added to the subtotal when booked, kept so later price changes do not rewrite it.
-  housingAmount            Decimal              @default(0) @db.Decimal(10, 2)
-  source                   BookingSource        @default(APP)
+  housingAmount            Decimal               @default(0) @db.Decimal(10, 2)
+  source                   BookingSource         @default(APP)
   branchId                 String?
-  branch                   Branch?              @relation(fields: [branchId], references: [id], onDelete: Restrict)
+  branch                   Branch?               @relation(fields: [branchId], references: [id], onDelete: Restrict)
   kind                     BookingKind?
   leg                      BookingLeg?
   /// What was bought; every screen labels the booking from this and its kind, never from the trip's type.
-  serviceType              BookingServiceType   @default(TRANSPORT_ONLY)
+  serviceType              BookingServiceType    @default(TRANSPORT_ONLY)
   /// The hotel chosen when the booking was made. Staff still place the customer in actual rooms.
   stayHotelId              String?
-  stayHotel                Hotel?               @relation(fields: [stayHotelId], references: [id], onDelete: Restrict)
-  stayCheckIn              DateTime?            @db.Date
-  stayCheckOut             DateTime?            @db.Date
+  stayHotel                Hotel?                @relation(fields: [stayHotelId], references: [id], onDelete: Restrict)
+  stayCheckIn              DateTime?             @db.Date
+  stayCheckOut             DateTime?             @db.Date
   stayNights               Int?
   /// The employee who registered it at a branch.
   createdById              String?
@@ -1407,15 +1411,15 @@ model Booking {
   collectionAssignedAt     DateTime?
   collectionAssignNote     String?
   /// The current accounts behind the copied names, for showing today's name; the copies stay as the record of the time.
-  collectionAssignee       User?                @relation("BookingCollectionAssignee", fields: [collectionAssigneeId], references: [id], onDelete: SetNull)
-  collectionAssignedBy     User?                @relation("BookingCollectionAssignedBy", fields: [collectionAssignedById], references: [id], onDelete: SetNull)
+  collectionAssignee       User?                 @relation("BookingCollectionAssignee", fields: [collectionAssigneeId], references: [id], onDelete: SetNull)
+  collectionAssignedBy     User?                 @relation("BookingCollectionAssignedBy", fields: [collectionAssignedById], references: [id], onDelete: SetNull)
   /// The marketer whose code was typed at the counter, and the code as printed on the invoice.
   marketerId               String?
-  marketer                 Marketer?            @relation(fields: [marketerId], references: [id], onDelete: SetNull)
+  marketer                 Marketer?             @relation(fields: [marketerId], references: [id], onDelete: SetNull)
   marketerCode             String?
   /// The marketing company's employee who brought the customer.
   marketerEmployeeId       String?
-  marketerEmployee         MarketerEmployee?    @relation(fields: [marketerEmployeeId], references: [id], onDelete: SetNull)
+  marketerEmployee         MarketerEmployee?     @relation(fields: [marketerEmployeeId], references: [id], onDelete: SetNull)
   /// A booking a marketer made themselves waits for a cashier's approval; null for every other booking.
   marketerApproval         MarketerApproval?
   marketerApprovedById     String?
@@ -1424,21 +1428,21 @@ model Booking {
   marketerDeclineReason    String?
   /// The marketer's commission on this booking, once its trip left or a passenger boarded.
   marketerCommission       MarketerCommission?
-  subtotal                 Decimal              @default(0) @db.Decimal(10, 2)
-  discountAmount           Decimal              @default(0) @db.Decimal(10, 2)
-  walletAmount             Decimal              @default(0) @db.Decimal(10, 2)
-  vatAmount                Decimal              @default(0) @db.Decimal(10, 2)
-  totalPrice               Decimal              @db.Decimal(10, 2)
+  subtotal                 Decimal               @default(0) @db.Decimal(10, 2)
+  discountAmount           Decimal               @default(0) @db.Decimal(10, 2)
+  walletAmount             Decimal               @default(0) @db.Decimal(10, 2)
+  vatAmount                Decimal               @default(0) @db.Decimal(10, 2)
+  totalPrice               Decimal               @db.Decimal(10, 2)
   /// A price typed by staff instead of the listed one: the difference (negative is a reduction), why, and who typed it.
-  priceAdjustment          Decimal              @default(0) @db.Decimal(10, 2)
+  priceAdjustment          Decimal               @default(0) @db.Decimal(10, 2)
   priceAdjustmentReason    String?
   priceAdjustedById        String?
   priceAdjustedByName      String?
   couponId                 String?
-  coupon                   Coupon?              @relation(fields: [couponId], references: [id], onDelete: SetNull)
+  coupon                   Coupon?               @relation(fields: [couponId], references: [id], onDelete: SetNull)
   /// The home banner the customer booked from, when its reward was applied to this booking.
   bannerId                 String?
-  banner                   HomeBanner?          @relation(fields: [bannerId], references: [id], onDelete: SetNull)
+  banner                   HomeBanner?           @relation(fields: [bannerId], references: [id], onDelete: SetNull)
   boardingPointId          String?
   boardingPointName        String?
   boardingPointTime        String?
@@ -1453,14 +1457,14 @@ model Booking {
   cancelReviewedById       String?
   cancelReviewedAt         DateTime?
   /// Credited to the wallet. Cash handed back lives in cashMovements and everything else in externalRefunded.
-  refundAmount             Decimal?             @db.Decimal(10, 2)
+  refundAmount             Decimal?              @db.Decimal(10, 2)
   /// Confirmed as returned to the customer's card, network or transfer.
-  externalRefunded         Decimal              @default(0) @db.Decimal(10, 2)
-  idempotencyKey           String?              @unique
+  externalRefunded         Decimal               @default(0) @db.Decimal(10, 2)
+  idempotencyKey           String?               @unique
   /// Hidden by staff from the customer's bookings list in the app; the booking itself is unchanged.
-  appHidden                Boolean              @default(false)
-  createdAt                DateTime             @default(now())
-  updatedAt                DateTime             @updatedAt
+  appHidden                Boolean               @default(false)
+  createdAt                DateTime              @default(now())
+  updatedAt                DateTime              @updatedAt
   passengers               BookingPassenger[]
   tickets                  Ticket[]
   payment                  Payment?
@@ -1469,6 +1473,7 @@ model Booking {
   customerComplaints       CustomerComplaint[]
   cashMovements            CashMovement[]
   collections              BookingCollection[]
+  uncollectedDecisions     UncollectedDecision[]
   paymentTransactions      PaymentTransaction[]
   compensation             TicketCompensation?
   /// When the customer was told the bus left their point; each message goes once, however often the crew's status changes.
@@ -1478,32 +1483,32 @@ model Booking {
   invoice                  Invoice?
   /// On a booking of several records (round trip, package legs) that share one invoice: this record's part of it as issued.
   /// Null when the booking has its own invoice (or none yet). Credits on cancelling one record stop at this part.
-  invoicedAmount           Decimal?             @db.Decimal(12, 2)
+  invoicedAmount           Decimal?              @db.Decimal(12, 2)
   creditNotes              CreditNote[]
   debitNotes               DebitNote[]
   loyaltyTransactions      LoyaltyTransaction[]
-  pointsRedeemed           Int                  @default(0)
-  pointsDiscount           Decimal              @default(0) @db.Decimal(10, 2)
+  pointsRedeemed           Int                   @default(0)
+  pointsDiscount           Decimal               @default(0) @db.Decimal(10, 2)
   loyaltyPlan              Json?
   loyaltySettledAt         DateTime?
   /// The customer-built package this booking belongs to.
   customPackageId          String?
-  customPackage            Package?             @relation("CustomPackageBookings", fields: [customPackageId], references: [id], onDelete: Restrict)
+  customPackage            Package?              @relation("CustomPackageBookings", fields: [customPackageId], references: [id], onDelete: Restrict)
   /// The fixed package this booking was sold as. Its trip may be on a package and still be sold as an ordinary trip, so this, not the trip, says which.
   packageId                String?
-  package                  Package?             @relation("FixedPackageBookings", fields: [packageId], references: [id], onDelete: Restrict)
+  package                  Package?              @relation("FixedPackageBookings", fields: [packageId], references: [id], onDelete: Restrict)
   /// The seat price charged when booked (after flexible pricing) and the trip's listed price at that moment. Null on older bookings.
-  seatPrice                Decimal?             @db.Decimal(10, 2)
-  seatBasePrice            Decimal?             @db.Decimal(10, 2)
+  seatPrice                Decimal?              @db.Decimal(10, 2)
+  seatBasePrice            Decimal?              @db.Decimal(10, 2)
   /// The secret in the public tracking link the customer shares with family. Made on first share, and only opens the trip's live position until it ends.
-  trackingToken            String?              @unique
+  trackingToken            String?               @unique
   /// One per leg it rode: the outbound, and on a round trip the way back on its reverse.
   ratings                  TripRating[]
   /// The customer's requests from the website to move this booking to another date; staff complete them with the rebook.
   editRequests             BookingEditRequest[]
   /// The city of the branch that sold it; differs from the trip's owner city on an inter-city sale.
   sellingCityId            String?
-  sellingCity              City?                @relation("BookingSellingCity", fields: [sellingCityId], references: [id], onDelete: Restrict)
+  sellingCity              City?                 @relation("BookingSellingCity", fields: [sellingCityId], references: [id], onDelete: Restrict)
   /// The cashier's drawer (CashSession) that took its cash.
   cashierSessionId         String?
   /// What the selling city owes the owning city for this booking (المستحقات بين المدن).
@@ -2227,6 +2232,8 @@ model Payment {
   walletAmount          Decimal  @default(0) @db.Decimal(10, 2)
   /// Of walletAmount, what came from transport-only credit; a refund to the wallet gives this part back as transport-only.
   walletTransportAmount Decimal  @default(0) @db.Decimal(10, 2)
+  /// «إعفاء»: what an UncollectedDecision wrote off (company loss), already taken off amount so nothing reads it as received.
+  waivedAmount          Decimal  @default(0) @db.Decimal(10, 2)
   gatewayReference      String?
   followUpNote          String?
   createdAt             DateTime @default(now())
@@ -2351,6 +2358,7 @@ model Branch {
   cashHandovers        CashHandover[]
   bookings             Booking[]
   collections          BookingCollection[]
+  uncollectedDecisions UncollectedDecision[]
   stayBookings         StayBooking[]
   stayCollections      StayCollection[]
   refunds              PaymentTransaction[]
@@ -3384,6 +3392,8 @@ enum PayrollAdjustmentCategory {
   CASH_SHORTAGE
   DAMAGE
   OTHER_DEDUCTION
+  /// «مبلغ غير محصّل من حجز»: made only by an UncollectedDecision, and cancelled only with it.
+  UNCOLLECTED_BOOKING
 }
 
 enum PayrollAdjustmentStatus {
@@ -3394,28 +3404,29 @@ enum PayrollAdjustmentStatus {
 
 /// One addition to or deduction from salary. A deduction the monthly cap held back stays pending for the next month.
 model PayrollAdjustment {
-  id              String                    @id @default(uuid())
-  number          Int                       @unique @default(autoincrement())
-  userId          String
-  user            User                      @relation(fields: [userId], references: [id], onDelete: Restrict)
-  kind            PayrollAdjustmentKind
-  category        PayrollAdjustmentCategory
+  id                  String                    @id @default(uuid())
+  number              Int                       @unique @default(autoincrement())
+  userId              String
+  user                User                      @relation(fields: [userId], references: [id], onDelete: Restrict)
+  kind                PayrollAdjustmentKind
+  category            PayrollAdjustmentCategory
   /// Empty for an absence, whose value comes from days.
-  amount          Decimal?                  @db.Decimal(12, 2)
-  days            Decimal?                  @db.Decimal(5, 2)
+  amount              Decimal?                  @db.Decimal(12, 2)
+  days                Decimal?                  @db.Decimal(5, 2)
   /// YYYY-MM of the first payroll that takes it.
-  month           String
-  reason          String
-  status          PayrollAdjustmentStatus   @default(PENDING)
-  penaltyId       String?                   @unique
-  penalty         StaffPenalty?             @relation(fields: [penaltyId], references: [id], onDelete: Restrict)
-  createdById     String
-  createdByName   String?
-  createdAt       DateTime                  @default(now())
-  cancelledAt     DateTime?
-  cancelledByName String?
-  cancelReason    String?
-  items           PayrollLineItem[]
+  month               String
+  reason              String
+  status              PayrollAdjustmentStatus   @default(PENDING)
+  penaltyId           String?                   @unique
+  penalty             StaffPenalty?             @relation(fields: [penaltyId], references: [id], onDelete: Restrict)
+  createdById         String
+  createdByName       String?
+  createdAt           DateTime                  @default(now())
+  cancelledAt         DateTime?
+  cancelledByName     String?
+  cancelReason        String?
+  items               PayrollLineItem[]
+  uncollectedDecision UncollectedDecision?
 
   @@index([userId, status])
   @@index([month])
@@ -5876,4 +5887,66 @@ model CityClosingAdjustment {
   createdAt      DateTime    @default(now())
 
   @@index([closingId])
+}
+
+// ---------------------------------------------------------------- «غير محصّل بعد الرحلة»
+
+enum UncollectedDecisionMode {
+  /// The whole unpaid balance from the employee's salary.
+  DEDUCT
+  /// Part from the salary, the rest waived.
+  PARTIAL
+  /// All of it waived (company loss).
+  WAIVE
+}
+
+enum UncollectedDecisionStatus {
+  DECIDED
+  CANCELLED
+}
+
+/// A manager's decision on a booking still unpaid after every trip of its journey ended: the deducted part is a
+/// SALARY_DEDUCTION collection plus a PayrollAdjustment on the next open payroll, the waived part is Payment.waivedAmount.
+/// One live (DECIDED) decision per journey, on its earliest record (partial unique index in the migration).
+model UncollectedDecision {
+  id                  String                    @id @default(uuid())
+  number              Int                       @unique @default(autoincrement())
+  /// The journey's earliest record.
+  bookingId           String
+  booking             Booking                   @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  /// Every record of the journey it closed.
+  bookingIds          String[]
+  branchId            String?
+  branch              Branch?                   @relation(fields: [branchId], references: [id], onDelete: SetNull)
+  /// The journey's last trip.
+  tripId              String?
+  trip                Trip?                     @relation(fields: [tripId], references: [id], onDelete: SetNull)
+  mode                UncollectedDecisionMode
+  amountDue           Decimal                   @db.Decimal(12, 2)
+  deducted            Decimal                   @db.Decimal(12, 2)
+  waived              Decimal                   @db.Decimal(12, 2)
+  /// Each record's part: [{ bookingId, deducted, waived, collectionId, previousMethod }] (SAR), so a cancellation puts each back.
+  shares              Json
+  /// The employee charged (or, on a full waiver, the one who was responsible).
+  employeeId          String?
+  employeeName        String?
+  /// assignee | creator | chosen
+  employeeSource      String?
+  payrollAdjustmentId String?                   @unique
+  payrollAdjustment   PayrollAdjustment?        @relation(fields: [payrollAdjustmentId], references: [id], onDelete: SetNull)
+  collectionIds       String[]
+  decidedById         String
+  decidedByName       String?
+  decidedAt           DateTime                  @default(now())
+  note                String?
+  status              UncollectedDecisionStatus @default(DECIDED)
+  cancelledById       String?
+  cancelledByName     String?
+  cancelledAt         DateTime?
+  cancelReason        String?
+
+  @@index([bookingId])
+  @@index([status, decidedAt])
+  @@index([branchId, decidedAt])
+  @@index([employeeId])
 }

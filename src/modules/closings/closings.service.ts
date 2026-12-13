@@ -2,7 +2,7 @@ import { BadRequestException, ConflictException, ForbiddenException, Injectable,
 import { ClosingKind, ClosingPeriod, CollectionMethod, Prisma } from '@prisma/client';
 import { PrismaService } from '../../common/services/prisma.service';
 import { FINANCE_ALL_BRANCHES, ScopedActor, scopedBranchIds } from '../../common/utils/branch-scope.util';
-import { halalas } from '../../common/utils/payment.util';
+import { halalas, MONEY_COLLECTION_METHODS, SALARY_DEDUCTION_LABEL, WAIVER_LABEL } from '../../common/utils/payment.util';
 import { riyadhDate, riyadhDaysRange } from '../../common/utils/time.util';
 import { journeyCodeOf } from '../../common/utils/trip-code.util';
 import { BusAccountsService } from '../buses/bus-accounts.service';
@@ -21,7 +21,7 @@ const money = (value: Prisma.Decimal | number | null | undefined) => halalas(val
 const MONTHS_AR = ['يناير', 'فبراير', 'مارس', 'أبريل', 'مايو', 'يونيو', 'يوليو', 'أغسطس', 'سبتمبر', 'أكتوبر', 'نوفمبر', 'ديسمبر'];
 const QUARTERS_AR = ['الأول', 'الثاني', 'الثالث', 'الرابع'];
 export const KIND_LABELS: Record<ClosingKind, string> = { TRIPS: 'تقفيل الرحلات', EMPLOYEES: 'تقفيل حساب الموظفين', COMPREHENSIVE: 'التقفيل الشامل' };
-const METHOD_LABELS: Record<CollectionMethod | 'ONLINE', string> = { CASH: 'نقدًا (الصندوق)', NETWORK: 'الشبكة', TRANSFER: 'الحوالات البنكية', ONLINE: 'الدفع الإلكتروني (التطبيق)' };
+const METHOD_LABELS: Record<CollectionMethod | 'ONLINE', string> = { CASH: 'نقدًا (الصندوق)', NETWORK: 'الشبكة', TRANSFER: 'الحوالات البنكية', SALARY_DEDUCTION: SALARY_DEDUCTION_LABEL, ONLINE: 'الدفع الإلكتروني (التطبيق)' };
 
 /** Every month YYYY-MM from `first` to `last`, both included. */
 const monthsBetween = (first: string, last: string) => {
@@ -574,7 +574,8 @@ export class ClosingsService {
     methods.push({ method: 'ONLINE', label: METHOD_LABELS.ONLINE, count: online.reduce((sum, row) => sum + row._count, 0), amount: sar(online.reduce((sum, row) => sum + money(row._sum.amount), 0)) });
 
     const perBranch = new Map<string, { name: string; cash: number; network: number; transfer: number; count: number }>();
-    for (const row of staff) {
+    // A salary deduction («غير محصّل») is no branch's money in; it is listed under decisions below.
+    for (const row of staff.filter((entry) => entry.method !== 'SALARY_DEDUCTION')) {
       const key = row.branchId ?? 'none';
       const entry = perBranch.get(key) ?? { name: row.branchId ? (branchName.get(row.branchId) ?? '—') : 'بدون فرع', cash: 0, network: 0, transfer: 0, count: 0 };
       const amount = money(row._sum.amount);
@@ -614,8 +615,20 @@ export class ClosingsService {
     const received = methods.reduce((sum, row) => sum + money(row.amount), 0);
     // Wallet credit stays with the company until the customer spends it, so only money that left counts against what came in.
     const refunded = money(refundRows[0].amount) + money(refundRows[1].amount);
+    // «غير محصّل بعد الرحلة»: balances closed by a manager's decision. Never money received: the salary part is recovered
+    // from the employee's pay, the waived part is the company's loss.
+    const salaryRows = staff.filter((row) => row.method === 'SALARY_DEDUCTION');
+    const waivedSum = byBooking
+      ? await this.prisma.payment.aggregate({ where: { waivedAmount: { gt: 0 }, booking: { tripId: { in: filter.legIds }, ...onBranch } }, _sum: { waivedAmount: true }, _count: true }).then((row) => ({ count: row._count, amount: money(row._sum.waivedAmount) }))
+      : await this.prisma.uncollectedDecision.aggregate({ where: { status: 'DECIDED', waived: { gt: 0 }, decidedAt: filter.range, ...onBranch }, _sum: { waived: true }, _count: true }).then((row) => ({ count: row._count, amount: money(row._sum.waived) }));
+    const decisions = [
+      { key: 'SALARY_DEDUCTION' as const, label: SALARY_DEDUCTION_LABEL, count: salaryRows.reduce((sum, row) => sum + row._count, 0), amount: sar(salaryRows.reduce((sum, row) => sum + money(row._sum.amount), 0)) },
+      { key: 'WAIVED' as const, label: WAIVER_LABEL, count: waivedSum.count, amount: sar(waivedSum.amount) },
+    ];
     return {
       methods,
+      /** Closed by decision, not money: shown apart, outside received and net. */
+      decisions,
       refunds: refundRows,
       branches: [...perBranch.values()]
         .map((row) => ({ name: row.name, count: row.count, cash: sar(row.cash), network: sar(row.network), transfer: sar(row.transfer), total: sar(row.cash + row.network + row.transfer) }))
@@ -626,6 +639,8 @@ export class ClosingsService {
         refunds: sar(refunded),
         walletRefunds: refundRows[2].amount,
         net: sar(received - refunded),
+        salaryDeduction: decisions[0].amount,
+        waived: decisions[1].amount,
       },
     };
   }
@@ -633,9 +648,13 @@ export class ClosingsService {
   private emptyCollections() {
     return {
       methods: (['CASH', 'NETWORK', 'TRANSFER', 'ONLINE'] as const).map((method) => ({ method, label: METHOD_LABELS[method], count: 0, amount: 0 })),
+      decisions: [
+        { key: 'SALARY_DEDUCTION' as const, label: SALARY_DEDUCTION_LABEL, count: 0, amount: 0 },
+        { key: 'WAIVED' as const, label: WAIVER_LABEL, count: 0, amount: 0 },
+      ],
       refunds: [],
       branches: [],
-      totals: { operations: 0, received: 0, refunds: 0, walletRefunds: 0, net: 0 },
+      totals: { operations: 0, received: 0, refunds: 0, walletRefunds: 0, net: 0, salaryDeduction: 0, waived: 0 },
     };
   }
 
@@ -898,7 +917,8 @@ export class ClosingsService {
       this.prisma.custody.findMany({ where: { issuedAt: scope.range }, select: { recipientId: true, recipientName: true, amount: true } }),
       this.prisma.custody.findMany({ where: { status: 'SETTLED', settledAt: scope.range }, select: { recipientId: true, recipientName: true, spentAmount: true, returnedAmount: true } }),
       this.prisma.custody.findMany({ where: { status: 'OPEN' }, select: { recipientId: true, recipientName: true, amount: true } }),
-      this.prisma.bookingCollection.groupBy({ by: ['createdById', 'method'], where: { createdAt: scope.range }, _sum: { amount: true }, _count: true }),
+      // Money the employee took in; a salary deduction («غير محصّل») was recorded by the decider, not collected by anyone.
+      this.prisma.bookingCollection.groupBy({ by: ['createdById', 'method'], where: { createdAt: scope.range, method: { in: [...MONEY_COLLECTION_METHODS] } }, _sum: { amount: true }, _count: true }),
       this.prisma.finalSettlement.findMany({ where: { status: 'PAID', paidAt: scope.range }, select: { userId: true, net: true } }),
     ]);
     // Only an approved payroll is final; a draft is listed but its figures are not yet the company's cost.

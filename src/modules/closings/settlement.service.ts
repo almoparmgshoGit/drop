@@ -5,7 +5,7 @@ import { NotificationsService } from '../../common/services/notifications.servic
 import { PrismaService } from '../../common/services/prisma.service';
 import { vatInside } from '../../common/utils/invoice.util';
 import { branchLimitOf, FINANCE_ALL_BRANCHES, ScopedActor, scopedBranchIds } from '../../common/utils/branch-scope.util';
-import { halalas, netBookingFigures } from '../../common/utils/payment.util';
+import { halalas, netBookingFigures, SALARY_DEDUCTION_LABEL, WAIVER_LABEL } from '../../common/utils/payment.util';
 import { riyadhDate, riyadhDaysRange } from '../../common/utils/time.util';
 import { toSar } from '../bookings/bookings.service';
 import { CashActor, CashService, custodyCode as custodyCodeOf } from '../cash/cash.service';
@@ -56,6 +56,8 @@ type Figures = {
   commissions: number;
   other: number;
   adminShare: number;
+  /** «غير محصّل بعد الرحلة»: balances a manager waived in the period, the company's loss. */
+  waived: number;
   bookings: number;
   passengers: number;
   cancellations: number;
@@ -63,8 +65,8 @@ type Figures = {
   remaining: number;
   cashDifferences: number;
 };
-const zero = (): Figures => ({ revenue: 0, vat: 0, tripCosts: 0, rent: 0, utilities: 0, salaries: 0, commissions: 0, other: 0, adminShare: 0, bookings: 0, passengers: 0, cancellations: 0, collected: 0, remaining: 0, cashDifferences: 0 });
-const costsOf = (f: Figures) => f.tripCosts + f.rent + f.utilities + f.salaries + f.commissions + f.other + f.adminShare;
+const zero = (): Figures => ({ revenue: 0, vat: 0, tripCosts: 0, rent: 0, utilities: 0, salaries: 0, commissions: 0, other: 0, adminShare: 0, waived: 0, bookings: 0, passengers: 0, cancellations: 0, collected: 0, remaining: 0, cashDifferences: 0 });
+const costsOf = (f: Figures) => f.tripCosts + f.rent + f.utilities + f.salaries + f.commissions + f.other + f.waived + f.adminShare;
 const expensesOf = (f: Figures) => f.vat + costsOf(f);
 const netOf = (f: Figures) => f.revenue - expensesOf(f);
 
@@ -85,6 +87,7 @@ const STATEMENT_ROWS: { key: keyof Figures | 'net'; label: string; sign: 1 | -1;
   { key: 'salaries', label: 'رواتب موظفي الفرع', sign: -1 },
   { key: 'commissions', label: 'عمولات المسوّقين', sign: -1 },
   { key: 'other', label: 'مصاريف تشغيلية أخرى', sign: -1 },
+  { key: 'waived', label: WAIVER_LABEL, sign: -1 },
   { key: 'adminShare', label: 'حصة المصاريف الإدارية العامة', sign: -1 },
   { key: 'net', label: 'صافي ربح الفرع', sign: 1, emphasis: true },
 ];
@@ -145,7 +148,7 @@ export class SettlementService {
 
     // Accounts closed before profits were posted are posted now, dated when they were closed.
     await this.accounts.postMissing();
-    const [postings, bookings, generals, custodies, fixedRows, runs, settlements, sessions] = await Promise.all([
+    const [postings, bookings, generals, custodies, fixedRows, runs, settlements, sessions, waivers] = await Promise.all([
       this.prisma.tripProfitPosting.findMany({ where: { postedAt: range }, select: { columnKey: true, revenue: true, costs: true } }),
       legOf.size
         ? this.prisma.booking.findMany({
@@ -174,6 +177,8 @@ export class SettlementService {
       this.prisma.payrollRun.findMany({ where: { month: { in: months }, status: { not: 'DRAFT' } }, select: { lines: { select: { branchName: true, gross: true, gosiEmployer: true } } } }),
       this.prisma.finalSettlement.findMany({ where: { status: 'PAID', paidAt: range }, select: { net: true, user: { select: { branchId: true } } } }),
       this.prisma.cashSession.findMany({ where: { businessDate: days, status: 'CLOSED' }, select: { branchId: true, difference: true } }),
+      // Waived on a decision made in the period: a loss of the column whose booking it was.
+      this.prisma.uncollectedDecision.findMany({ where: { status: 'DECIDED', waived: { gt: 0 }, decidedAt: range }, select: { waived: true, booking: { select: { source: true, branchId: true, marketerId: true } } } }),
     ]);
 
     // Booking counts, VAT and cash are each column's by the trips that left in the period. The trips' profit is not: it reaches
@@ -193,6 +198,7 @@ export class SettlementService {
         f.passengers += booking._count.passengers;
       }
     }
+    for (const row of waivers) of(columnOf(row.booking)).waived += halalas(row.waived);
     // Each closed trip's profit as posted to the columns when its account closed, and any adjustment since, in the month
     // it was posted: so a trip counts once, and a change after reopening counts only by its difference.
     for (const posting of postings) {
@@ -303,13 +309,14 @@ export class SettlementService {
   /** Where the period's money went, branch by branch: cash into drawers, cards straight to the bank, remitted, and still waiting. */
   private async cashFlow(columns: Column[], range: { gte: Date; lt: Date }, withWaiting: boolean, cityIds: string[] | null = null) {
     const hasMarketers = columns.some((column) => column.kind === 'MARKETERS');
-    const [collections, online, remitted, marketerSettled, marketerHeld] = await Promise.all([
+    const [collections, online, remitted, marketerSettled, marketerHeld, waivers] = await Promise.all([
       this.prisma.bookingCollection.groupBy({ by: ['branchId', 'method'], where: { createdAt: range }, _sum: { amount: true } }),
       this.prisma.paymentTransaction.aggregate({ where: { type: 'CHARGE', status: 'SUCCEEDED', processedById: null, createdAt: range }, _sum: { amount: true } }),
       this.remittances.periodFigures(range),
       // Marketers' custody reaches the company by cash at a branch (that branch's cash), a bank transfer, or off their commission.
       this.prisma.marketerSettlement.groupBy({ by: ['kind', 'branchId'], where: { status: 'CONFIRMED', decidedAt: range }, _sum: { amount: true } }),
       hasMarketers && withWaiting ? marketersHeldTotal(this.prisma) : Promise.resolve(0),
+      this.prisma.uncollectedDecision.groupBy({ by: ['branchId'], where: { status: 'DECIDED', decidedAt: range }, _sum: { waived: true } }),
     ]);
     const settledBy = (kind: string, branchId?: string) =>
       marketerSettled.filter((row) => row.kind === kind && (branchId === undefined || row.branchId === branchId)).reduce((sum, row) => sum + halalas(row._sum.amount ?? 0), 0);
@@ -322,7 +329,7 @@ export class SettlementService {
     const branchCols = columns.filter((column) => column.kind !== 'HQ');
     const sumOf = (branchId: string, methods: string[]) =>
       collections.filter((row) => row.branchId === branchId && methods.includes(row.method)).reduce((sum, row) => sum + halalas(row._sum.amount ?? 0), 0);
-    type Key = 'cash' | 'bank' | 'remitted' | 'cityToOwner' | 'offset' | 'waiting';
+    type Key = 'cash' | 'bank' | 'salaryDeduction' | 'waived' | 'remitted' | 'cityToOwner' | 'offset' | 'waiting';
     // What the city boxes passed on to the owner or the bank: a city's, not any branch's, so it is a total only.
     const cityToOwner = [...remitted.byCity.entries()].filter(([cityId]) => cityIds === null || (cityId && cityIds.includes(cityId))).reduce((sum, [, amount]) => sum + amount, 0);
     const cell = (column: Column, key: Key): number | null => {
@@ -335,6 +342,9 @@ export class SettlementService {
         return null;
       }
       if (key === 'offset') return null;
+      // «غير محصّل بعد الرحلة»: closed by decision, never cash or bank.
+      if (key === 'salaryDeduction') return sumOf(column.key, ['SALARY_DEDUCTION']);
+      if (key === 'waived') return halalas(waivers.find((row) => row.branchId === column.key)?._sum.waived ?? 0);
       if (key === 'cash') return sumOf(column.key, ['CASH']) + settledBy('BRANCH_CASH', column.key);
       if (key === 'bank') return sumOf(column.key, ['NETWORK', 'TRANSFER']);
       if (key === 'remitted') return remitted.byBranch.get(column.key) ?? 0;
@@ -344,6 +354,8 @@ export class SettlementService {
       [
         { key: 'cash', label: 'النقد المحصّل في الصناديق' },
         { key: 'bank', label: 'شبكة ومدى وحوالات (يدخل البنك مباشرة)' },
+        { key: 'salaryDeduction', label: `${SALARY_DEDUCTION_LABEL} (حجوزات لم تُحصَّل، ليس نقدًا)` },
+        { key: 'waived', label: WAIVER_LABEL },
         { key: 'remitted', label: 'المورَّد من الفرع (للمدينة أو البنك)' },
         { key: 'cityToOwner', label: 'المورَّد من صندوق المدينة للمالك أو البنك' },
         ...(hasMarketers ? [{ key: 'offset', label: 'عهد المسوّقين المخصومة من عمولاتهم' }] : []),
@@ -360,7 +372,9 @@ export class SettlementService {
         total: sar(uncolumned ? cityToOwner : Object.values(values).reduce<number>((sum, value) => sum + (value ?? 0), 0)),
         ...(uncolumned && { uncolumned: true }),
       };
-    });
+    })
+      // The decision lines show only when a decision closed something in the period.
+      .filter((row) => (row.key !== 'salaryDeduction' && row.key !== 'waived') || row.total !== 0);
     return {
       columns: branchCols.map(({ key, name, kind }) => ({ key, name, kind })),
       rows,

@@ -130,6 +130,8 @@ export const AUDIT_EVENTS: Record<string, Event> = {
   'POST /collections/bookings/:id': on('collections', 'تسجيل دفعة تحصيل على حجز'),
   'PATCH /collections/bookings/:id/note': on('collections', 'تعديل ملاحظة المتابعة على حجز'),
   'POST /collections/bookings/:id/assign': on('collections', 'إسناد تحصيل حجز لموظف أو تغييره أو إلغاؤه'),
+  'POST /collections/uncollected/:bookingId/decide': on('collections', 'قرار مبلغ غير محصّل بعد انتهاء الرحلة (خصم من راتب الموظف أو إعفاء)'),
+  'POST /collections/uncollected/decisions/:id/cancel': on('collections', 'إلغاء قرار مبلغ غير محصّل بعد انتهاء الرحلة'),
 
   'POST /hotels': on('hotels', 'إضافة فندق'),
   'PATCH /hotels/:id': on('hotels', 'تعديل فندق'),

@@ -75,6 +75,10 @@ export class BookingCancellationService {
     if (booking.status === 'CANCELLED') {
       throw new BadRequestException('هذا الحجز ملغى مسبقًا');
     }
+    // «غير محصّل بعد الرحلة»: a balance a manager closed by salary deduction or waiver is undone by cancelling that decision first.
+    if (booking.collections.some((row) => row.method === 'SALARY_DEDUCTION') || Number(booking.payment?.waivedAmount ?? 0) > 0) {
+      throw new BadRequestException('أُغلق متبقي هذا الحجز بقرار «غير محصّل بعد الرحلة»: ألغِ القرار أولًا');
+    }
     if (booking.status === 'BOARDED') {
       throw new BadRequestException('لا يمكن إلغاء حجز تم صعود ركابه');
     }
@@ -250,6 +254,10 @@ export class BookingCancellationService {
     if (!passenger || !passenger.ticket) throw new NotFoundException('التذكرة غير موجودة في هذا الحجز');
     if (passenger.cancelled || passenger.ticket.status === 'CANCELLED') throw new BadRequestException('هذه التذكرة ملغاة مسبقًا');
     if (booking.status !== 'CONFIRMED') throw new BadRequestException('لا تُلغى تذكرة إلا من حجز مؤكد');
+    // «غير محصّل بعد الرحلة»: a balance a manager closed by salary deduction or waiver is undone by cancelling that decision first.
+    if (booking.collections.some((row) => row.method === 'SALARY_DEDUCTION') || Number(booking.payment?.waivedAmount ?? 0) > 0) {
+      throw new BadRequestException('أُغلق متبقي هذا الحجز بقرار «غير محصّل بعد الرحلة»: ألغِ القرار أولًا');
+    }
     if (passenger.ticket.isBoarded || passenger.ticket.returnBoardedAt) throw new BadRequestException('لا يمكن إلغاء تذكرة راكب صعد الحافلة');
     const ticket = passenger.ticket;
 

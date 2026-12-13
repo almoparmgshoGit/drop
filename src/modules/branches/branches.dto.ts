@@ -1,4 +1,5 @@
 import { BookingCategory, BookingKind, BookingLeg, CollectionMethod, Gender, IdType, RoomType } from '@prisma/client';
+import { MONEY_COLLECTION_METHODS, MoneyCollectionMethod } from '../../common/utils/payment.util';
 import { Transform, Type } from 'class-transformer';
 import {
   ArrayMaxSize,
@@ -345,8 +346,8 @@ export class JourneyPassengerDto {
 }
 
 export class JourneyPaymentDto {
-  @IsEnum(CollectionMethod)
-  method: CollectionMethod;
+  @IsIn(MONEY_COLLECTION_METHODS)
+  method: MoneyCollectionMethod;
 
   @IsNumber({ maxDecimalPlaces: 2 }, { message: 'مبلغ الدفعة غير صحيح' })
   @Min(0.01)

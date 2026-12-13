@@ -1,4 +1,5 @@
 import { Transform, Type } from 'class-transformer';
+import { MONEY_COLLECTION_METHODS, MoneyCollectionMethod } from '../../common/utils/payment.util';
 import { ArrayMaxSize, ArrayMinSize, IsArray, IsBoolean, IsEnum, IsIn, IsInt, IsNumber, IsOptional, IsString, Length, Matches, Max, MaxLength, Min, ValidateNested } from 'class-validator';
 import { BookingSource, CollectionMethod, RoomType, StayBookingStatus } from '@prisma/client';
 import { CustomerDto, JourneyPassengerDto } from '../branches/branches.dto';
@@ -219,8 +220,8 @@ export class BranchStayQuoteDto {
 }
 
 export class StayPaymentDto {
-  @IsEnum(CollectionMethod)
-  method: CollectionMethod;
+  @IsIn(MONEY_COLLECTION_METHODS)
+  method: MoneyCollectionMethod;
 
   @IsNumber({ maxDecimalPlaces: 2 }, { message: 'مبلغ الدفعة غير صحيح' })
   @Min(0.01)

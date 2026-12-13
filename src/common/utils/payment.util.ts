@@ -3,6 +3,27 @@ type Money = number | string | { toString(): string };
 
 export const PAID_PAYMENT_STATUSES = ['COMPLETED', 'SIMULATED'];
 
+/**
+ * The collection methods money really comes in by, and the only ones a form may choose. SALARY_DEDUCTION («غير محصّل بعد
+ * الرحلة») is written by an UncollectedDecision alone: it closes a booking's balance without any cash, card or transfer.
+ */
+export const MONEY_COLLECTION_METHODS = ['CASH', 'NETWORK', 'TRANSFER'] as const;
+export type MoneyCollectionMethod = (typeof MONEY_COLLECTION_METHODS)[number];
+export const SALARY_DEDUCTION_LABEL = 'خصم من راتب الموظف';
+export const WAIVER_LABEL = 'إعفاء (خسارة على الشركة)';
+
+/**
+ * How an UncollectedDecision closed a booking record, in halalas: the part charged to an employee's salary (its
+ * SALARY_DEDUCTION collections) and the part waived (Payment.waivedAmount). Both zero on a booking closed the usual way.
+ */
+export function decisionClosure(payment: { waivedAmount?: Money | null } | null | undefined, collections: { amount: Money; method?: string }[] = []) {
+  const salaryDeducted = collections.filter((row) => row.method === 'SALARY_DEDUCTION').reduce((sum, row) => sum + halalas(row.amount), 0);
+  const waived = halalas(payment?.waivedAmount ?? 0);
+  const closed = salaryDeducted > 0 || waived > 0;
+  const label = !closed ? null : salaryDeducted > 0 && waived > 0 ? 'أُغلق بقرار: خصم جزئي من راتب الموظف وإعفاء الباقي' : salaryDeducted > 0 ? `أُغلق بقرار: ${SALARY_DEDUCTION_LABEL}` : `أُغلق بقرار: ${WAIVER_LABEL}`;
+  return { salaryDeducted, waived, closedByDecision: closed, label };
+}
+
 export const halalas = (value: Money) => Math.round(Number(value) * 100);
 
 /**

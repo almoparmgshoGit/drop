@@ -1,4 +1,5 @@
 import { AccountCategoryGroup, AccountParty, CollectionMethod, EntrySettlement } from '@prisma/client';
+import { MONEY_COLLECTION_METHODS, MoneyCollectionMethod } from '../../common/utils/payment.util';
 import { Transform, Type } from 'class-transformer';
 import { ArrayMaxSize, IsArray, IsBoolean, IsEnum, IsIn, IsNumber, IsOptional, IsString, Length, Matches, Max, MaxLength, Min, ValidateNested } from 'class-validator';
 
@@ -104,8 +105,8 @@ export class CreateEntryDto {
 
   /** How an office expense is paid. Cash paid now leaves the recorder's own cash box. */
   @IsOptional()
-  @IsEnum(CollectionMethod, { message: 'طريقة الدفع غير صحيحة' })
-  method?: CollectionMethod;
+  @IsIn(MONEY_COLLECTION_METHODS, { message: 'طريقة الدفع غير صحيحة' })
+  method?: MoneyCollectionMethod;
 
   /** Generated when the form opens, so a repeated submit cannot record the expense twice. */
   @IsString()

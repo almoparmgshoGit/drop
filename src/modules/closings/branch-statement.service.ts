@@ -2,7 +2,7 @@ import { BadRequestException, ForbiddenException, Injectable, NotFoundException 
 import { CashMovementType, Prisma } from '@prisma/client';
 import { PrismaService } from '../../common/services/prisma.service';
 import { branchLimitOf, FINANCE_ALL_BRANCHES, scopedBranchIds } from '../../common/utils/branch-scope.util';
-import { halalas, netBookingFigures } from '../../common/utils/payment.util';
+import { decisionClosure, halalas, netBookingFigures, SALARY_DEDUCTION_LABEL, WAIVER_LABEL } from '../../common/utils/payment.util';
 import { riyadhDaysRange } from '../../common/utils/time.util';
 import { CashActor, CashService, custodyCode } from '../cash/cash.service';
 import { remittanceCode, TRANSFER_KIND_LABELS } from './remittances.service';
@@ -163,8 +163,8 @@ export class BranchStatementService {
           totalPrice: true,
           refundAmount: true,
           externalRefunded: true,
-          payment: { select: { amount: true, walletAmount: true, status: true } },
-          collections: { select: { amount: true } },
+          payment: { select: { amount: true, walletAmount: true, status: true, waivedAmount: true } },
+          collections: { select: { amount: true, method: true } },
           cashMovements: { where: { type: 'BOOKING_REFUND' }, select: { amount: true } },
           user: { select: { name: true, phone: true } },
           boardingCity: true,
@@ -257,9 +257,20 @@ export class BranchStatementService {
         return { month, receipts: sar(t.receipts), bank: sar(t.bank), refunds: sar(t.refunds), expenses: sar(t.custody + t.advances + t.salaries + t.expenses), remitted: sar(t.remitted), differences: sar(t.differences), net: sar(t.receipts - out) };
       });
 
+    // «غير محصّل بعد الرحلة»: the branch's bookings a manager closed in the period, by salary deduction or waiver. Not cash,
+    // not bank: lines of their own, outside receipts, bank and collected.
+    const decisionRows = await this.prisma.uncollectedDecision.findMany({
+      where: { branchId, status: 'DECIDED', decidedAt: range },
+      orderBy: { decidedAt: 'asc' },
+      select: { id: true, number: true, mode: true, deducted: true, waived: true, employeeName: true, decidedByName: true, decidedAt: true, note: true, booking: { select: { bookingReference: true } } },
+    });
+    const salaryDeduction = decisionRows.reduce((sum, row) => sum + money(row.deducted), 0);
+    const waivedTotal = decisionRows.reduce((sum, row) => sum + money(row.waived), 0);
+
     // Each booking the branch sold in the period, with who sold it and what is paid and still owed on it.
     const bookingRows = bookings.map((row) => {
       const net = netBookingFigures(row);
+      const closure = decisionClosure(row.payment, row.collections);
       // The booking's own stretch of a multi-city route, the trip's own ends otherwise.
       const own = bookingRoute(row.trip, row);
       return {
@@ -278,6 +289,11 @@ export class BranchStatementService {
         total: sar(money(row.totalPrice)),
         paid: sar(net.held),
         remaining: sar(net.remaining),
+        /** Of paid: charged to an employee's salary; and what was waived (not in paid). Set when a decision closed it. */
+        salaryDeducted: sar(closure.salaryDeducted),
+        waived: sar(closure.waived),
+        closedByDecision: closure.closedByDecision,
+        decisionLabel: closure.label,
       };
     });
 
@@ -342,7 +358,18 @@ export class BranchStatementService {
         // The branch's own spending, however paid
         generalExpenses: sar(generalTotal),
         fixedPayments: sar(fixedTotal),
+        // Closed by decision («غير محصّل بعد الرحلة»): never cash or bank
+        salaryDeduction: sar(salaryDeduction),
+        waived: sar(waivedTotal),
       },
+      /** «غير محصّل بعد الرحلة»: each decision on the branch's bookings in the period, as salary-deduction and waiver lines. */
+      decisions: decisionRows.flatMap((row) => {
+        const base = { decisionId: row.id, code: `UD-${String(row.number).padStart(4, '0')}`, at: row.decidedAt.toISOString(), reference: row.booking.bookingReference, employee: row.employeeName, by: row.decidedByName, note: row.note };
+        return [
+          ...(money(row.deducted) > 0 ? [{ ...base, kind: 'SALARY_DEDUCTION' as const, label: SALARY_DEDUCTION_LABEL, amount: sar(money(row.deducted)) }] : []),
+          ...(money(row.waived) > 0 ? [{ ...base, kind: 'WAIVED' as const, label: WAIVER_LABEL, amount: sar(money(row.waived)) }] : []),
+        ];
+      }),
       profit,
       drawer,
       employees,

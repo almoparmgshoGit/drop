@@ -94,6 +94,7 @@ export const PERMISSION_GROUPS = [
       { key: 'collections.view', label: 'عرض الحجوزات التي عليها متبقٍ وأرقام التحصيل' },
       { key: 'collections.collect', label: 'تسجيل دفعات التحصيل على الحجوزات' },
       { key: 'collections.assign', label: 'إسناد التحصيل لموظف' },
+      { key: 'collections.uncollected_decide', label: 'قرار المبالغ غير المحصّلة بعد انتهاء الرحلة: خصم من راتب الموظف أو إعفاء' },
     ],
   },
   {

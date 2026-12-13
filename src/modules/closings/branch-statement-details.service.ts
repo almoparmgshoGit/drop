@@ -85,6 +85,7 @@ const METHOD: Record<string, string> = {
   CASH: 'نقدًا',
   NETWORK: 'شبكة / مدى',
   TRANSFER: 'تحويل بنكي',
+  SALARY_DEDUCTION: 'خصم من راتب الموظف',
   ONLINE: 'دفع إلكتروني',
   BANK_DEPOSIT: 'إيداع بنكي',
   CASH_HANDOVER: 'تسليم نقدي',
@@ -290,7 +291,9 @@ export class BranchStatementDetailsService {
     return {
       title: `تحصيل ${METHOD[row.method] ?? row.method}`,
       subtitle: `الحجز ${row.booking.bookingReference}`,
-      badge: { label: row.method === 'CASH' ? 'في الصندوق' : 'يدخل البنك مباشرة', variant: row.method === 'CASH' ? 'success' : 'info' },
+      badge: row.method === 'SALARY_DEDUCTION'
+        ? { label: 'ليس نقدًا: يُسترد من راتب الموظف (قرار غير محصّل)', variant: 'warning' }
+        : { label: row.method === 'CASH' ? 'في الصندوق' : 'يدخل البنك مباشرة', variant: row.method === 'CASH' ? 'success' : 'info' },
       fields: [
         { label: 'المبلغ', value: money(row.amount), kind: 'money' },
         { label: 'الوقت', value: iso(row.createdAt), kind: 'datetime' },

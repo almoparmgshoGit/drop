@@ -75,7 +75,7 @@ const dateOnly = (day: string) => new Date(`${day}T00:00:00Z`);
 const todayDate = () => dateOnly(riyadhDate(new Date()));
 /** The moment a check-in day starts in Riyadh, which notice for a cancellation is counted to. */
 const checkInStarts = (checkIn: Date) => new Date(checkIn.getTime() - RIYADH_OFFSET_MS);
-const PAYMENT_METHOD: Record<CollectionMethod, string> = { CASH: 'cash', NETWORK: 'network', TRANSFER: 'transfer' };
+const PAYMENT_METHOD: Record<CollectionMethod, string> = { CASH: 'cash', NETWORK: 'network', TRANSFER: 'transfer', SALARY_DEDUCTION: 'salary_deduction' };
 const firstName = (name: string | null) => (name ?? '').trim().split(/\s+/)[0] || 'عميل';
 
 @Injectable()

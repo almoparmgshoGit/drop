@@ -1,4 +1,5 @@
 import { CashBoxLevel, ClosingKind, ClosingPeriod, CollectionMethod, ExpenseItemKind, ExpenseStatus, GeneralExpenseCategory } from '@prisma/client';
+import { MONEY_COLLECTION_METHODS, MoneyCollectionMethod } from '../../common/utils/payment.util';
 import { Transform, Type } from 'class-transformer';
 import { IsBoolean, IsEnum, IsIn, IsInt, IsNumber, IsObject, IsOptional, IsString, Length, Matches, Max, MaxLength, Min, ValidateIf } from 'class-validator';
 
@@ -207,8 +208,8 @@ export class CreateGeneralExpenseDto {
   @Matches(DATE, { message: 'التاريخ غير صحيح' })
   spentOn: string;
 
-  @IsEnum(CollectionMethod, { message: 'طريقة الدفع غير صحيحة' })
-  method: CollectionMethod;
+  @IsIn(MONEY_COLLECTION_METHODS, { message: 'طريقة الدفع غير صحيحة' })
+  method: MoneyCollectionMethod;
 
   @multipartBoolean()
   @IsBoolean()

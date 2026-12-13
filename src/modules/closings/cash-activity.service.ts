@@ -2,7 +2,7 @@ import { BadRequestException, ForbiddenException, Injectable, NotFoundException 
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../common/services/prisma.service';
 import { branchLimitOf, FINANCE_ALL_BRANCHES } from '../../common/utils/branch-scope.util';
-import { halalas, paymentFigures } from '../../common/utils/payment.util';
+import { decisionClosure, halalas, MONEY_COLLECTION_METHODS, paymentFigures, SALARY_DEDUCTION_LABEL, WAIVER_LABEL } from '../../common/utils/payment.util';
 import { riyadhDaysRange } from '../../common/utils/time.util';
 import { EXTRA_RANKS_SELECT, permissionsOf } from '../../common/permissions';
 import { CashActor, CashService } from '../cash/cash.service';
@@ -13,7 +13,9 @@ const sar = (value: number) => Math.round(value) / 100;
 const ALL_KEYS = ['cash.all_branches', FINANCE_ALL_BRANCHES] as const;
 const money = (value: Prisma.Decimal | number | null | undefined) => (value === null || value === undefined ? 0 : sar(halalas(value)));
 
-const METHOD: Record<string, string> = { CASH: 'نقدًا', NETWORK: 'شبكة / مدى', TRANSFER: 'تحويل بنكي' };
+const METHOD: Record<string, string> = { CASH: 'نقدًا', NETWORK: 'شبكة / مدى', TRANSFER: 'تحويل بنكي', SALARY_DEDUCTION: SALARY_DEDUCTION_LABEL };
+/** Only money an employee took in counts as their collections; a salary deduction («غير محصّل») is listed under decisions. */
+const TAKEN: Prisma.BookingCollectionWhereInput = { method: { in: [...MONEY_COLLECTION_METHODS] } };
 const BOOKING_STATUS: Record<string, string> = {
   PENDING: 'بانتظار الدفع',
   CONFIRMED: 'مؤكد',
@@ -184,7 +186,7 @@ export class CashActivityService {
       const [staff, holders, takers] = await Promise.all([
         this.prisma.user.findMany({ where: { branchId: { in: branchIds }, role: { not: 'PASSENGER' } }, select: { id: true, name: true, branchId: true } }),
         this.prisma.cashSession.findMany({ where: { branchId: { in: branchIds }, businessDate: days, holderId: { not: null } }, select: { holderId: true, holderName: true, branchId: true }, distinct: ['holderId'] }),
-        this.prisma.bookingCollection.findMany({ where: { branchId: { in: branchIds }, createdAt: range }, select: { createdById: true, createdByName: true, branchId: true }, distinct: ['createdById'] }),
+        this.prisma.bookingCollection.findMany({ where: { branchId: { in: branchIds }, createdAt: range, ...TAKEN }, select: { createdById: true, createdByName: true, branchId: true }, distinct: ['createdById'] }),
       ]);
       const byId = new Map<string, { id: string; name: string | null; branch: string | null }>();
       const name = (id: string | null) => branches.find((b) => b.id === id)?.name ?? null;
@@ -200,6 +202,27 @@ export class CashActivityService {
       .sort((a, b) => (a.branch ?? '').localeCompare(b.branch ?? '', 'ar') || (a.name ?? '').localeCompare(b.name ?? '', 'ar'));
 
     const sum = (pick: (t: Activity['totals']) => number) => sar(employees.reduce((total, p) => total + Math.round(pick(p.totals) * 100), 0));
+    // «غير محصّل بعد الرحلة»: the period's decisions on these branches' bookings (for a cashier: charged to or made by them).
+    // Not money taken by anyone, so outside cash, network, transfer and collected.
+    const decisionRows = await this.prisma.uncollectedDecision.findMany({
+      where: { status: 'DECIDED', decidedAt: range, ...(cashierId ? { OR: [{ employeeId: cashierId }, { decidedById: cashierId }] } : { branchId: { in: branchIds } }) },
+      orderBy: { decidedAt: 'asc' },
+      select: { id: true, number: true, deducted: true, waived: true, employeeName: true, decidedByName: true, decidedAt: true, note: true, branch: { select: { name: true } }, booking: { select: { bookingReference: true, user: { select: { name: true } } } } },
+    });
+    const decisions = decisionRows.map((row) => ({
+      id: row.id,
+      code: `UD-${String(row.number).padStart(4, '0')}`,
+      at: row.decidedAt.toISOString(),
+      reference: row.booking.bookingReference,
+      customer: row.booking.user?.name ?? null,
+      branch: row.branch?.name ?? null,
+      employee: row.employeeName,
+      salaryDeduction: money(row.deducted),
+      waived: money(row.waived),
+      by: row.decidedByName,
+      note: row.note,
+    }));
+    const decisionSum = (field: 'salaryDeduction' | 'waived') => sar(decisions.reduce((total, row) => total + Math.round(row[field] * 100), 0));
     return {
       from: query.from,
       to: query.to,
@@ -215,9 +238,14 @@ export class CashActivityService {
         transfer: sum((t) => t.transfer),
         collected: sum((t) => t.collected),
         expenses: sum((t) => t.expenses),
+        /** Closed by decision («غير محصّل بعد الرحلة»), not collected by anyone. */
+        salaryDeduction: decisionSum('salaryDeduction'),
+        waived: decisionSum('waived'),
       },
       boxes,
       employees,
+      decisions,
+      decisionLabels: { salaryDeduction: SALARY_DEDUCTION_LABEL, waived: WAIVER_LABEL },
     };
   }
 
@@ -244,7 +272,7 @@ export class CashActivityService {
           user: { select: { name: true, phone: true } },
           trip: { select: { tripCode: true, origin: true, destination: true } },
           branch: { select: { name: true } },
-          payment: { select: { amount: true, walletAmount: true, status: true } },
+          payment: { select: { amount: true, walletAmount: true, status: true, waivedAmount: true } },
           collections: { select: { amount: true, method: true } },
         },
       }),
@@ -268,7 +296,7 @@ export class CashActivityService {
         },
       }),
       this.prisma.bookingCollection.findMany({
-        where: { createdById: { in: userIds }, createdAt: window },
+        where: { createdById: { in: userIds }, createdAt: window, ...TAKEN },
         orderBy: { createdAt: 'asc' },
         select: { id: true, createdById: true, createdByName: true, createdAt: true, method: true, amount: true, branch: { select: { name: true } }, booking: { select: { bookingReference: true, user: { select: { name: true } } } } },
       }),
@@ -293,12 +321,13 @@ export class CashActivityService {
       if (!row) result.set(userId, (row = this.empty()));
       return row;
     };
-    const methodsText = (rows: { amount: Prisma.Decimal; method: string }[], wallet: number, online = 0) => {
+    const methodsText = (rows: { amount: Prisma.Decimal; method: string }[], wallet: number, online = 0, waived = 0) => {
       const byMethod = new Map<string, number>();
       for (const r of rows) byMethod.set(r.method, (byMethod.get(r.method) ?? 0) + halalas(r.amount));
       const parts = [...byMethod].map(([method, amount]) => `${METHOD[method] ?? method} ${sar(amount)}`);
       if (online > 0) parts.push(`إلكتروني ${sar(online)}`);
       if (wallet > 0) parts.push(`محفظة ${sar(wallet)}`);
+      if (waived > 0) parts.push(`${WAIVER_LABEL} ${sar(waived)}`);
       return parts.join(' · ') || 'غير مدفوع';
     };
 
@@ -306,6 +335,7 @@ export class CashActivityService {
       if (!b.createdById) continue;
       const { received, wallet, remaining } = paymentFigures(b.payment, b.collections);
       const collected = b.collections.reduce((total, r) => total + halalas(r.amount), 0);
+      const closure = decisionClosure(b.payment, b.collections);
       of(b.createdById).bookings.push({
         id: b.id,
         at: b.createdAt.toISOString(),
@@ -319,8 +349,8 @@ export class CashActivityService {
         paid: sar(received),
         wallet: sar(wallet),
         remaining: b.status === 'CANCELLED' ? 0 : sar(remaining),
-        methods: methodsText(b.collections, wallet, Math.max(0, received - collected)),
-        status: BOOKING_STATUS[b.status] ?? b.status,
+        methods: methodsText(b.collections, wallet, Math.max(0, received - collected), closure.waived),
+        status: closure.label ? `${BOOKING_STATUS[b.status] ?? b.status} · ${closure.label}` : (BOOKING_STATUS[b.status] ?? b.status),
         by: b.createdByName,
       });
     }

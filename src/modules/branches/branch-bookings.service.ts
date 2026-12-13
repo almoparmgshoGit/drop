@@ -136,6 +136,10 @@ function describeLastChange(action: string, before: any, after: any): string {
       return 'استُبدل بحجز معدَّل';
     case 'COLLECTION_ASSIGNED':
       return 'إسناد التحصيل';
+    case 'UNCOLLECTED_DECIDED':
+      return 'أُغلق المتبقي بقرار (خصم من الراتب أو إعفاء)';
+    case 'UNCOLLECTED_DECISION_CANCELLED':
+      return 'إلغاء قرار المتبقي';
     default:
       return 'تحديث';
   }

@@ -58,6 +58,7 @@ import { RealtimeModule } from './modules/realtime/realtime.module';
 import { SupervisorsModule } from './modules/supervisors/supervisors.module';
 import { CrewRequestsModule } from './modules/crew-requests/crew-requests.module';
 import { HrModule } from './modules/hr/hr.module';
+import { UncollectedModule } from './modules/uncollected/uncollected.module';
 import { ComplaintsModule } from './modules/complaints/complaints.module';
 import { TripChatModule } from './modules/trip-chat/trip-chat.module';
 import { TablePreferencesModule } from './modules/table-preferences/table-preferences.module';
@@ -131,6 +132,7 @@ import { IntercityModule } from './modules/intercity/intercity.module';
     SupervisorsModule,
     CrewRequestsModule,
     HrModule,
+    UncollectedModule,
     ComplaintsModule,
     TripChatModule,
     TablePreferencesModule,

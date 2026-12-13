@@ -19,6 +19,9 @@ export type BookingEventAction =
   | 'PAYMENT_COLLECTED'
   /** «إسناد التحصيل»: who is responsible for collecting the journey's remaining was set, changed or cleared. */
   | 'COLLECTION_ASSIGNED'
+  /** «غير محصّل بعد الرحلة»: a manager closed the unpaid balance (salary deduction and/or waiver), or cancelled that decision. */
+  | 'UNCOLLECTED_DECIDED'
+  | 'UNCOLLECTED_DECISION_CANCELLED'
   | 'CANCELLATION_REQUESTED'
   | 'CANCELLATION_REJECTED'
   | 'CANCELLED'

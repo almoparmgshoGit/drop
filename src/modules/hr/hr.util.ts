@@ -136,6 +136,7 @@ export const ADJUSTMENT_LABELS: Record<string, string> = {
   CASH_SHORTAGE: 'عجز صندوق',
   DAMAGE: 'تلفيات',
   OTHER_DEDUCTION: 'خصم آخر',
+  UNCOLLECTED_BOOKING: 'مبلغ غير محصّل من حجز',
 };
 
 export const EARNING_CATEGORIES = ['BONUS', 'OVERTIME', 'OTHER_EARNING'] as const;

@@ -2138,6 +2138,20 @@ export const NOTIFICATION_CATALOG = {
       ur: { title: 'ہفتہ وار رپورٹ', body: '{{message}}' },
     },
   },
+  UNCOLLECTED_AWAITING_DECISION: {
+    audience: 'STAFF',
+    group: 'المكتب',
+    label: 'مبالغ غير محصّلة بعد انتهاء الرحلة',
+    trigger: 'تلقائيًا كل صباح، لمن يملك صلاحية قرار المبالغ غير المحصّلة، عن حجوزات فروعه التي انتهت رحلاتها وما زال عليها متبقٍ',
+    title: 'مبالغ غير محصّلة تنتظر قرارك',
+    body: '{{message}}',
+    variables: ['userName', 'message'],
+    requires: ['message'],
+    translations: {
+      en: { title: 'Uncollected balances await your decision', body: '{{message}}' },
+      ur: { title: 'غیر وصول شدہ رقوم آپ کے فیصلے کی منتظر ہیں', body: '{{message}}' },
+    },
+  },
 } satisfies Record<string, CatalogEntry>;
 
 export type NotificationEvent = keyof typeof NOTIFICATION_CATALOG;

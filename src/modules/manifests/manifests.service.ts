@@ -8,7 +8,7 @@ import { bookingHasStay, includesHousing } from '../../common/utils/booking-type
 import { tripSeatLayout } from '../../common/utils/bus-layout.util';
 import { goOnlyBookings, returningBookingIds, reverseSeatsSummary } from '../../common/utils/linked-seats.util';
 import { tripRatingSummaries } from '../../common/utils/trip-ratings.util';
-import { hotelBookingCost, paymentFigures } from '../../common/utils/payment.util';
+import { decisionClosure, hotelBookingCost, paymentFigures } from '../../common/utils/payment.util';
 import { passengerWeights } from '../../common/utils/housing-price.util';
 import { cityTripWhere, servedCity } from '../../common/utils/branch-city.util';
 import { PermissionScope, ScopeUser, bookingInScope, bookingWhere, canReachTrip, completeScopeUser, loadScopeFor } from '../../common/utils/permission-scope.util';
@@ -630,7 +630,7 @@ export class ManifestsService {
             refundAmount: true,
             externalRefunded: true,
             groupReference: true,
-            payment: { select: { amount: true, walletAmount: true, status: true, method: true } },
+            payment: { select: { amount: true, walletAmount: true, status: true, method: true, waivedAmount: true } },
             collections: { select: { amount: true, method: true, createdByName: true } },
             cashMovements: { where: { type: 'BOOKING_REFUND' }, select: { amount: true } },
             createdByName: true,
@@ -652,7 +652,8 @@ export class ManifestsService {
     });
     if (!trip) throw new NotFoundException('Trip not found');
 
-    const totals = { cash: 0, network: 0, transfer: 0, wallet: 0, retained: 0 };
+    // salaryDeduction / waived: balances closed by a manager's decision («غير محصّل بعد الرحلة»), never cash or card.
+    const totals = { cash: 0, network: 0, transfer: 0, wallet: 0, retained: 0, salaryDeduction: 0, waived: 0 };
     const places = new Map<string, { place: string; cash: number; network: number; transfer: number; wallet: number }>();
     // جرد المحصِّلين: who took each amount from the customer, read from the collection itself, not where the booking was made.
     const collectors = new Map<string, { name: string; cash: number; network: number; transfer: number; wallet: number }>();
@@ -678,12 +679,16 @@ export class ManifestsService {
         continue;
       }
 
+      // A salary deduction is not money taken: it and the waived part are counted apart.
+      const closure = decisionClosure(booking.payment, booking.collections);
+      const moneyRows = booking.collections.filter((row) => row.method !== 'SALARY_DEDUCTION');
+      const moneyIn = online - closure.salaryDeducted;
       // Money taken by staff is split by how each payment came in; anything else came in one way.
       const byChannel: Record<PaymentChannel, number> = { cash: 0, network: 0, transfer: 0 };
-      if (booking.collections.length > 0) {
-        booking.collections.forEach((row) => { byChannel[CHANNEL_BY_COLLECTION[row.method]] += toHalalas(row.amount); });
-      } else {
-        byChannel[CHANNEL_BY_METHOD[booking.payment?.method ?? ''] ?? 'network'] = online;
+      if (moneyRows.length > 0) {
+        moneyRows.forEach((row) => { byChannel[CHANNEL_BY_COLLECTION[row.method]] += toHalalas(row.amount); });
+      } else if (moneyIn > 0) {
+        byChannel[CHANNEL_BY_METHOD[booking.payment?.method ?? ''] ?? 'network'] = moneyIn;
       }
       const weights = passengerWeights(booking);
       const prices = allocate(toHalalas(booking.totalPrice), weights);
@@ -691,22 +696,24 @@ export class ManifestsService {
       const networkShares = allocate(byChannel.network, weights);
       const transferShares = allocate(byChannel.transfer, weights);
       const walletShares = allocate(wallet, weights);
+      const salaryShares = allocate(closure.salaryDeducted, weights);
+      const waivedShares = allocate(closure.waived, weights);
       // The stay carried on this booking, inside its price: each traveller's share, so the sheet can show the ticket and the stay apart.
       const housingShares = allocate(Math.min(toHalalas(booking.housingAmount ?? 0), toHalalas(booking.totalPrice)), weights);
       const place = booking.branch?.name ?? SOURCE_LABELS[booking.source] ?? 'غير محدد';
       const tally = places.get(place) ?? { place, cash: 0, network: 0, transfer: 0, wallet: 0 };
       // Staff collections name their collector; an app payment and the wallet go to whoever made the booking, else the app.
       const booker = booking.createdByName ?? SOURCE_LABELS[booking.source] ?? 'غير محدد';
-      if (booking.collections.length > 0) {
-        booking.collections.forEach((row) => collect(row.createdByName ?? booker, CHANNEL_BY_COLLECTION[row.method], toHalalas(row.amount)));
+      if (moneyRows.length > 0) {
+        moneyRows.forEach((row) => collect(row.createdByName ?? booker, CHANNEL_BY_COLLECTION[row.method], toHalalas(row.amount)));
       } else {
         (['cash', 'network', 'transfer'] as const).forEach((channel) => collect(booker, channel, byChannel[channel]));
       }
       collect(booker, 'wallet', wallet);
       // Who took this booking's money: each staff collector once, else whoever made it when anything came in.
-      const collectedBy = booking.collections.length > 0
-        ? [...new Set(booking.collections.map((row) => row.createdByName ?? booker))]
-        : online + wallet > 0 ? [booker] : [];
+      const collectedBy = moneyRows.length > 0
+        ? [...new Set(moneyRows.map((row) => row.createdByName ?? booker))]
+        : moneyIn + wallet > 0 ? [booker] : [];
       const route = bookingRoute(trip, booking);
       const cityKey = route.boardingCity.trim().toLowerCase();
       const cityTally = byCity.get(cityKey) ?? { city: route.boardingCity, passengers: 0, sales: 0 };
@@ -719,6 +726,8 @@ export class ManifestsService {
         totals.network += networkShares[idx];
         totals.transfer += transferShares[idx];
         totals.wallet += walletShares[idx];
+        totals.salaryDeduction += salaryShares[idx];
+        totals.waived += waivedShares[idx];
         tally.cash += cashShares[idx];
         tally.network += networkShares[idx];
         tally.transfer += transferShares[idx];
@@ -738,6 +747,11 @@ export class ManifestsService {
           network: toSar(networkShares[idx]),
           transfer: toSar(transferShares[idx]),
           wallet: toSar(walletShares[idx]),
+          /** «غير محصّل بعد الرحلة»: closed by a decision, charged to an employee's salary and / or waived; not cash. */
+          salaryDeduction: toSar(salaryShares[idx]),
+          waived: toSar(waivedShares[idx]),
+          closedByDecision: closure.closedByDecision,
+          decisionLabel: closure.label,
           isPaid,
           place,
           createdBy: booker,
@@ -756,7 +770,8 @@ export class ManifestsService {
     }
 
     const collected = totals.cash + totals.network + totals.transfer + totals.wallet;
-    const income = collected + totals.retained;
+    // What the employee's salary will pay back is the trip's income too; what was waived is not.
+    const income = collected + totals.retained + totals.salaryDeduction;
     const busRental = toHalalas(trip.busRentalPrice ?? 0);
     // The trip's own spending as its account counts it: lines entered on it, its custodies (open ones by what was entered so far)
     // and the general expenses named on it; a line posted to a hotel joins the hotel cost.
@@ -863,6 +878,8 @@ export class ManifestsService {
         transfer: toSar(totals.transfer),
         wallet: toSar(totals.wallet),
         retained: toSar(totals.retained),
+        salaryDeduction: toSar(totals.salaryDeduction),
+        waived: toSar(totals.waived),
         income: toSar(income),
         busRental: toSar(busRental),
         hotelCost: toSar(hotelCost),

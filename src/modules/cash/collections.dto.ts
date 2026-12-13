@@ -1,4 +1,5 @@
 import { CollectionMethod } from '@prisma/client';
+import { MONEY_COLLECTION_METHODS, MoneyCollectionMethod } from '../../common/utils/payment.util';
 import { Transform, Type } from 'class-transformer';
 import { ArrayMaxSize, Validate, ValidatorConstraint, ValidatorConstraintInterface, ValidationArguments, IsArray, IsEnum, IsIn, IsInt, IsNumber, IsOptional, IsString, Length, Max, MaxLength, Min, ValidateIf } from 'class-validator';
 
@@ -91,8 +92,8 @@ export class CollectionsQuery {
 }
 
 export class CollectPaymentDto {
-  @IsEnum(CollectionMethod, { message: 'طريقة الدفع غير صحيحة' })
-  method: CollectionMethod;
+  @IsIn(MONEY_COLLECTION_METHODS, { message: 'طريقة الدفع غير صحيحة' })
+  method: MoneyCollectionMethod;
 
   @IsNumber({ maxDecimalPlaces: 2 }, { message: 'المبلغ غير صحيح' })
   @Min(0.01, { message: 'المبلغ يجب أن يكون أكبر من صفر' })

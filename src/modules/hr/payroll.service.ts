@@ -53,7 +53,7 @@ export interface MonthEarnings {
   items: Item[];
 }
 
-const DEDUCTION_ORDER = ['PENALTY', 'ABSENCE', 'CASH_SHORTAGE', 'DAMAGE', 'OTHER_DEDUCTION'];
+const DEDUCTION_ORDER = ['PENALTY', 'ABSENCE', 'CASH_SHORTAGE', 'UNCOLLECTED_BOOKING', 'DAMAGE', 'OTHER_DEDUCTION'];
 
 const RUN_SELECT = {
   id: true,

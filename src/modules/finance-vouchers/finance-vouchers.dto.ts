@@ -1,4 +1,5 @@
 import { CollectionMethod, FinanceVoucherKind, FinanceVoucherStatus, GeneralExpenseCategory, ReceiptPurpose, VoucherParty, VoucherPostTarget } from '@prisma/client';
+import { MONEY_COLLECTION_METHODS, MoneyCollectionMethod } from '../../common/utils/payment.util';
 import { Transform, Type } from 'class-transformer';
 import { ArrayMaxSize, ArrayMinSize, IsArray, IsBoolean, IsEmail, IsEnum, IsIn, IsInt, IsNumber, IsOptional, IsString, Length, Matches, Max, MaxLength, Min, ValidateNested } from 'class-validator';
 
@@ -55,8 +56,8 @@ export class VoucherFormDto {
   @Max(9_999_999)
   amount: number;
 
-  @IsEnum(CollectionMethod, { message: 'طريقة الدفع غير صحيحة' })
-  method: CollectionMethod;
+  @IsIn(MONEY_COLLECTION_METHODS, { message: 'طريقة الدفع غير صحيحة' })
+  method: MoneyCollectionMethod;
 
   @IsOptional()
   @blankToUndefined()
