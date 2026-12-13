@@ -286,7 +286,7 @@ describe('Remaining balances and collection', () => {
       await makeBooking({ due: 70 });
       await collect(booking.id, { method: 'CASH', amount: 40, branchId }).expect(201);
       await collect(booking.id, { method: 'TRANSFER', amount: 30, reference: 'TR-1' }).expect(201);
-      const { totals, rows } = await manifests.getInventory(tripId);
+      const { totals, rows } = await manifests.getInventory({ userId: 'test', role: 'ADMIN', permissions: [] }, tripId);
       expect(totals).toMatchObject({ cash: 40, transfer: 30, network: 0, income: 70 });
       expect((rows as any[]).find((row) => row.cash === 40)).toMatchObject({ transfer: 30, isPaid: false });
     });
@@ -298,7 +298,7 @@ describe('Remaining balances and collection', () => {
       const booking = await makeBooking({ due: 100 });
       await collect(booking.id, { method: 'CASH', amount: 100, branchId }).expect(201);
       await prisma.$transaction((tx) => cancellation.cancel(tx, booking.id, { refundAmount: 0 }));
-      expect((await manifests.getInventory(tripId)).totals.retained).toBe(100);
+      expect((await manifests.getInventory({ userId: 'test', role: 'ADMIN', permissions: [] }, tripId)).totals.retained).toBe(100);
     });
 
     it('does not count unpaid money as collected on the dashboard', async () => {

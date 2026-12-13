@@ -1,8 +1,10 @@
-import { Body, Controller, Delete, Get, Param, Post, Req } from '@nestjs/common';
+import { Body, Controller, Delete, ForbiddenException, Get, NotFoundException, Param, Post, Req } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { IsInt, IsString, Max, MaxLength, Min } from 'class-validator';
 import { RequirePermission } from '../../common/decorators/auth.decorators';
 import { WaitlistService } from '../../common/services/waitlist.service';
+import { PrismaService } from '../../common/services/prisma.service';
+import { canReachTrip } from '../../common/utils/permission-scope.util';
 
 class JoinWaitlistDto {
   @IsString()
@@ -19,7 +21,17 @@ class JoinWaitlistDto {
 @Controller('waitlist')
 @ApiBearerAuth()
 export class WaitlistController {
-  constructor(private waitlist: WaitlistService) {}
+  constructor(
+    private waitlist: WaitlistService,
+    private prisma: PrismaService,
+  ) {}
+
+  /** An entry's trip must be one of the employee's cities' (Trip.ownerCityId; 2026-12-13). */
+  private async assertEntryReach(user: Parameters<typeof canReachTrip>[0], id: string) {
+    const entry = await this.prisma.waitlistEntry.findUnique({ where: { id }, select: { trip: { select: { ownerCityId: true } } } });
+    if (!entry) throw new NotFoundException('الطلب غير موجود');
+    if (!canReachTrip(user, entry.trip)) throw new ForbiddenException('هذه الرحلة خارج نطاق مدينتك');
+  }
 
   @Post()
   @ApiOperation({ summary: 'Join the waiting list of a full trip' })
@@ -49,14 +61,16 @@ export class WaitlistController {
   @Post('admin/:id/offer')
   @RequirePermission('trips.manage')
   @ApiOperation({ summary: 'Offer free seats to a waiting entry now' })
-  offerNow(@Req() req, @Param('id') id: string) {
+  async offerNow(@Req() req, @Param('id') id: string) {
+    await this.assertEntryReach(req.user, id);
     return this.waitlist.offerNow(id, req.user.name ?? null);
   }
 
   @Delete('admin/:id')
   @RequirePermission('trips.manage')
   @ApiOperation({ summary: 'Remove an entry from the waiting list' })
-  remove(@Req() req, @Param('id') id: string) {
+  async remove(@Req() req, @Param('id') id: string) {
+    await this.assertEntryReach(req.user, id);
     return this.waitlist.remove(id, req.user.name ?? null);
   }
 }

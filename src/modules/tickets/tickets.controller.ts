@@ -223,6 +223,7 @@ export class TicketsController {
   @RequirePermission('trips.start')
   @ApiOperation({ summary: 'The office starts a trip from the dashboard, for a crew that cannot press start in the app' })
   async startTripFromOffice(@Req() req, @Param('tripId') tripId: string) {
+    await this.ticketsService.assertTripInReach(req.user, tripId);
     return this.ticketsService.startTrip(req.user, tripId, { fromOffice: true });
   }
 
@@ -244,6 +245,7 @@ export class TicketsController {
   @RequirePermission('trips.start')
   @ApiOperation({ summary: 'The office stops a trip that has started; it can be resumed, cancelled or deleted later' })
   async stopTrip(@Req() req, @Param('tripId') tripId: string) {
+    await this.ticketsService.assertTripInReach(req.user, tripId);
     return this.ticketsService.stopTrip(req.user, tripId);
   }
 
@@ -251,14 +253,15 @@ export class TicketsController {
   @RequirePermission('trips.start')
   @ApiOperation({ summary: 'The office resumes a stopped trip where the crew last reported it' })
   async resumeTrip(@Req() req, @Param('tripId') tripId: string) {
+    await this.ticketsService.assertTripInReach(req.user, tripId);
     return this.ticketsService.resumeTrip(req.user, tripId);
   }
 
   @Get('reports')
   @RequirePermission('manifests.view')
   @ApiOperation({ summary: 'Latest incidents reported by trip crews' })
-  async getReports() {
-    return this.ticketsService.getReports();
+  async getReports(@Req() req) {
+    return this.ticketsService.getReports(req.user);
   }
 
   @Get('manifest/:tripId')

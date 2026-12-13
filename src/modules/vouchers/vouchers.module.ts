@@ -22,6 +22,7 @@ import { Transform, Type } from 'class-transformer';
 import { IsBoolean, IsIn, IsInt, IsNumber, IsOptional, IsString, Length, Matches, Max, MaxLength, Min, ValidateNested } from 'class-validator';
 import * as crypto from 'crypto';
 import { RequirePermission } from '../../common/decorators/auth.decorators';
+import { ScopeUser, customerWhere, scopeFor } from '../../common/utils/permission-scope.util';
 import { LoyaltyService } from '../../common/services/loyalty.service';
 import { formatSar, NotificationsService } from '../../common/services/notifications.service';
 import { PrismaService } from '../../common/services/prisma.service';
@@ -159,9 +160,11 @@ export class VouchersService {
     return this.toAdmin(updated);
   }
 
-  async cards(voucherId: string, query: CardsQuery) {
+  async cards(voucherId: string, query: CardsQuery, actor?: ScopeUser) {
     const now = new Date();
-    const where: Prisma.VoucherCardWhereInput = { voucherId };
+    // «فرعه / مدينته» (loyalty.view): the cards bought by customers in reach (a booking in reach); every card for ALL.
+    const scope = actor ? scopeFor(actor, 'loyalty.view') : ({ kind: 'ALL' } as const);
+    const where: Prisma.VoucherCardWhereInput = { voucherId, ...(scope.kind !== 'ALL' && { purchase: { buyer: customerWhere(scope) } }) };
     if (query.status === 'REDEEMED') where.redeemedAt = { not: null };
     if (query.status === 'AVAILABLE') Object.assign(where, { redeemedAt: null, expiresAt: { gt: now } });
     if (query.status === 'EXPIRED') Object.assign(where, { redeemedAt: null, expiresAt: { lte: now } });
@@ -390,8 +393,8 @@ export class VouchersAdminController {
   @Get(':id/cards')
   @RequirePermission('loyalty.view')
   @ApiOperation({ summary: 'Cards sold of a voucher, with who bought and who redeemed each' })
-  cards(@Param('id') id: string, @Query() query: CardsQuery) {
-    return this.vouchers.cards(id, query);
+  cards(@Req() req, @Param('id') id: string, @Query() query: CardsQuery) {
+    return this.vouchers.cards(id, query, req.user);
   }
 }
 

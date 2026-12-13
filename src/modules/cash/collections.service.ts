@@ -13,6 +13,10 @@ import { PAID_PAYMENT_STATUSES, paymentFigures } from '../../common/utils/paymen
 import { riyadhDayRange, startOfRiyadhDay } from '../../common/utils/time.util';
 import { toHalalas, toSar } from '../bookings/bookings.service';
 import { CashActor, CashService } from './cash.service';
+import { assertBranchInScope, bookingInScope, bookingWhere, branchIdWhere, loadScopeFor } from '../../common/utils/permission-scope.util';
+
+/** The collection permissions whose «مدينته» reaches every branch of the employee's cities (was cash.all_branches). */
+const COLLECTION_SCOPE_KEYS = ['collections.view', 'collections.collect', 'collections.assign'];
 import { EXTRA_RANKS_SELECT, permissionsOf } from '../../common/permissions';
 import { AssignCollectorDto, AssignmentReportQuery, CollectionPeriod, CollectionStage, CollectionsQuery, CollectPaymentDto } from './collections.dto';
 
@@ -123,14 +127,14 @@ export class CollectionsService {
 
   async list(actor: CashActor, query: CollectionsQuery) {
     const now = new Date();
-    // Any cashier collects from any customer: a search reaches every booking (other branches, the app, marketers).
-    // «كل الفروع» shows every branch's unpaid bookings to anyone who collects (client note 4: any cashier collects any booking).
-    const everyBranch = !!query.allBranches && !query.branchId && actor.permissions.includes('collections.collect');
-    // Searching past the branch is for whoever collects (collections.collect); anyone else's search stays inside their branch.
-    const searching = (!!query.q?.trim() && !query.branchId && actor.permissions.includes('collections.collect')) || everyBranch;
+    // «فرعه / مدينته» (2026-12-13): the list holds the bookings in reach of collections.view; a search by whoever collects
+    // reaches what collections.collect reaches (their branch, or their cities at «مدينته»), never every branch. The old
+    // «كل الفروع» switch (allBranches) and the search's company-wide reach are gone; allBranches is ignored when sent.
+    const searching = !!query.q?.trim() && actor.permissions.includes('collections.collect');
+    const keys = searching ? ['collections.view', 'collections.collect'] : ['collections.view'];
     // «المسندة لي» reaches the bookings assigned to them, whatever branch made them.
     const mine = !!query.mine;
-    const branchScope = searching || mine ? {} : await this.branchScope(actor, query.branchId);
+    const branchScope = mine ? {} : await this.branchScope(actor, query.branchId, keys);
     // Whoever a booking's collection was assigned to sees it in their lists, from any branch.
     const scope: Prisma.BookingWhereInput = mine
       ? assignedTo(actor.userId)
@@ -285,8 +289,10 @@ export class CollectionsService {
     };
   }
 
-  /** Any booking may be collected, whatever branch made it; the cash goes into the collector's own box under their name. */
+  /** A booking in the collector's reach is collected; the cash goes into the collector's own box under their name. */
   async collect(actor: CashActor, bookingId: string, dto: CollectPaymentDto) {
+    // A booking in reach of collections.collect (their branch, or their cities at «مدينته»), or one assigned to them.
+    await this.assertBookingCollectible(actor, bookingId);
     if (dto.method === 'CASH') await this.cash.assertBranchAccess(actor, dto.branchId!);
     // The booking's other records come from its group, whatever the screen sent: it is always collected as one total.
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
@@ -436,25 +442,34 @@ export class CollectionsService {
     return { followUpNote: note || null };
   }
 
-  /** Staff without all-branch access only ever see bookings of their own branch. */
-  async branchScope(actor: CashActor, branchId?: string): Promise<Prisma.BookingWhereInput> {
-    if (actor.permissions.includes('cash.all_branches')) return branchId ? { branchId } : {};
-    const me = await this.prisma.user.findUnique({ where: { id: actor.userId }, select: { branchId: true } });
-    if (!me?.branchId || (branchId && branchId !== me.branchId)) throw new ForbiddenException('هذا الفرع خارج نطاق صلاحيتك');
+  /**
+   * Staff see the bookings of their own branch, or of every branch of their cities (and their cities' app bookings) when
+   * a collection permission is «مدينته»; everything for an admin or cities.all.
+   */
+  async branchScope(actor: CashActor, branchId?: string, keys: readonly string[] = ['collections.view']): Promise<Prisma.BookingWhereInput> {
+    // `keys`: the endpoint's own permissions; one of them «مدينته» reaches every branch of the employee's cities.
+    const scope = await loadScopeFor(this.prisma, actor, keys);
+    if (scope.kind === 'ALL') return branchId ? { branchId } : {};
+    if (scope.kind === 'BRANCH' && !scope.branchId) throw new ForbiddenException('هذا الفرع خارج نطاق صلاحيتك');
+    if (branchId) {
+      assertBranchInScope(scope, branchId);
+      return { branchId };
+    }
     // A marketer's own booking belongs to no branch: every branch collects it.
-    return { OR: [{ branchId: me.branchId }, { branchId: null, marketerId: { not: null } }] };
+    return { OR: [bookingWhere(scope), { branchId: null, marketerId: { not: null } }] };
   }
 
   /**
-   * Any cashier collects any booking, whatever branch made it (client note 4), so whoever collects may also print its
-   * receipt and keep its follow-up note. Everyone else keeps the branch limit.
+   * Whoever collects works on the bookings in reach of `keys` (collections.collect by default: their branch, or their
+   * cities at «مدينته»), and on any booking whose collection is assigned to them. Behaviour change (2026-12-13): holding
+   * collections.collect no longer reaches every branch's bookings (was client note 4).
    */
-  async assertBookingCollectible(actor: CashActor, bookingId: string) {
+  async assertBookingCollectible(actor: CashActor, bookingId: string, keys: readonly string[] = ['collections.collect']) {
     const booking = await this.prisma.booking.findUnique({ where: { id: bookingId }, select: { id: true, collectionAssigneeId: true } });
     if (!booking) throw new NotFoundException('الحجز غير موجود');
     // Whoever a booking's collection was assigned to works on it from any branch.
-    if (actor.permissions.includes('collections.collect') || booking.collectionAssigneeId === actor.userId) return;
-    return this.assertBookingVisible(actor, bookingId);
+    if (booking.collectionAssigneeId === actor.userId) return;
+    return this.assertBookingVisible(actor, bookingId, keys);
   }
 
   // ---------------------------------------------------------------- «إسناد التحصيل» (client note 9)
@@ -523,7 +538,7 @@ export class CollectionsService {
    * «تقرير إسناد التحصيل»: per assigned employee, the journeys assigned in the period, what came in on them since the
    * assignment (by anyone, and by the assignee), and what is still open, counted like the collection list (legOwed: live,
    * unpaid records, marketer bookings awaiting approval left out). Money taken on a record that was later cancelled or
-   * refunded is not counted as collected. Scope: the actor's branch (every branch with cash.all_branches), plus whatever
+   * refunded is not counted as collected. Scope: the actor's branch ((every branch of their cities when a collection permission is «مدينته»), plus whatever
    * the actor assigned or was assigned, from any branch. Without a branch, only those.
    */
   async assignmentReport(actor: CashActor, query: AssignmentReportQuery) {
@@ -531,7 +546,7 @@ export class CollectionsService {
     const end = query.to ? riyadhDayRange(query.to)?.end : undefined;
     let branch: Prisma.BookingWhereInput | null;
     try {
-      branch = await this.branchScope(actor, query.branchId);
+      branch = await this.branchScope(actor, query.branchId, ['collections.view', 'collections.assign']);
     } catch (error) {
       if (!(error instanceof ForbiddenException) || query.branchId) throw error;
       branch = null;
@@ -597,11 +612,17 @@ export class CollectionsService {
     };
   }
 
-  /** Who a collection can be assigned to: active staff (not blocked, not suspended or terminated, not an inactive driver) who collect, or an admin. */
-  async assignableEmployees(onlyId?: string) {
+  /**
+   * Who a collection can be assigned to: active staff (not blocked, not suspended or terminated, not an inactive driver) who
+   * collect, or an admin — of the branches in reach of the assigner's collections.assign (their own branch, or every branch
+   * of their cities at «مدينته»; everyone for an admin or cities.all).
+   */
+  async assignableEmployees(actor: CashActor | null, onlyId?: string) {
+    const reach = actor ? await loadScopeFor(this.prisma, actor, ['collections.assign']) : ({ kind: 'ALL' } as const);
     const users = await this.prisma.user.findMany({
       where: {
         ...(onlyId && { id: onlyId }),
+        ...branchIdWhere(reach),
         role: { not: 'PASSENGER' },
         blockedAt: null,
         AND: [
@@ -633,14 +654,16 @@ export class CollectionsService {
    * changes or clears that). Set on every record of the journey, as its money is one total. No money moves: whoever
    * collects still takes it into their own box. Each change is kept in the booking's history.
    *
-   * Anyone with collections.assign may assign any branch's booking (the same reach collections.collect has to collect it),
-   * so the button is offered on every row they see. Bookings.updatedAt is left as it was: an assignment is not an edit of
+   * collections.assign reaches the bookings (and employees) of the assigner's branch, or of their cities at «مدينته»
+   * (2026-12-13: no longer every branch). Bookings.updatedAt is left as it was: an assignment is not an edit of
    * the booking, and must not make an open edit form report a conflict.
    */
   async assignCollector(actor: CashActor, bookingId: string, dto: AssignCollectorDto) {
     const userId = dto.userId?.trim() || null;
     const note = dto.note?.trim() || null;
-    const assignee = userId ? (await this.assignableEmployees(userId))[0] ?? null : null;
+    // The booking and the employee both in reach of the assigner's collections.assign.
+    await this.assertBookingVisible(actor, bookingId, ['collections.assign']);
+    const assignee = userId ? (await this.assignableEmployees(actor, userId))[0] ?? null : null;
     if (userId && !assignee) throw new BadRequestException('اختر موظفًا نشطًا له صلاحية التحصيل');
 
     return this.prisma.$transaction(async (tx) => {
@@ -721,13 +744,13 @@ export class CollectionsService {
     }, TX_OPTIONS);
   }
 
-  async assertBookingVisible(actor: CashActor, bookingId: string) {
-    const booking = await this.prisma.booking.findUnique({ where: { id: bookingId }, select: { branchId: true, marketerId: true } });
+  /** Refuses a booking out of reach of `keys` (a marketer's own booking, with no branch, is served by every branch). */
+  async assertBookingVisible(actor: CashActor, bookingId: string, keys: readonly string[] = COLLECTION_SCOPE_KEYS) {
+    const booking = await this.prisma.booking.findUnique({ where: { id: bookingId }, select: { branchId: true, marketerId: true, source: true, sellingCityId: true, trip: { select: { ownerCityId: true } } } });
     if (!booking) throw new NotFoundException('الحجز غير موجود');
-    if (actor.permissions.includes('cash.all_branches')) return;
     // A marketer's own booking belongs to no branch: any branch may collect it.
     if (!booking.branchId && booking.marketerId) return;
-    const me = await this.prisma.user.findUnique({ where: { id: actor.userId }, select: { branchId: true } });
-    if (!me?.branchId || me.branchId !== booking.branchId) throw new ForbiddenException('هذا الحجز خارج نطاق صلاحيتك');
+    const scope = await loadScopeFor(this.prisma, actor, keys);
+    if (!bookingInScope(scope, booking)) throw new ForbiddenException('هذا الحجز خارج نطاق صلاحيتك');
   }
 }

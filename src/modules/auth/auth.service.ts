@@ -16,7 +16,8 @@ import * as argon2 from 'argon2';
 import * as crypto from 'crypto';
 import { OAuth2Client, TokenPayload } from 'google-auth-library';
 import { PrismaService } from '../../common/services/prisma.service';
-import { EXTRA_RANKS_SELECT, permissionsOf } from '../../common/permissions';
+import { EXTRA_RANKS_SELECT, cityPermissionsOf, permissionsOf } from '../../common/permissions';
+import { SCOPE_KEYS } from '../../common/utils/permission-scope.util';
 import { RedisService } from '../../common/services/redis.service';
 import { AppSettingsService } from '../../common/services/app-settings.service';
 import { normalizeSaudiPhone } from '../../common/utils/phone.util';
@@ -50,8 +51,11 @@ const passwordFingerprint = (passwordHash: string) => crypto.createHash('sha256'
 /** Shows the employee which number the code went to without printing all of it: +966 •• ••• 4580. */
 const maskPhone = (phone: string) => `${phone.slice(0, 4)} •• ••• ${phone.slice(-4)}`;
 
-/** Permissions that let an employee work in any branch, so they start in all branches and may switch inside the panel. */
-const ALL_BRANCHES_PERMISSIONS = ['bookings.all_branches', 'cash.all_branches'];
+/**
+ * Permissions that, held «مدينته» (or with cities.all), let an employee work in every branch of their cities, so they
+ * start in all branches and may switch inside the panel (was bookings.all_branches / cash.all_branches).
+ */
+const ALL_BRANCHES_PERMISSIONS: readonly string[] = [...SCOPE_KEYS.bookings, ...SCOPE_KEYS.cash];
 
 /** What the panel adds to a staff sign-in: the token of a device remembered earlier. The branch is never the client's choice. */
 export interface PanelLoginOptions {
@@ -351,8 +355,8 @@ export class AuthService {
   }
 
   private worksInEveryBranch(user: BranchAccount) {
-    const permissions = permissionsOf(user);
-    return ALL_BRANCHES_PERMISSIONS.some((key) => permissions.includes(key));
+    if (user.role === 'ADMIN' || permissionsOf(user).includes(CITIES_ALL)) return true;
+    return cityPermissionsOf(user).some((key) => ALL_BRANCHES_PERMISSIONS.includes(key));
   }
 
   /**

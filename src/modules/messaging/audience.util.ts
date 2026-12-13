@@ -1,5 +1,6 @@
 import { BadRequestException } from '@nestjs/common';
 import { BookingKind, Prisma, PrismaClient } from '@prisma/client';
+import { PermissionScope, customerWhere } from '../../common/utils/permission-scope.util';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const WEEK_MS = 7 * DAY_MS;
@@ -64,6 +65,14 @@ export interface AudienceFilters {
   notActiveDays?: number;
   hasAppDevice?: boolean;
   excludeOpenComplaints?: boolean;
+
+  // ---- Set by the server, never by the sender ----
+  /**
+   * «فرعه / مدينته» (2026-12-13): the reach of the employee who saved or sent the message (notifications.campaigns):
+   * only customers with a booking at their branch, or their cities' branches when held «مدينته». Absent for an admin or
+   * cities.all (everyone). Stored with the filters so a scheduled send keeps it.
+   */
+  reach?: Exclude<PermissionScope, { kind: 'ALL' }>;
 }
 
 const SAUDI_OFFSET_MS = 3 * 60 * 60 * 1000;
@@ -205,6 +214,7 @@ export function audienceWhere(filters: AudienceFilters, isMarketing: boolean, no
   if (filters.notActiveDays) where.push({ OR: [{ lastLoginAt: null }, { lastLoginAt: { lt: new Date(now.getTime() - filters.notActiveDays * DAY_MS) } }] });
   if (filters.hasAppDevice) where.push({ pushTokens: { some: {} } });
   if (filters.excludeOpenComplaints) where.push({ customerComplaints: { none: { status: 'OPEN' } } });
+  if (filters.reach && (filters.reach.kind === 'CITY' || filters.reach.kind === 'BRANCH')) where.push(customerWhere(filters.reach));
   where.push(...aggregates);
   if (isMarketing) where.push({ marketingOptOutAt: null });
   return { AND: where };

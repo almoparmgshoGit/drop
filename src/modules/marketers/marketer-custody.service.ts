@@ -13,6 +13,7 @@ import { sellingMarketer, SellingMarketer } from './marketer-booking.util';
 import { allocateOldestFirst, capMessage, custodyLimits, custodyStanding, custodyStandings, lockMarketer, overCap } from './marketer-custody.util';
 import { CustodyCashDto, CustodyTransferDto, MarketerCollectDto } from './marketers.dto';
 import { MarketerActor } from './marketers.service';
+import { MARKETER_CUSTODY_KEYS, assertMarketerInScope, marketerScopeWhere } from './marketer-scope.util';
 
 const TX_OPTIONS = { maxWait: 10_000, timeout: 30_000 };
 const sar = (value: number) => Math.round(value) / 100;
@@ -121,14 +122,16 @@ export class MarketerCustodyService {
   // ───────────────────────── the office's side ─────────────────────────
 
   /** Every marketer with custody, or a pending transfer, for «عهد المسوّقين». */
-  async overview() {
+  async overview(actor?: MarketerActor) {
+    // «فرعه / مدينته» (marketers.custody): the marketers tied to the employee's branch / cities (marketer-scope.util).
+    const reach = await marketerScopeWhere(this.prisma, actor, MARKETER_CUSTODY_KEYS);
     const ids = (
-      await this.prisma.marketerCollection.groupBy({ by: ['marketerId'] })
+      await this.prisma.marketerCollection.groupBy({ by: ['marketerId'], where: { marketer: reach } })
     ).map((row) => row.marketerId);
     const [standings, marketers, pending] = await Promise.all([
       custodyStandings(this.prisma, ids),
       this.prisma.marketer.findMany({ where: { id: { in: ids } }, select: { id: true, code: true, name: true, status: true, custodyLimit: true, custodyMaxDays: true } }),
-      this.prisma.marketerSettlement.count({ where: { status: 'PENDING' } }),
+      this.prisma.marketerSettlement.count({ where: { status: 'PENDING', marketer: reach } }),
     ]);
     const rows = [];
     for (const marketer of marketers) {
@@ -157,14 +160,16 @@ export class MarketerCustodyService {
     };
   }
 
-  async ofMarketer(marketerId: string) {
+  async ofMarketer(marketerId: string, actor?: MarketerActor) {
     if (!(await this.prisma.marketer.count({ where: { id: marketerId } }))) throw new NotFoundException('المسوّق غير موجود');
+    if (actor) await assertMarketerInScope(this.prisma, actor, marketerId, MARKETER_CUSTODY_KEYS);
     return this.view(marketerId, null);
   }
 
   /** A cashier takes the marketer's custody in cash into their own open box, as that branch's booking cash. */
   async receiveCash(actor: MarketerActor, marketerId: string, dto: CustodyCashDto) {
     await this.cash.assertBranchAccess(actor, dto.branchId);
+    await assertMarketerInScope(this.prisma, actor, marketerId, MARKETER_CUSTODY_KEYS);
     const idempotencyKey = `${actor.userId}:${dto.idempotencyKey}`;
     const repeated = await this.prisma.marketerSettlement.findUnique({ where: { idempotencyKey }, select: { id: true } });
     if (repeated) return this.settlementRow(repeated.id);
@@ -215,7 +220,7 @@ export class MarketerCustodyService {
 
   /** The office records a transfer the marketer made: confirmed at once, since the office saw it in the account. */
   async recordTransferFor(actor: MarketerActor, marketerId: string, dto: CustodyTransferDto, file?: UploadedInvoice) {
-    if (!(await this.prisma.marketer.count({ where: { id: marketerId } }))) throw new NotFoundException('المسوّق غير موجود');
+    await assertMarketerInScope(this.prisma, actor, marketerId, MARKETER_CUSTODY_KEYS);
     return this.createTransfer(actor, marketerId, dto, file, true);
   }
 
@@ -223,6 +228,7 @@ export class MarketerCustodyService {
     await this.prisma.$transaction(async (tx) => {
       const row = await tx.marketerSettlement.findUnique({ where: { id: settlementId }, select: { marketerId: true } });
       if (!row) throw new NotFoundException('التحويل غير موجود');
+      await assertMarketerInScope(tx, actor, row.marketerId, MARKETER_CUSTODY_KEYS);
       await lockMarketer(tx, row.marketerId);
       const { count } = await tx.marketerSettlement.updateMany({
         where: { id: settlementId, status: 'PENDING' },
@@ -238,6 +244,7 @@ export class MarketerCustodyService {
     await this.prisma.$transaction(async (tx) => {
       const row = await tx.marketerSettlement.findUnique({ where: { id: settlementId }, select: { marketerId: true } });
       if (!row) throw new NotFoundException('التحويل غير موجود');
+      await assertMarketerInScope(tx, actor, row.marketerId, MARKETER_CUSTODY_KEYS);
       await lockMarketer(tx, row.marketerId);
       const { count } = await tx.marketerSettlement.updateMany({
         where: { id: settlementId, status: 'PENDING' },
@@ -250,8 +257,9 @@ export class MarketerCustodyService {
   }
 
   /** Pending bank transfers, oldest first, for the office to confirm. */
-  async pendingTransfers() {
-    const rows = await this.prisma.marketerSettlement.findMany({ where: { status: 'PENDING' }, orderBy: { createdAt: 'asc' }, take: 200, select: { id: true } });
+  async pendingTransfers(actor?: MarketerActor) {
+    const reach = await marketerScopeWhere(this.prisma, actor, MARKETER_CUSTODY_KEYS);
+    const rows = await this.prisma.marketerSettlement.findMany({ where: { status: 'PENDING', marketer: reach }, orderBy: { createdAt: 'asc' }, take: 200, select: { id: true } });
     return Promise.all(rows.map((row) => this.settlementRow(row.id)));
   }
 
@@ -262,6 +270,8 @@ export class MarketerCustodyService {
     if (!actor.permissions.includes('marketers.custody') && actor.role !== 'ADMIN') {
       const seller = await sellingMarketer(this.prisma, actor);
       if (seller?.id !== row.marketerId) throw new ForbiddenException('ليست لديك صلاحية لعرض هذا الإيصال');
+    } else {
+      await assertMarketerInScope(this.prisma, actor, row.marketerId, MARKETER_CUSTODY_KEYS);
     }
     return { data: row.receiptData, fileName: row.receiptName ?? 'receipt', mimeType: row.receiptType ?? 'application/octet-stream', size: row.receiptData.length };
   }

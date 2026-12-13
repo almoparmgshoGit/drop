@@ -456,9 +456,13 @@ export class TripReportsService {
     return { unacknowledged: items.filter((row) => !row.acknowledgedAt), acknowledged: items.filter((row) => row.acknowledgedAt) };
   }
 
-  async attachmentForOffice(id: string) {
+  async attachmentForOffice(id: string, actor?: { userId: string }) {
     const file = await this.prisma.tripReportAttachment.findUnique({ where: { id } });
     if (!file) throw new NotFoundException('الملف غير موجود');
+    // A file of a report on another city's trip reads as missing (2026-12-13).
+    if (actor) await this.assertInScope(actor, file.reportId).catch(() => {
+      throw new NotFoundException('الملف غير موجود');
+    });
     return file;
   }
 

@@ -5,7 +5,8 @@ import { PrismaService } from '../../common/services/prisma.service';
 import { riyadhDate } from '../../common/utils/time.util';
 import { toHalalas, toSar } from '../bookings/bookings.service';
 import { assertCityMonthOpen } from '../closings/period-lock';
-import { actorCityAccess, branchBoxName, cityBoxOf, ensureBranchBox } from './cash-box.util';
+import { actorCityAccess, branchBoxName, managedCityIds, cityBoxOf, ensureBranchBox } from './cash-box.util';
+import { isWide, scopeFor } from '../../common/utils/permission-scope.util';
 import { CashActor, CashService, readInvoiceFiles, UploadedInvoice } from './cash.service';
 import { BranchToCityDto, CityToBranchDto, CityToOwnerDto, ReceiveTransferDto, ReverseTransferDto, TransfersQuery } from './cash-transfers.dto';
 import { CityBoxService } from './city-box.service';
@@ -182,19 +183,24 @@ export class CashTransfersService {
   }
 
   /**
-   * Which transfers the caller sees: those over money (owner, accounts, cash over every branch, city box) see their cities'
-   * transfers, every city with cities.all; anyone else sees what their own branch sent or was sent.
+   * Which transfers the caller sees: whoever holds a transfer or box permission «مدينته» sees their cities' transfers,
+   * every city with cities.all; anyone else sees what their own branch sent or was sent. Behaviour change (2026-12-13):
+   * owner.confirm, cash.all_branches and the other keys no longer widen on their own.
    */
   async scope(actor: CashActor): Promise<{ where: Prisma.CashRemittanceWhereInput; branchIds: string[] | null; cityIds: string[] | null }> {
-    const wide = ['cash.all_branches', 'owner.confirm', 'remittances.match', 'city_box.view', 'city_box.operate', 'cash.overview'].some((permission) => actor.permissions.includes(permission));
+    const wide = isWide(scopeFor(actor, ['remittances.view', 'remittances.create', 'remittances.match', 'cash.view', 'cash.overview', 'city_box.view', 'city_box.operate']));
     if (wide) {
       const limit = await actorCityAccess(this.prisma, actor);
       if (limit.all) return { where: {}, branchIds: null, cityIds: null };
       return { where: { OR: [{ cityId: { in: limit.cityIds } }, { branchId: { in: limit.branchIds } }, { toBranchId: { in: limit.branchIds } }] }, branchIds: limit.branchIds, cityIds: limit.cityIds };
     }
-    const me = await this.prisma.user.findUnique({ where: { id: actor.userId }, select: { branchId: true } });
+    const [me, managed] = await Promise.all([
+      this.prisma.user.findUnique({ where: { id: actor.userId }, select: { branchId: true } }),
+      // A city's treasurer or manager (CityStaff) follows their own city box's transfers.
+      managedCityIds(this.prisma, actor.userId),
+    ]);
     const own = me?.branchId ?? '__none__';
-    return { where: { OR: [{ branchId: own }, { toBranchId: own }] }, branchIds: me?.branchId ? [me.branchId] : [], cityIds: [] };
+    return { where: { OR: [{ branchId: own }, { toBranchId: own }, ...(managed.length ? [{ cityId: { in: managed } }] : [])] }, branchIds: me?.branchId ? [me.branchId] : [], cityIds: managed };
   }
 
   async list(actor: CashActor, query: TransfersQuery) {

@@ -15,6 +15,8 @@ import { EXPO_TOKEN_PATTERN, PushService } from '../../common/services/push.serv
 import { approvedWhatsAppTemplates, templateWording } from '../../common/services/notifications.service';
 import { toWhatsAppText, WhatsAppError, WhatsAppService } from '../../common/services/whatsapp.service';
 import { normalizeSaudiPhone } from '../../common/utils/phone.util';
+import { ScopeUser, scopeFor } from '../../common/utils/permission-scope.util';
+import { staffWhere } from '../../common/utils/customer-scope.util';
 import { randomUUID } from 'crypto';
 
 const DEFAULT_PAGE_SIZE = 30;
@@ -91,7 +93,7 @@ class RegisterPushTokenDto extends PushTokenDto {
   @IsOptional() @IsIn(['customer', 'team']) app?: string;
 }
 
-interface Sender {
+interface Sender extends ScopeUser {
   userId: string;
   permissions: string[];
 }
@@ -157,7 +159,8 @@ class NotificationsCenterService {
   /** The sections this sender works in, each with the other active staff who also hold a permission there. */
   async sendableSections(sender: Sender) {
     const staff = await this.prisma.user.findMany({
-      where: { role: { not: 'PASSENGER' }, id: { not: sender.userId }, NOT: { driverProfile: { is: { isActive: false } } } },
+      // «فرعه / مدينته» (notifications.send): the staff of the sender's branch, or their cities' branches when held «مدينته».
+      where: { ...staffWhere(scopeFor(sender, 'notifications.send')), id: { not: sender.userId }, NOT: { driverProfile: { is: { isActive: false } } } },
       select: { id: true, name: true, role: true, extraPermissions: true, revokedPermissions: true, rank: { select: { name: true, permissions: true, canSupervise: true, canDrive: true, job: { select: { permissions: true } } } }, extraRanks: EXTRA_RANKS_SELECT },
       orderBy: { name: 'asc' },
     });

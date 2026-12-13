@@ -24,7 +24,7 @@ import {
   ValidateIf,
   ValidateNested,
 } from 'class-validator';
-import { ALL_SCOPED_PERMISSIONS } from '../../common/permissions';
+import { ALL_STORABLE_PERMISSIONS } from '../../common/permissions';
 import { CITY_MAX_LENGTH, GENDERS, NATIONALITIES, OTHER_CITY } from '../../common/profile-options';
 import { ID_TYPES } from '../../common/utils/identity.util';
 
@@ -129,12 +129,12 @@ export class UpdateAccessDto {
 
   @IsArray()
   @ArrayUnique()
-  @IsIn(ALL_SCOPED_PERMISSIONS, { each: true })
+  @IsIn(ALL_STORABLE_PERMISSIONS, { each: true })
   extraPermissions: string[];
 
   @IsArray()
   @ArrayUnique()
-  @IsIn(ALL_SCOPED_PERMISSIONS, { each: true })
+  @IsIn(ALL_STORABLE_PERMISSIONS, { each: true })
   revokedPermissions: string[];
 }
 

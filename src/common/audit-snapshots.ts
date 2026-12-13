@@ -1,7 +1,7 @@
 import { Prisma } from '@prisma/client';
 import { SETTING_LABELS } from './audit-events';
 import { BOOKING_TYPE_LABELS } from './booking-type-labels';
-import { PERMISSION_GROUPS, splitScoped } from './permissions';
+import { PERMISSION_GROUPS, splitStored } from './permissions';
 import { PrismaService } from './services/prisma.service';
 
 /**
@@ -564,8 +564,8 @@ const PASSENGER_LABELS: Record<string, string> = {
 const PERMISSION_LABELS = new Map<string, string>(PERMISSION_GROUPS.flatMap((group) => group.items.map((item): [string, string] => [item.key, item.label])));
 /** A stored permission with its program: the panel's as they are, the cashier's and the team app's marked. */
 function permissionLabel(stored: string) {
-  const { program, key } = splitScoped(stored);
-  const label = PERMISSION_LABELS.get(key) ?? key;
+  const { program, key, city } = splitStored(stored);
+  const label = `${PERMISSION_LABELS.get(key) ?? key}${city ? ' «مدينته»' : ''}`;
   return program === 'panel' ? label : `${label} (${program === 'cashier' ? 'الكاشير' : 'تطبيق الفريق'})`;
 }
 const PERMISSION_FIELDS = new Set(['permissions', 'extraPermissions', 'revokedPermissions']);

@@ -7,6 +7,25 @@ import { normalizeSaudiPhone } from '../../common/utils/phone.util';
 import { legacyIdentity, staffIdentityData } from '../../common/utils/staff-identity.util';
 import { CreateDriverDto, UpdateDriverDto } from './buses.dto';
 import { DRIVER_ELIGIBLE } from '../../common/utils/crew-eligibility.util';
+import { ScopeUser, branchIdWhere, scopeFor, seesEveryCity, tripWhere } from '../../common/utils/permission-scope.util';
+
+/**
+ * The drivers an employee sees (2026-12-13): those of the branches buses.view / buses.manage reach (their own, their
+ * cities' when held «مدينته»), those with no branch (crew any city may assign), and whoever drives or supervises one of
+ * their cities' trips. Everyone for an admin, cities.all or an internal caller.
+ */
+const driversReach = (viewer?: ScopeUser): Prisma.UserWhereInput => {
+  if (!viewer || seesEveryCity(viewer)) return {};
+  const trips = tripWhere(viewer);
+  return {
+    OR: [
+      branchIdWhere(scopeFor(viewer, ['buses.view', 'buses.manage'])),
+      { branchId: null },
+      { tripDrivers: { some: { trip: trips } } },
+      { tripSupervisors: { some: { trip: trips } } },
+    ],
+  };
+};
 import { openTripsWhere, setFixedDriver, splitOpenTrips } from './buses.service';
 
 export interface DriverActor {
@@ -38,9 +57,9 @@ const DRIVER_WHERE = DRIVER_ELIGIBLE;
 export class DriversService {
   constructor(private prisma: PrismaService) {}
 
-  async list() {
+  async list(viewer?: ScopeUser) {
     const drivers = await this.prisma.user.findMany({
-      where: DRIVER_WHERE,
+      where: { AND: [DRIVER_WHERE, driversReach(viewer)] },
       orderBy: { name: 'asc' },
       select: {
         id: true,
@@ -58,7 +77,8 @@ export class DriversService {
         idIssueDate: true,
         idExpiryDate: true,
         fixedBus: { select: { id: true, plateNumber: true, model: true } },
-        tripDrivers: { where: { trip: openTripsWhere() }, select: { trip: { select: { tripCode: true, departureTime: true, tripStatus: true } } } },
+        // Only their cities' trips are named.
+        tripDrivers: { where: { trip: { AND: [openTripsWhere(), viewer ? tripWhere(viewer) : {}] } }, select: { trip: { select: { tripCode: true, departureTime: true, tripStatus: true } } } },
       },
     });
     return drivers.map(({ driverProfile, tripDrivers, rank, extraRanks, fixedBus, canDrive, canSupervise, ...driver }) => ({
@@ -86,7 +106,7 @@ export class DriversService {
 
   async create(actor: DriverActor, dto: CreateDriverDto) {
     const rank = await this.prisma.rank.findFirst({
-      where: { job: { tripRole: 'DRIVER' }, OR: [{ permissions: { has: 'team:crew.trips' } }, { job: { permissions: { has: 'team:crew.trips' } } }] },
+      where: { job: { tripRole: 'DRIVER' }, OR: [{ permissions: { hasSome: ['team:crew.trips', 'team:crew.trips@city'] } }, { job: { permissions: { hasSome: ['team:crew.trips', 'team:crew.trips@city'] } } }] },
       include: { job: { select: { permissions: true } } },
       orderBy: { createdAt: 'asc' },
     });
@@ -116,7 +136,7 @@ export class DriversService {
   }
 
   async update(actor: DriverActor, id: string, dto: UpdateDriverDto) {
-    const driver = await this.prisma.user.findFirst({ where: { id, ...DRIVER_WHERE }, include: { rank: true, extraRanks: EXTRA_RANKS_SELECT, driverProfile: { select: { nationality: true } } } });
+    const driver = await this.prisma.user.findFirst({ where: { AND: [{ id }, DRIVER_WHERE, driversReach(actor as ScopeUser)] }, include: { rank: true, extraRanks: EXTRA_RANKS_SELECT, driverProfile: { select: { nationality: true } } } });
     if (!driver) throw new NotFoundException('السائق غير موجود');
     this.assertWithinOwnAccess(actor, permissionsOf(driver));
 

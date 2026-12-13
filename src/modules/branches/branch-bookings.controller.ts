@@ -80,8 +80,8 @@ export class BranchBookingsController {
   @Get('customer')
   @RequirePermission('bookings.create')
   @ApiOperation({ summary: 'Fill the form from an earlier customer with this phone' })
-  customer(@Query() query: CustomerLookupQuery) {
-    return this.bookings.findCustomer(query.phone);
+  customer(@Req() req, @Query() query: CustomerLookupQuery) {
+    return this.bookings.findCustomer(query.phone, req.user);
   }
 
   @Get('recent')

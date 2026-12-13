@@ -1,3 +1,4 @@
+import { bookingWhere, canReachBranchIn, loadScopeFor } from '../../common/utils/permission-scope.util';
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { BookingCategory, Prisma, RoomType } from '@prisma/client';
@@ -175,9 +176,11 @@ export class BranchBookingsService {
       };
     }
     const me = await this.prisma.user.findUnique({ where: { id: actor.userId }, select: { name: true, branchId: true } });
-    const anyBranch = actor.permissions.includes('bookings.all_branches');
+    // bookings.create «مدينته»: any branch of their cities; every branch for cities.all; otherwise their own.
+    const sellScope = await loadScopeFor(this.prisma, actor, 'bookings.create');
+    const anyBranch = sellScope.kind !== 'BRANCH';
     const branches = await this.prisma.branch.findMany({
-      where: { isActive: true, ...(!anyBranch && { id: me?.branchId ?? '' }) },
+      where: { isActive: true, ...(sellScope.kind === 'CITY' ? { id: { in: sellScope.branchIds } } : sellScope.kind === 'BRANCH' ? { id: me?.branchId ?? '' } : {}) },
       orderBy: { name: 'asc' },
       select: { id: true, name: true, code: true, managerId: true },
     });
@@ -441,11 +444,15 @@ export class BranchBookingsService {
   }
 
   /** Everything the counter needs about a returning customer: their details to fill the form, and their bookings so far. */
-  async findCustomer(phoneText: string) {
+  async findCustomer(phoneText: string, actor?: Parameters<typeof loadScopeFor>[1]) {
     const phone = normalizeSaudiPhone(phoneText);
     const local = phone.slice(4);
+    // «فرعه / مدينته» (branch-scope-plan decision 2): the exact full mobile always fills the form from the customer's own
+    // record, but the history lists only the bookings in reach of bookings.create / bookings.view (their branch, or their
+    // cities' branches when held «مدينته»), never another branch's.
+    const reach = bookingWhere(await loadScopeFor(this.prisma, actor, ['bookings.create', 'bookings.view']));
     // A companion booked under someone else's account can still be found by the phone typed for them.
-    const where: Prisma.BookingWhereInput = { OR: [{ user: { phone } }, { passengers: { some: { phone: { in: [phone, `0${local}`, local, `966${local}`] } } } }] };
+    const where: Prisma.BookingWhereInput = { AND: [{ OR: [{ user: { phone } }, { passengers: { some: { phone: { in: [phone, `0${local}`, local, `966${local}`] } } } }] }, reach] };
     const [user, bookings, total, cancelled, boarded] = await Promise.all([
       this.prisma.user.findUnique({ where: { phone }, select: { name: true, idType: true, idNumber: true, gender: true, nationality: true, city: true, birthDate: true, createdAt: true } }),
       this.prisma.booking.findMany({
@@ -541,13 +548,13 @@ export class BranchBookingsService {
   }
 
   async recent(actor: CashActor, branchId?: string) {
-    const scope = await this.scope(actor, branchId);
+    const reach = await this.scope(actor, branchId);
     // By the last thing that happened, so a booking someone just changed comes back to the top.
     const latest = await this.prisma.$queryRaw<{ bookingId: string }[]>`
       SELECT e."bookingId", MAX(e."createdAt") AS "at"
       FROM "BookingEvent" e
       JOIN "Booking" b ON b."id" = e."bookingId"
-      WHERE b."source" = 'BRANCH' AND (${scope ?? null}::text IS NULL OR b."branchId" = ${scope ?? null})
+      WHERE b."source" = 'BRANCH' AND (${reach === null}::boolean OR b."branchId" = ANY(${reach ?? []}::text[]))
       GROUP BY e."bookingId"
       ORDER BY "at" DESC
       LIMIT ${RECENT_LIMIT}`;
@@ -919,9 +926,10 @@ export class BranchBookingsService {
     };
   }
 
-  /** A booking another branch sold stays out of reach of whoever sees only their own branch. */
+  /** A booking another branch sold stays out of reach of whoever edits only their own branch (bookings.rebook «مدينته»: their cities' branches). */
   private async assertMaySee(actor: CashActor, branchId: string | null) {
-    if (actor.permissions.includes('bookings.all_branches')) return;
+    const scope = await loadScopeFor(this.prisma, actor, ['bookings.rebook']);
+    if (scope.kind === 'ALL' || (scope.kind === 'CITY' && canReachBranchIn(scope, branchId))) return;
     const me = await this.prisma.user.findUnique({ where: { id: actor.userId }, select: { branchId: true } });
     if (!branchId || branchId !== me?.branchId) throw new ForbiddenException('هذا الحجز ليس من حجوزات فرعك');
   }
@@ -1541,8 +1549,10 @@ export class BranchBookingsService {
   /** The branch a booking is sold from. Only someone working across branches may choose it. */
   async sellingBranch(actor: CashActor, requested?: string) {
     const me = await this.prisma.user.findUnique({ where: { id: actor.userId }, select: { branchId: true } });
-    const anyBranch = actor.permissions.includes('bookings.all_branches');
-    if (requested && requested !== me?.branchId && !anyBranch) throw new ForbiddenException('هذا الفرع خارج نطاق صلاحيتك');
+    // bookings.create «مدينته»: any branch of their cities; every branch for cities.all; otherwise their own.
+    const sellScope = await loadScopeFor(this.prisma, actor, 'bookings.create');
+    const anyBranch = sellScope.kind !== 'BRANCH';
+    if (requested && requested !== me?.branchId && !canReachBranchIn(sellScope, requested)) throw new ForbiddenException('هذا الفرع خارج نطاق صلاحيتك');
     const branchId = requested ?? me?.branchId;
     if (!branchId) throw new BadRequestException(anyBranch ? 'اختر الفرع الذي يُسجل منه الحجز' : 'حسابك غير مرتبط بفرع، اطلب من مديرك إضافتك إلى فرع');
     const branch = await this.prisma.branch.findUnique({ where: { id: branchId }, select: { isActive: true } });
@@ -1551,11 +1561,16 @@ export class BranchBookingsService {
     return branchId;
   }
 
-  /** Returns the branch to limit to, or null for every branch. */
-  private async scope(actor: CashActor, requested?: string): Promise<string | null> {
-    if (actor.permissions.includes('bookings.all_branches')) return requested || null;
-    const me = await this.prisma.user.findUnique({ where: { id: actor.userId }, select: { branchId: true } });
-    if (!me?.branchId || (requested && requested !== me.branchId)) throw new ForbiddenException('هذا الفرع خارج نطاق صلاحيتك');
-    return me.branchId;
+  /** Returns the branches to limit to, or null for every branch (bookings.view «مدينته»: their cities' branches). */
+  private async scope(actor: CashActor, requested?: string): Promise<string[] | null> {
+    const scope = await loadScopeFor(this.prisma, actor, ['bookings.view', 'bookings.list', 'bookings.create']);
+    if (scope.kind === 'ALL') return requested ? [requested] : null;
+    if (requested) {
+      if (!canReachBranchIn(scope, requested)) throw new ForbiddenException('هذا الفرع خارج نطاق صلاحيتك');
+      return [requested];
+    }
+    if (scope.kind === 'CITY') return scope.branchIds;
+    if (!scope.branchId) throw new ForbiddenException('هذا الفرع خارج نطاق صلاحيتك');
+    return [scope.branchId];
   }
 }

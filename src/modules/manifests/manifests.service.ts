@@ -10,7 +10,8 @@ import { goOnlyBookings, returningBookingIds, reverseSeatsSummary } from '../../
 import { tripRatingSummaries } from '../../common/utils/trip-ratings.util';
 import { hotelBookingCost, paymentFigures } from '../../common/utils/payment.util';
 import { passengerWeights } from '../../common/utils/housing-price.util';
-import { cityTripWhere, loadCityScope, servedCity, tripInCity } from '../../common/utils/branch-city.util';
+import { cityTripWhere, servedCity } from '../../common/utils/branch-city.util';
+import { PermissionScope, ScopeUser, bookingInScope, bookingWhere, canReachTrip, completeScopeUser, loadScopeFor } from '../../common/utils/permission-scope.util';
 import { riyadhDate, riyadhDayRange } from '../../common/utils/time.util';
 import { boardingCities, isMultiCity, routeDestinations } from '../../common/utils/route.util';
 import { POINT_AREA_SELECT, bookingRoute, cityRank, returnRideRoute } from '../../common/utils/booking-route.util';
@@ -21,7 +22,10 @@ import { EXPENSE_CATEGORY_LABELS } from '../closings/general-expenses.service';
 import { journeyCodeOf } from '../../common/utils/trip-code.util';
 import { PROFILE_ACCOUNT_SELECT, PROFILE_PASSENGER_SELECT, passengerProfiles } from '../../common/utils/passenger-profile.util';
 
-export type ManifestActor = { userId: string; permissions: string[] };
+export type ManifestActor = ScopeUser & { userId: string; permissions: string[] };
+
+/** The keys whose «مدينته» widens a trip's inventory (its bookings' passengers and money). */
+const INVENTORY_SCOPE_KEYS = ['manifests.inventory', 'trip_accounts.view'];
 
 const ON_MANIFEST: BookingStatus[] = ['CONFIRMED', 'BOARDED', 'PENDING_CANCELLATION_REVIEW'];
 
@@ -73,6 +77,11 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 
 const MANIFEST_BOOKING_SELECT = {
   id: true,
+  // Whose sale it is: a branch's, or (no branch) the city it was sold in, for the «فرعه / مدينته» scope.
+  sellingCityId: true,
+  // An app / website booking (no branch, not a marketer's) reaches a branch the owner let see them.
+  source: true,
+  marketerId: true,
   bookingReference: true,
   status: true,
   updatedAt: true,
@@ -147,13 +156,20 @@ export class ManifestsService {
     private notifications: NotificationsService,
   ) {}
 
-  /** The branch whose passengers this employee may see on a manifest, or null for every branch, the same rule as branch bookings. */
-  private async visibleBranch(actor: ManifestActor): Promise<{ branchId: string; city: string[] | null } | null> {
-    if (actor.permissions.includes('bookings.all_branches')) return null;
-    const scope = await loadCityScope(this.prisma, actor.userId);
-    if (scope.all) return null;
-    if (!scope.branchId) throw new ForbiddenException('هذا الفرع خارج نطاق صلاحيتك');
-    return { branchId: scope.branchId, city: scope.cities.length ? scope.cities : null };
+  /**
+   * Whose passengers this employee may see on a manifest: their own branch's sales, or their cities' (branches and app
+   * sales) when manifests.view is «مدينته»; everyone for an admin or cities.all. Behaviour change (2026-12-13): a branch no
+   * longer sees every passenger of its city's trips, and bookings.all_branches no longer widens it.
+   */
+  private async visibleBranch(actor: ManifestActor, keys: readonly string[] = ['manifests.view']): Promise<PermissionScope> {
+    const scope = await loadScopeFor(this.prisma, actor, keys);
+    if (scope.kind === 'BRANCH' && !scope.branchId) throw new ForbiddenException('هذا الفرع خارج نطاق صلاحيتك');
+    return scope;
+  }
+
+  /** The trips an employee works with: those their cities own (Trip.ownerCityId); every trip for an admin or cities.all. */
+  private async assertTripInReach(actor: ManifestActor, trip: { ownerCityId: string | null }) {
+    if (!canReachTrip(await completeScopeUser(this.prisma, actor), trip)) throw new ForbiddenException('هذه الرحلة خارج نطاق مدينتك');
   }
 
   async getManifest(actor: ManifestActor, tripId: string) {
@@ -188,6 +204,7 @@ export class ManifestsService {
       },
     });
     if (!trip) throw new NotFoundException('Trip not found');
+    await this.assertTripInReach(actor, trip);
 
     const [{ bookingIds: goOnly }, reverse, ratingSummaries] = await Promise.all([
       goOnlyBookings(this.prisma, [tripId]),
@@ -215,8 +232,8 @@ export class ManifestsService {
     // A seat sold by another branch still shows as taken, but whose it is stays with that branch.
     const takenSeats = new Set(everyone.flatMap(({ booking }) => booking.passengers.map((p) => p.seatNumber).filter(Boolean)));
     const passengers = everyone
-      // A city's branch serves every passenger of its city's trips; elsewhere it sees its own sales.
-      .filter(({ booking }) => visible === null || booking.branchId === visible.branchId || (!!visible.city && tripInCity(trip, visible.city)))
+      // Their branch's sales, or their cities' at «مدينته».
+      .filter(({ booking }) => bookingInScope(visible, { ...booking, trip: { ownerCityId: trip.ownerCityId } }))
       .flatMap(({ booking, isReturning }) => {
         // The owner's account stands in for what their own row lacks, the same as the rooming screen.
         const profiles = passengerProfiles(booking.passengers, booking.user);
@@ -403,12 +420,13 @@ export class ManifestsService {
    * Hands the passenger list to the trip's drivers and supervisors in the app, before the trip opens for them.
    * They read it without phone numbers; sending again only reminds them, since the list they open is always the current one.
    */
-  async sendToCrew(actor: { userId: string }, tripId: string) {
+  async sendToCrew(actor: ManifestActor, tripId: string) {
     const trip = await this.prisma.trip.findUnique({
       where: { id: tripId },
-      select: { tripStatus: true, _count: { select: { drivers: true, supervisors: true } } },
+      select: { ownerCityId: true, tripStatus: true, _count: { select: { drivers: true, supervisors: true } } },
     });
     if (!trip) throw new NotFoundException('Trip not found');
+    await this.assertTripInReach(actor, trip);
     if (trip.tripStatus !== 'PUBLISHED') throw new ConflictException('يُرسل الكشف لرحلة قائمة فقط');
     if (trip._count.drivers + trip._count.supervisors === 0) throw new ConflictException('أسند سائقًا أو مشرفًا للرحلة أولًا');
 
@@ -423,9 +441,10 @@ export class ManifestsService {
   }
 
   /** Only notes of passengers really on this trip are kept, so the stored object stays small and cannot be filled with anything else. */
-  async saveHousingSheet(tripId: string, dto: { columns: string[]; note?: string; passengerNotes?: Record<string, unknown> }) {
-    const trip = await this.prisma.trip.findUnique({ where: { id: tripId }, select: { id: true } });
+  async saveHousingSheet(actor: ManifestActor, tripId: string, dto: { columns: string[]; note?: string; passengerNotes?: Record<string, unknown> }) {
+    const trip = await this.prisma.trip.findUnique({ where: { id: tripId }, select: { id: true, ownerCityId: true } });
     if (!trip) throw new NotFoundException('Trip not found');
+    await this.assertTripInReach(actor, trip);
     const unknown = dto.columns.find((column) => !HOUSING_SHEET_COLUMNS.includes(column));
     if (unknown) throw new BadRequestException('عمود غير معروف في كشف التسكين');
 
@@ -446,17 +465,19 @@ export class ManifestsService {
    * The whole DR journey's inventory in one sheet: the way there and the way back, each with its passengers,
    * and their sums together. Either leg opens it; a way back cancelled with nothing sold on it is left out.
    */
-  async getJourneyInventory(tripId: string) {
+  async getJourneyInventory(actor: ManifestActor, tripId: string) {
     const LEG = { id: true, tripCode: true, origin: true, destination: true, departureTime: true, tripStatus: true, codeNumber: true, codePeriod: true, _count: { select: { bookings: true } } } as const;
     const trip = await this.prisma.trip.findUnique({
       where: { id: tripId },
-      select: { ...LEG, reverseTrip: { select: LEG }, reverseOf: { select: { ...LEG, reverseTrip: { select: LEG } } } },
+      select: { ...LEG, ownerCityId: true, reverseTrip: { select: LEG }, reverseOf: { select: { ...LEG, reverseTrip: { select: LEG } } } },
     });
     if (!trip) throw new NotFoundException('الرحلة غير موجودة');
+    await this.assertTripInReach(actor, trip);
+    const scope = await this.visibleBranch(actor, INVENTORY_SCOPE_KEYS);
     const outbound = trip.reverseOf ?? trip;
     const back = trip.reverseOf ? trip : trip.reverseTrip;
     const legs = back && (back.tripStatus !== 'CANCELLED' || back._count.bookings > 0) ? [outbound, back] : [outbound];
-    const inventories = await Promise.all(legs.map((leg) => this.getInventory(leg.id)));
+    const inventories = await Promise.all(legs.map((leg) => this.inventoryOf(leg.id, scope)));
 
     const sum = (pick: (totals: (typeof inventories)[number]['totals']) => number) => toSar(inventories.reduce((total, inv) => total + toHalalas(pick(inv.totals)), 0));
     const places = new Map<string, { place: string; cash: number; network: number; transfer: number; wallet: number; total: number }>();
@@ -567,7 +588,18 @@ export class ManifestsService {
     };
   }
 
-  async getInventory(tripId: string) {
+  /**
+   * A trip's financial inventory. Its bookings (passengers and money) are those in reach of manifests.inventory /
+   * trip_accounts.view: the employee's branch's, or their cities' at «مدينته» (2026-12-13); the trip's own costs stay whole.
+   */
+  async getInventory(actor: ManifestActor, tripId: string) {
+    const trip = await this.prisma.trip.findUnique({ where: { id: tripId }, select: { ownerCityId: true } });
+    if (!trip) throw new NotFoundException('Trip not found');
+    await this.assertTripInReach(actor, trip);
+    return this.inventoryOf(tripId, await this.visibleBranch(actor, INVENTORY_SCOPE_KEYS));
+  }
+
+  private async inventoryOf(tripId: string, scope: PermissionScope) {
     const trip = await this.prisma.trip.findUnique({
       where: { id: tripId },
       select: {
@@ -588,6 +620,7 @@ export class ManifestsService {
           select: { nightlyRate: true, privateNightlyRate: true, earlyCheckIn: true, earlyCheckInRate: true, rateUnit: true, extraCost: true, checkIn: true, checkOut: true, rooms: { select: { type: true, _count: { select: { occupants: true } } } } },
         },
         bookings: {
+          where: bookingWhere(scope),
           select: {
             bookingReference: true,
             status: true,

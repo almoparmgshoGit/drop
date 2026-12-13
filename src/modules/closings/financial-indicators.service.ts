@@ -72,14 +72,17 @@ export class FinancialIndicatorsService {
    */
   private async scope(actor: ScopedActor | undefined, cityId?: string | null): Promise<{ cityIds: string[]; branchIds: string[] } | null> {
     if (cityId) {
+      // A city's figures (its trips, every branch of it) need a finance permission «مدينته» (2026-12-13).
+      const held = await branchLimitOf(this.prisma, actor, FINANCE_ALL_BRANCHES);
+      if (!held.all && held.scope !== 'CITY') throw new ForbiddenException('هذا التقرير لكل الشركة أو المدينة ويحتاج صلاحية مالية على مستوى «مدينته»');
       const branchIds = await scopedBranchIds(this.prisma, actor, { cityId }, FINANCE_ALL_BRANCHES);
       return { cityIds: [cityId], branchIds: branchIds ?? [] };
     }
     const limit = await branchLimitOf(this.prisma, actor, FINANCE_ALL_BRANCHES);
     if (limit.all) return null;
-    const held = actor?.permissions ?? [];
-    if (!limit.cityIds.length || !(held.includes(FINANCE_ALL_BRANCHES) || held.includes('owner.confirm'))) {
-      throw new ForbiddenException('هذا التقرير لكل الشركة أو المدينة ويحتاج صلاحية الحسابات المالية لكل الفروع');
+    // A finance permission «مدينته» reaches every branch of their cities.
+    if (!limit.cityIds.length || limit.scope !== 'CITY') {
+      throw new ForbiddenException('هذا التقرير لكل الشركة أو المدينة ويحتاج صلاحية مالية على مستوى «مدينته»');
     }
     return { cityIds: limit.cityIds, branchIds: limit.branchIds };
   }

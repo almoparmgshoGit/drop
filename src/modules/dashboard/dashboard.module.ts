@@ -1,7 +1,10 @@
 import { Controller, Get, Injectable, Module, Query, Req } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
-import { cityTripWhere, loadCityScope } from '../../common/utils/branch-city.util';
-import { FINANCE_ALL_BRANCHES, branchLimitOf, scopedBranchIds } from '../../common/utils/branch-scope.util';
+import { bookingWhere, loadScopeFor } from '../../common/utils/permission-scope.util';
+import { branchLimitOf, scopedBranchIds } from '../../common/utils/branch-scope.util';
+
+/** «فرعه / مدينته» (2026-12-13): the dashboard counts the employee's branch, or their cities' when dashboard.view is «مدينته». */
+const DASHBOARD_SCOPE_KEYS = ['dashboard.view'];
 import { BOOKING_TYPE_LABELS } from '../../common/booking-type-labels';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
@@ -75,10 +78,7 @@ type DashboardScope = {
   trips: Prisma.TripWhereInput;
   /** The same booking limit for raw SQL, over a booking aliased b joined to its trip aliased t. */
   sql: Prisma.Sql;
-  /**
-   * The bookings whose money the employee may count: the booking limit, and without finance.all_branches only their own
-   * branch's bookings (counts stay city-shared, money does not).
-   */
+  /** The bookings whose money the employee may count: the same reach as the counts (dashboard.view). */
   money: Prisma.BookingWhereInput;
   moneySql: Prisma.Sql;
 };
@@ -91,12 +91,11 @@ class DashboardService {
   ) {}
 
   /**
-   * The dashboard follows the bookings page's rule, read from the database on every request: someone without
-   * bookings.all_branches counts only their branch's bookings and the trips of their branch's city. An employee with
-   * no branch counts nothing, rather than every branch.
+   * The dashboard follows the bookings page's rule (permission-scope.util): their branch's bookings, or their cities'
+   * when dashboard.view is «مدينته», and the trips their cities own. An employee with no branch counts nothing.
    */
   async scope(actor: DashboardActor, cityId?: string): Promise<DashboardScope> {
-    const [found, ids] = await Promise.all([this.bookingScope(actor), scopedBranchIds(this.prisma, actor, { cityId }, FINANCE_ALL_BRANCHES)]);
+    const [found, ids] = await Promise.all([this.bookingScope(actor), scopedBranchIds(this.prisma, actor, { cityId }, DASHBOARD_SCOPE_KEYS)]);
     let bookings = found;
     if (cityId) {
       // One city: the bookings its branches sold (its app sales too) and the trips it owns.
@@ -111,37 +110,30 @@ class DashboardService {
       };
       return { ...bookings, money: bookings.bookings, moneySql: bookings.sql };
     }
-    if (ids === undefined) return { ...bookings, money: bookings.bookings, moneySql: bookings.sql };
-    // The money of the branches in reach (every branch of the employee's cities with finance.all_branches); the head
-    // office's (null: no branch) also holds the app's bookings.
-    const own: Prisma.BookingWhereInput = ids === null ? { branchId: null } : { branchId: { in: ids } };
-    const ownSql = ids === null ? Prisma.sql`b."branchId" IS NULL` : ids.length ? Prisma.sql`b."branchId" IN (${Prisma.join(ids)})` : Prisma.sql`FALSE`;
-    return { ...bookings, money: { AND: [bookings.bookings, own] }, moneySql: Prisma.sql`(${bookings.sql} AND ${ownSql})` };
+    // Counts and money follow the same key (dashboard.view): their branch's, or their cities' at «مدينته» (2026-12-13).
+    return { ...bookings, money: bookings.bookings, moneySql: bookings.sql };
   }
 
   private async bookingScope(actor: DashboardActor): Promise<Omit<DashboardScope, 'money' | 'moneySql'>> {
-    if (actor.permissions?.includes('bookings.all_branches')) return { all: true, bookings: {}, trips: {}, sql: Prisma.sql`TRUE` };
-    const mine = await loadCityScope(this.prisma, actor.userId);
-    // «كل المدن» on the employee's account: the whole company's operations.
-    if (mine.all) return { all: true, bookings: {}, trips: {}, sql: Prisma.sql`TRUE` };
-    const me = { branchId: mine.branchId };
-    if (!me.branchId) return { all: false, bookings: { id: { in: [] } }, trips: { id: { in: [] } }, sql: Prisma.sql`FALSE` };
-    const cities = mine.cities;
-    if (!cities.length) {
-      return {
-        all: false,
-        bookings: { branchId: me.branchId },
-        trips: { bookings: { some: { branchId: me.branchId } } },
-        sql: Prisma.sql`b."branchId" = ${me.branchId}`,
-      };
+    // permission-scope.util: their branch's bookings, or their cities' (branches and app sales) when one of these is
+    // «مدينته»; the trips their cities own. Behaviour change (2026-12-13): bookings.all_branches, User.cityScope and
+    // city-name matching no longer widen it.
+    const scope = await loadScopeFor(this.prisma, actor, DASHBOARD_SCOPE_KEYS);
+    if (scope.kind === 'ALL') return { all: true, bookings: {}, trips: {}, sql: Prisma.sql`TRUE` };
+    const trips: Prisma.TripWhereInput = { ownerCityId: { in: scope.cityIds } };
+    if (scope.kind === 'BRANCH') {
+      if (!scope.branchId) return { all: false, bookings: { id: { in: [] } }, trips: { id: { in: [] } }, sql: Prisma.sql`FALSE` };
+      // The app / website bookings of the branch's city when the owner let it see them (never a marketer's).
+      const online = scope.online
+        ? Prisma.sql` OR (b."branchId" IS NULL AND b."source"::text = 'APP' AND b."marketerId" IS NULL AND (b."sellingCityId" = ${scope.online.cityId} OR t."ownerCityId" = ${scope.online.cityId}))`
+        : Prisma.empty;
+      return { all: false, bookings: bookingWhere(scope), trips, sql: Prisma.sql`(b."branchId" = ${scope.branchId}${online})` };
     }
-    const likes = cities.flatMap((city) => [Prisma.sql`t.origin ILIKE ${`%${city}%`}`, Prisma.sql`t.destination ILIKE ${`%${city}%`}`]);
-    return {
-      all: false,
-      bookings: { AND: [{ OR: [{ branchId: me.branchId }, { trip: cityTripWhere(cities) }] }] },
-      trips: cityTripWhere(cities),
-      sql: Prisma.sql`(b."branchId" = ${me.branchId} OR ${Prisma.join(likes, ' OR ')})`,
-    };
+    const inBranches = scope.branchIds.length ? Prisma.sql`b."branchId" IN (${Prisma.join(scope.branchIds)})` : Prisma.sql`FALSE`;
+    const inCities = scope.cityIds.length
+      ? Prisma.sql`(b."branchId" IS NULL AND (b."sellingCityId" IN (${Prisma.join(scope.cityIds)}) OR t."ownerCityId" IN (${Prisma.join(scope.cityIds)})))`
+      : Prisma.sql`FALSE`;
+    return { all: false, bookings: bookingWhere(scope), trips, sql: Prisma.sql`(${inBranches} OR ${inCities})` };
   }
 
   /**
@@ -285,9 +277,9 @@ class DashboardService {
 
   async getAuditLog({ limit = 100, skip = 0, section, search, recordType, record }: AuditQuery, actor?: DashboardActor) {
     const recordIds = record ? await this.auditRecordIds(record.trim()) : null;
-    // Without finance.all_branches or hr.all_branches, only what the employee's own branch's staff did (the head office's
-    // staff for an employee without a branch). Each row is tied to a branch through the account that acted.
-    const reach = await branchLimitOf(this.prisma, actor, [FINANCE_ALL_BRANCHES, 'hr.all_branches']);
+    // audit.view: what the employee's own branch's staff did, or their cities' branches' staff at «مدينته»; nothing
+    // for an employee without a branch. Each row is tied to a branch through the account that acted.
+    const reach = await branchLimitOf(this.prisma, actor, ['audit.view']);
     const rows = await this.prisma.auditLog.findMany({
       where: {
         ...(reach.all

@@ -96,16 +96,16 @@ class WebsiteStaffController {
   @Get('booking-edit-requests')
   @RequirePermission('bookings.edit_requests')
   @ApiOperation({ summary: 'Booking edit requests from the website, waiting ones first' })
-  listRequests(@Query() query: ListEditRequestsQuery) {
-    return this.requests.listForStaff(query);
+  listRequests(@Req() req, @Query() query: ListEditRequestsQuery) {
+    return this.requests.listForStaff(query, req.user);
   }
 
   @Get('booking-edit-requests/counts')
   @RequirePermission('bookings.edit_requests')
   @SkipAudit()
   @ApiOperation({ summary: 'How many edit requests wait, for the panel badge' })
-  requestCounts() {
-    return this.requests.counts();
+  requestCounts(@Req() req) {
+    return this.requests.counts(req.user);
   }
 
   @Patch('booking-edit-requests/:id')

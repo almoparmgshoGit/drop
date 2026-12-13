@@ -63,10 +63,26 @@ export async function companyBalance(db: Db, companyId: string) {
   return { invoiced: halalas(invoiced._sum.total), received: halalas(received._sum.amount), balance: halalas(invoiced._sum.total) - halalas(received._sum.amount) };
 }
 
-/** What the company owes a supplier in halalas: its opening balance less the standing payment vouchers to it. */
-export async function supplierBalance(db: Db, supplier: { id: string; openingBalance: Prisma.Decimal }) {
-  const paid = await db.financeVoucher.aggregate({ where: { supplierId: supplier.id, kind: 'PAYMENT', status: { in: STANDING } }, _sum: { amount: true } });
-  return { opening: halalas(supplier.openingBalance), paid: halalas(paid._sum.amount), balance: halalas(supplier.openingBalance) - halalas(paid._sum.amount) };
+/**
+ * What the company owes a supplier in halalas: its opening balance less the standing payment vouchers to it. With a branch
+ * filter (an employee held to some branches, 2026-12-13): only those branches' vouchers, and no opening balance (the whole
+ * company's).
+ */
+export async function supplierBalance(db: Db, supplier: { id: string; openingBalance: Prisma.Decimal }, branch?: { branchId?: string | null | { in: string[] } }) {
+  const limited = !!branch && 'branchId' in branch;
+  const paid = await db.financeVoucher.aggregate({ where: { supplierId: supplier.id, kind: 'PAYMENT', status: { in: STANDING }, ...(limited && branch) }, _sum: { amount: true } });
+  const opening = limited ? 0 : halalas(supplier.openingBalance);
+  return { opening, paid: halalas(paid._sum.amount), balance: opening - halalas(paid._sum.amount) };
+}
+
+/** A company's balance over some branches only (an employee held to them); every branch without a filter. */
+export async function companyBalanceIn(db: Db, companyId: string, branch?: { branchId?: string | null | { in: string[] } }) {
+  if (!branch || !('branchId' in branch)) return companyBalance(db, companyId);
+  const [invoiced, received] = await Promise.all([
+    db.companyInvoice.aggregate({ where: { companyId, voidedAt: null, ...branch }, _sum: { total: true } }),
+    db.financeVoucher.aggregate({ where: { companyId, kind: 'RECEIPT', status: { in: STANDING }, ...branch }, _sum: { amount: true } }),
+  ]);
+  return { invoiced: halalas(invoiced._sum.total), received: halalas(received._sum.amount), balance: halalas(invoiced._sum.total) - halalas(received._sum.amount) };
 }
 
 export const dayOf = (date: Date) => date.toISOString().slice(0, 10);

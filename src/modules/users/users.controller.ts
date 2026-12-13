@@ -9,7 +9,7 @@ import { StaffAchievementsService } from './staff-achievements.service';
 import { CustomerMergeService, DuplicateReason } from './customer-merge.service';
 import { RequirePermission, SkipAudit } from '../../common/decorators/auth.decorators';
 import { MESSAGE_LANGUAGES } from '../../common/notification-catalog';
-import { ALL_SCOPED_PERMISSIONS } from '../../common/permissions';
+import { ALL_STORABLE_PERMISSIONS } from '../../common/permissions';
 import { CITY_MAX_LENGTH, CUSTOMER_CITIES, GENDERS, NATIONALITIES, NATIVE_LANGUAGE_KEYS, NATIVE_LANGUAGES, OTHER_CITY } from '../../common/profile-options';
 import { ID_TYPES, ID_TYPE_LABELS } from '../../common/utils/identity.util';
 
@@ -182,12 +182,12 @@ class UpdateAccessDto {
 
   @IsArray()
   @ArrayUnique()
-  @IsIn(ALL_SCOPED_PERMISSIONS, { each: true })
+  @IsIn(ALL_STORABLE_PERMISSIONS, { each: true })
   extraPermissions: string[];
 
   @IsArray()
   @ArrayUnique()
-  @IsIn(ALL_SCOPED_PERMISSIONS, { each: true })
+  @IsIn(ALL_STORABLE_PERMISSIONS, { each: true })
   revokedPermissions: string[];
 }
 
@@ -614,8 +614,8 @@ export class UsersController {
   @Get('wallets')
   @RequirePermission('customers.list')
   @ApiOperation({ summary: 'Wallet balances, promotional credit and their totals' })
-  async getWallets(@Query() query: ListWalletsQuery) {
-    return this.usersService.getWallets(query.search, query.filter, query.page, query.limit);
+  async getWallets(@Req() req, @Query() query: ListWalletsQuery) {
+    return this.usersService.getWallets(req.user, query.search, query.filter, query.page, query.limit);
   }
 
   @Get('employees')
@@ -642,29 +642,29 @@ export class UsersController {
   @Get('crew-candidates')
   @RequirePermission('employees.manage')
   @ApiOperation({ summary: 'Working employees who are not yet supervisors (or drivers), to add them as one' })
-  async getCrewCandidates(@Query() query: CrewCandidatesQuery) {
-    return this.usersService.getCrewCandidates(query.role, query.search);
+  async getCrewCandidates(@Req() req, @Query() query: CrewCandidatesQuery) {
+    return this.usersService.getCrewCandidates(query.role, query.search, req.user);
   }
 
   @Get('crew')
   @RequirePermission('trips.manage', 'trips.crew')
   @ApiOperation({ summary: 'Drivers and supervisors who can be assigned to a trip' })
-  async getCrew() {
-    return this.usersService.getCrew();
+  async getCrew(@Req() req) {
+    return this.usersService.getCrew(req.user);
   }
 
   @Get('candidates')
   @RequirePermission('employees.manage')
   @ApiOperation({ summary: 'Find registered people by name, email or phone to bring on as employees' })
-  async getCandidates(@Query() query: CandidatesQuery) {
-    return this.usersService.getCandidates(query.search);
+  async getCandidates(@Req() req, @Query() query: CandidatesQuery) {
+    return this.usersService.getCandidates(query.search, req.user);
   }
 
   @Get('duplicates')
   @RequirePermission('customers.manage')
   @ApiOperation({ summary: 'Groups of customer accounts that look like one person: same ID number, same mobile or same name' })
-  async getDuplicateGroups(@Query() query: DuplicatesQuery) {
-    return this.merging.duplicateGroups(query.reason);
+  async getDuplicateGroups(@Req() req, @Query() query: DuplicatesQuery) {
+    return this.merging.duplicateGroups(query.reason, req.user);
   }
 
   @Post()
@@ -691,8 +691,8 @@ export class UsersController {
   @Get(':id/duplicates')
   @RequirePermission('customers.manage')
   @ApiOperation({ summary: 'Customer accounts that may be the same person as this one' })
-  async getDuplicatesOf(@Param('id') id: string) {
-    return this.merging.duplicatesOf(id);
+  async getDuplicatesOf(@Req() req, @Param('id') id: string) {
+    return this.merging.duplicatesOf(id, req.user);
   }
 
   // The merge writes its own audit row in its transaction, with what moved, so the interceptor does not add a second.
@@ -707,8 +707,8 @@ export class UsersController {
   @Get(':id/complaints')
   @RequirePermission('complaints.view')
   @ApiOperation({ summary: "A customer's complaints from the app and hotel complaints on their bookings" })
-  async getUserComplaints(@Param('id') id: string) {
-    return this.merging.complaintsOf(id);
+  async getUserComplaints(@Req() req, @Param('id') id: string) {
+    return this.merging.complaintsOf(id, req.user);
   }
 
   @Get(':id/photo')

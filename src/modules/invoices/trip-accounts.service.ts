@@ -478,7 +478,9 @@ export class TripAccountsService {
       this.prisma.trip.count({ where }),
       this.prisma.trip.findMany({ where: { tripStatus: { not: 'DRAFT' } }, distinct: ['destination'], select: { destination: true }, orderBy: { destination: 'asc' } }),
       // Whatever the period shown, the office sees how many executed trips still wait for their closing.
-      this.prisma.trip.count({ where: { reverseOfTripId: null, AND: [ON_ACCOUNTS_PAGE, CLOSING_WHERE.AWAITING_CLOSE] } }),
+      this.prisma.trip.count({
+        where: { reverseOfTripId: null, AND: [ON_ACCOUNTS_PAGE, CLOSING_WHERE.AWAITING_CLOSE, ...(cities ? [cityTripWhere(cities)] : []), ...(owners ? [{ ownerCityId: { in: owners } }] : [])] },
+      }),
     ]);
 
     // "By trip" fetches the latest trips (newest first, capped), then lists them oldest → newest like every other view.

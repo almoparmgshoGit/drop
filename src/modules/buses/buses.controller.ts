@@ -101,8 +101,8 @@ export class DriversController {
   @Get()
   @RequirePermission('buses.view')
   @ApiOperation({ summary: 'Driver registry with iqama, license and current trip' })
-  list() {
-    return this.drivers.list();
+  list(@Req() req) {
+    return this.drivers.list(req.user);
   }
 
   @Post()
@@ -150,8 +150,8 @@ export class BusOfficesController {
   @Post('payments/:paymentId/void')
   @RequirePermission('buses.accounts')
   @ApiOperation({ summary: 'Void a recorded payment; it stays on the statement history' })
-  voidPayment(@Param('paymentId') paymentId: string, @Body() dto: VoidOfficePaymentDto) {
-    return this.accounts.voidPayment(paymentId, dto.reason);
+  voidPayment(@Req() req, @Param('paymentId') paymentId: string, @Body() dto: VoidOfficePaymentDto) {
+    return this.accounts.voidPayment(paymentId, dto.reason, req.user);
   }
 
   @Patch(':id')
@@ -164,8 +164,8 @@ export class BusOfficesController {
   @Get(':id/statement')
   @RequirePermission('buses.rates')
   @ApiOperation({ summary: "An office's monthly statement: rent minus expenses, payments and balance" })
-  statement(@Param('id') id: string, @Query() query: StatementQuery) {
-    return this.accounts.statement(id, query);
+  statement(@Req() req, @Param('id') id: string, @Query() query: StatementQuery) {
+    return this.accounts.statement(id, query, req.user);
   }
 
   @Post(':id/payments')

@@ -44,11 +44,10 @@ export class DocumentsService {
   }
 
   /**
-   * Whose papers an actor reaches: every employee with hr.all_branches or branches.all (or an ADMIN), otherwise the
-   * staff of their own branch only — employees.view / employees.manage no longer open other branches' files.
+   * Whose papers an actor reaches: the HR reach (scopeWhere): their own branch's staff, their cities' with an HR permission
+   * «مدينته», everybody for an admin or cities.all — employees.view / employees.manage do not open other branches' files.
    */
   private async reach(actor: HrActor): Promise<Prisma.UserWhereInput> {
-    if (actor.role === 'ADMIN' || this.core.can(actor, 'hr.all_branches', 'branches.all')) return {};
     return this.core.scopeWhere(actor);
   }
 

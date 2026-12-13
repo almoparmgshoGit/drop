@@ -2,9 +2,17 @@ import { BadRequestException, ConflictException, ForbiddenException, Injectable,
 import { CityScope, Gender, IdType, Prisma } from '@prisma/client';
 import { loadCityScope } from '../../common/utils/branch-city.util';
 import { branchLimitOf, ScopedActor } from '../../common/utils/branch-scope.util';
+import { PermissionScope, ScopeUser, assertBranchInScope, bookingWhere, canReachBranchIn, customerWhere, scopeFor, seesEveryCity } from '../../common/utils/permission-scope.util';
+import { CUSTOMER_KEYS, assertCustomerInScope, staffWhere } from '../../common/utils/customer-scope.util';
 
-/** Who sees the staff of every branch on the employees list; anyone else sees their own branch's. */
-export const EMPLOYEES_ALL_BRANCHES = ['hr.all_branches', 'branches.all', 'employees.manage'];
+/**
+ * «فرعه / مدينته» (2026-12-13): the employees list shows the staff of the employee's own branch, or of every branch of
+ * their cities when employees.view / employees.manage is held «مدينته»; everyone for an admin or cities.all. The old
+ * hr.all_branches / branches.all no longer widen it.
+ */
+export const EMPLOYEES_ALL_BRANCHES = ['employees.view', 'employees.manage'];
+/** Hiring into a branch and changing an employee's access: from the employees page or the branch's own staff screen. */
+const STAFF_MANAGE_KEYS = ['employees.manage', 'branches.staff'];
 import * as argon2 from 'argon2';
 import { AppSettingsService } from '../../common/services/app-settings.service';
 import { startOfRiyadhDay } from '../../common/utils/time.util';
@@ -15,7 +23,7 @@ import { formatSar, NotificationsService } from '../../common/services/notificat
 import { WalletService } from '../../common/services/wallet.service';
 import { normalizeSaudiPhone } from '../../common/utils/phone.util';
 import { MESSAGE_LANGUAGES, MessageLanguage } from '../../common/notification-catalog';
-import { EXTRA_RANKS_SELECT, holdsEvery, permissionsOf, RANK_FIELDS } from '../../common/permissions';
+import { EXTRA_RANKS_SELECT, holdsEvery, permissionsOf, RANK_FIELDS, scopedPermissionsOf, stripCity } from '../../common/permissions';
 import { NATIONALITIES } from '../../common/profile-options';
 import { CustomerLookupService, LOOKUP_RESULT_LIMIT, LookupActor } from '../../common/services/customer-lookup.service';
 import { CustomerLookup, identityData, parseCustomerLookup } from '../../common/utils/identity.util';
@@ -25,7 +33,7 @@ import { legacyIdentity, staffIdentityData, StaffIdentityInput } from '../../com
 import { RedisService } from '../../common/services/redis.service';
 import { forgetCityAccess } from '../auth/jwt.strategy';
 
-export interface UserActor {
+export interface UserActor extends ScopeUser {
   userId: string;
   role: string;
   permissions: string[];
@@ -142,6 +150,49 @@ const customerRow = ({ _count, bookings, conversation, ...user }: Prisma.UserGet
   bookingCount: _count.bookings,
   lastBookingAt: bookings[0]?.createdAt ?? null,
   conversationId: conversation?.id ?? null,
+});
+
+/**
+ * A customer out of the employee's reach (no booking at their branch / city), found by their exact full mobile number so
+ * a counter can book a returning customer: the basic record only (id, name, phone), never their bookings, wallet or history.
+ */
+const BASIC_CUSTOMER_SELECT = { id: true, name: true, phone: true, role: true, createdAt: true } as const;
+const basicCustomerRow = (user: { id: string; name: string | null; phone: string; role: string; createdAt: Date }) => ({
+  id: user.id,
+  name: user.name,
+  phone: user.phone,
+  role: user.role,
+  email: null,
+  rank: null,
+  extraRanks: [],
+  isVerified: null,
+  // Numbers stay numbers for the screens that format them; outOfScope tells they are not the customer's real figures.
+  walletBalance: 0,
+  walletTransportBalance: 0,
+  loyaltyPoints: 0,
+  nationality: null,
+  city: null,
+  nativeLanguage: null,
+  gender: null,
+  idType: null,
+  idNumber: null,
+  idIssueDate: null,
+  idExpiryDate: null,
+  birthDate: null,
+  messageLanguage: null,
+  marketingOptOutAt: null,
+  tripAlertsEnabled: null,
+  alertLeadMinutes: null,
+  alertRepeatMinutes: null,
+  photoUpdatedAt: null,
+  createdAt: user.createdAt,
+  blockedAt: null,
+  lastLoginAt: null,
+  bookingCount: 0,
+  lastBookingAt: null,
+  conversationId: null,
+  /** Out of reach: only the basic record, found by the exact mobile number. */
+  outOfScope: true,
 });
 
 /** A search that names one person: the whole phone or ID number, or a name of at least two words. */
@@ -301,11 +352,19 @@ export class UsersService implements OnModuleInit, OnModuleDestroy {
   }
 
   /** Without customers.list an employee gets no table: only the few customers one exact search points at. */
-  async getCustomers(actor: LookupActor, query: { search?: string; page?: number; limit?: number; status?: string; sort?: string; nationality?: string; city?: string; gender?: string }, ip?: string) {
-    if (!actor.permissions.includes('customers.list')) return this.lookupCustomers(actor, query.search ?? '', ip);
+  /**
+   * «فرعه / مدينته»: customers have no branch, so an employee sees those with a booking at their branch (or their cities'
+   * branches when customers.view / customers.list is held «مدينته»); everyone for an admin or cities.all. The totals count
+   * the same customers.
+   */
+  async getCustomers(actor: UserActor, query: { search?: string; page?: number; limit?: number; status?: string; sort?: string; nationality?: string; city?: string; gender?: string }, ip?: string) {
+    const scope = scopeFor(actor, CUSTOMER_KEYS);
+    if (!actor.permissions.includes('customers.list')) return this.lookupCustomers(actor, scope, query.search ?? '', ip);
     const { search, page = 1, limit = 50, status, sort = 'newest', nationality, city, gender } = query;
+    const reach = customerWhere(scope);
+    const passenger: Prisma.UserWhereInput = { role: 'PASSENGER', ...reach };
     // An account merged into another is kept only so old references resolve; the customer is the account it went into.
-    const where: Prisma.UserWhereInput = { role: 'PASSENGER', mergedIntoId: null };
+    const where: Prisma.UserWhereInput = { role: 'PASSENGER', mergedIntoId: null, ...reach };
     if (status === 'blocked') where.blockedAt = { not: null };
     if (status === 'active') where.blockedAt = null;
     if (nationality) where.nationality = nationality === 'none' ? null : nationality;
@@ -327,19 +386,21 @@ export class UsersService implements OnModuleInit, OnModuleDestroy {
         take: limit,
       }),
       this.prisma.user.count({ where }),
-      this.prisma.user.count({ where: { role: 'PASSENGER' } }),
-      this.prisma.user.count({ where: { role: { not: 'PASSENGER' } } }),
-      this.prisma.user.aggregate({ _sum: { walletBalance: true } }),
-      this.prisma.user.count({ where: { role: 'PASSENGER', blockedAt: { not: null } } }),
-      this.prisma.user.count({ where: { role: 'PASSENGER', createdAt: { gte: startOfRiyadhMonth() } } }),
-      this.prisma.user.groupBy({ by: ['nationality'], where: { role: 'PASSENGER' }, _count: { _all: true } }),
-      this.prisma.user.groupBy({ by: ['city'], where: { role: 'PASSENGER' }, _count: { _all: true } }),
+      this.prisma.user.count({ where: passenger }),
+      this.prisma.user.count({ where: staffWhere(scope) }),
+      this.prisma.user.aggregate({ where: scope.kind === 'ALL' ? {} : passenger, _sum: { walletBalance: true } }),
+      this.prisma.user.count({ where: { ...passenger, blockedAt: { not: null } } }),
+      this.prisma.user.count({ where: { ...passenger, createdAt: { gte: startOfRiyadhMonth() } } }),
+      this.prisma.user.groupBy({ by: ['nationality'], where: passenger, _count: { _all: true } }),
+      this.prisma.user.groupBy({ by: ['city'], where: passenger, _count: { _all: true } }),
     ]);
     const byCity = cities.map((row) => ({ city: row.city, count: row._count._all })).sort((a, b) => b.count - a.count);
     const byNationality = nationalities.map((row) => ({ nationality: row.nationality, count: row._count._all })).sort((a, b) => b.count - a.count);
+    // The exact full mobile of a customer out of reach still finds their basic record, so the counter can book them.
+    const outside = page === 1 && search ? await this.outOfScopeByPhone(scope, search, items.map((row) => row.id)) : [];
     return {
-      items: items.map(customerRow),
-      total,
+      items: [...items.map(customerRow), ...outside],
+      total: total + outside.length,
       page,
       limit,
       restricted: false,
@@ -348,18 +409,46 @@ export class UsersService implements OnModuleInit, OnModuleDestroy {
   }
 
   /** Counted and logged, capped to a handful of rows, and without the totals the full table shows. */
-  private async lookupCustomers(actor: LookupActor, search: string, ip?: string) {
+  private async lookupCustomers(actor: LookupActor, scope: PermissionScope, search: string, ip?: string) {
     const empty = { items: [], total: 0, page: 1, limit: LOOKUP_RESULT_LIMIT, restricted: true, tooMany: false, summary: null };
     if (!search.trim()) return empty;
     const lookup = parseCustomerLookup(search);
     await this.lookup.consume(actor);
-    const where: Prisma.UserWhereInput = { role: 'PASSENGER', mergedIntoId: null, ...customerLookupWhere(lookup) };
+    const where: Prisma.UserWhereInput = { role: 'PASSENGER', mergedIntoId: null, ...customerLookupWhere(lookup), ...customerWhere(scope) };
     const [items, total] = await Promise.all([
       this.prisma.user.findMany({ where, select: CUSTOMER_ROW_SELECT, orderBy: { name: 'asc' }, take: LOOKUP_RESULT_LIMIT }),
       this.prisma.user.count({ where }),
     ]);
-    await this.lookup.record(actor, 'GET /users/lookup', lookup, items.length, ip);
-    return { ...empty, items: items.map(customerRow), total: items.length, tooMany: total > LOOKUP_RESULT_LIMIT };
+    const outside = lookup.kind === 'phone' ? await this.outOfScopeByPhone(scope, lookup.phone, items.map((row) => row.id)) : [];
+    await this.lookup.record(actor, 'GET /users/lookup', lookup, items.length + outside.length, ip);
+    return { ...empty, items: [...items.map(customerRow), ...outside], total: items.length + outside.length, tooMany: total > LOOKUP_RESULT_LIMIT };
+  }
+
+  /**
+   * The customer whose exact full mobile number was typed, when they are out of the employee's reach: their basic record
+   * only (decision 2 of backend/docs/branch-scope-plan.md), so a returning customer can still be booked.
+   */
+  private async outOfScopeByPhone(scope: PermissionScope, search: string, found: string[]) {
+    if (scope.kind === 'ALL') return [];
+    let lookup: CustomerLookup;
+    try {
+      lookup = parseCustomerLookup(search);
+    } catch {
+      return [];
+    }
+    if (lookup.kind !== 'phone') return [];
+    const user = await this.prisma.user.findFirst({ where: { role: 'PASSENGER', mergedIntoId: null, phone: lookup.phone, id: { notIn: found } }, select: BASIC_CUSTOMER_SELECT });
+    return user ? [basicCustomerRow(user)] : [];
+  }
+
+  /** «فرعه / مدينته» for a customer's own record: refuses one out of reach, for the given permission. */
+  private async assertCustomerReach(actor: UserActor, key: string | readonly string[], customerId: string) {
+    await assertCustomerInScope(this.prisma, scopeFor(actor, key), customerId);
+  }
+
+  /** «فرعه / مدينته» for an employee's record: refuses an employee of a branch out of reach. */
+  private assertEmployeeReach(actor: UserActor, employee: { branchId: string | null }, key: string | readonly string[] = EMPLOYEES_ALL_BRANCHES) {
+    assertBranchInScope(scopeFor(actor, key), employee.branchId, 'هذا الموظف من فرع خارج نطاق صلاحيتك');
   }
 
   /** A customer is stopped by customers.block, an employee by employees.manage. Either way, open sessions end at once. */
@@ -369,9 +458,11 @@ export class UsersService implements OnModuleInit, OnModuleDestroy {
     if (actor.userId === userId) throw new BadRequestException('لا يمكنك إيقاف حسابك بنفسك');
     if (user.role === 'PASSENGER') {
       if (!actor.permissions.includes('customers.block')) throw new ForbiddenException('ليست لديك صلاحية حظر العملاء');
+      await this.assertCustomerReach(actor, 'customers.block', userId);
     } else {
       if (!actor.permissions.includes('employees.manage')) throw new ForbiddenException('ليست لديك صلاحية إيقاف الموظفين');
       await this.assertCanManage(actor, user);
+      this.assertEmployeeReach(actor, user, 'employees.manage');
       if (blocked && user.role === 'ADMIN') await this.assertNotLastChange(actor.userId, userId, 'إيقاف');
     }
     if (blocked && !reason?.trim()) throw new BadRequestException('اكتب سبب الإيقاف');
@@ -397,6 +488,7 @@ export class UsersService implements OnModuleInit, OnModuleDestroy {
     const customer = await this.prisma.user.findUnique({ where: { id: userId }, select: { role: true, blockedAt: true } });
     if (!customer || customer.role !== 'PASSENGER') throw new NotFoundException('العميل غير موجود');
     if (customer.blockedAt) throw new ConflictException('هذا العميل محظور');
+    await this.assertCustomerReach(actor, 'wallet.adjust', userId);
     return this.prisma.$transaction(async (tx) => {
       await this.assertCanAdjustWallet(tx, actor, userId, amount);
       const walletBalance = await this.wallet.apply(tx, {
@@ -413,10 +505,14 @@ export class UsersService implements OnModuleInit, OnModuleDestroy {
   }
 
   /** The balances page: a row per customer holding anything, and the totals behind its cards. */
-  async getWallets(search?: string, filter?: string, page = 1, limit = 50) {
+  async getWallets(actor: UserActor, search?: string, filter?: string, page = 1, limit = 50) {
     const now = new Date();
+    // «فرعه / مدينته»: the wallets of customers who booked at the employee's branch (their cities' with customers.list «مدينته»).
+    const scope = scopeFor(actor, CUSTOMER_KEYS);
+    const reach = customerWhere(scope);
+    const inReach = scope.kind === 'ALL' ? {} : { user: reach };
     const liveCredit = { type: 'PROMO_CREDIT', promoRemaining: { gt: 0 }, expiresAt: { gt: now } } satisfies Prisma.WalletTransactionWhereInput;
-    const where: Prisma.UserWhereInput = { role: 'PASSENGER' };
+    const where: Prisma.UserWhereInput = { role: 'PASSENGER', ...reach };
     if (filter === 'promo') where.walletTransactions = { some: liveCredit };
     else if (filter !== 'all') where.walletBalance = { gt: 0 };
     if (search) {
@@ -447,11 +543,11 @@ export class UsersService implements OnModuleInit, OnModuleDestroy {
         },
       }),
       this.prisma.user.count({ where }),
-      this.prisma.user.aggregate({ where: { role: 'PASSENGER' }, _sum: { walletBalance: true, loyaltyPoints: true } }),
-      this.prisma.walletTransaction.aggregate({ where: liveCredit, _sum: { promoRemaining: true } }),
-      this.prisma.walletTransaction.aggregate({ where: { type: 'REFUND', createdAt: { gte: startOfRiyadhMonth() } }, _sum: { amount: true }, _count: true }),
-      this.prisma.user.count({ where: { role: 'PASSENGER', walletBalance: { gt: 0 } } }),
-      this.prisma.walletTransaction.findMany({ where: liveCredit, distinct: ['userId'], select: { userId: true } }),
+      this.prisma.user.aggregate({ where: { role: 'PASSENGER', ...reach }, _sum: { walletBalance: true, loyaltyPoints: true } }),
+      this.prisma.walletTransaction.aggregate({ where: { ...liveCredit, ...inReach }, _sum: { promoRemaining: true } }),
+      this.prisma.walletTransaction.aggregate({ where: { type: 'REFUND', createdAt: { gte: startOfRiyadhMonth() }, ...inReach }, _sum: { amount: true }, _count: true }),
+      this.prisma.user.count({ where: { role: 'PASSENGER', walletBalance: { gt: 0 }, ...reach } }),
+      this.prisma.walletTransaction.findMany({ where: { ...liveCredit, ...inReach }, distinct: ['userId'], select: { userId: true } }),
     ]);
     return {
       total,
@@ -481,8 +577,8 @@ export class UsersService implements OnModuleInit, OnModuleDestroy {
     const where: any = { role: { not: 'PASSENGER' } };
     if (jobId) where.rank = { jobId };
     if (rankId) where.rankId = rankId;
-    // Held to one branch: only its staff (the head office's for an employee with no branch); another branch named → refused.
-    // employees.manage keeps the whole list: that page moves staff between branches and hires for any of them.
+    // Held to their branch: only its staff (none for an employee with no branch); another branch named → refused.
+    // employees.view / employees.manage «مدينته»: every branch of their cities; ADMIN / cities.all: everyone.
     const reach = await branchLimitOf(this.prisma, actor, EMPLOYEES_ALL_BRANCHES);
     const requested = branchId ? (branchId === 'none' ? null : branchId) : undefined;
     if (!reach.all) {
@@ -519,7 +615,12 @@ export class UsersService implements OnModuleInit, OnModuleDestroy {
     return { items, total, page, limit };
   }
 
-  async getCrew() {
+  async getCrew(actor?: UserActor) {
+    // Crew of the branches of the employee's cities (trips are their cities'), and crew who belong to no branch (drivers
+    // are often hired without one); everyone for an admin or cities.all (2026-12-13).
+    const everyCity = !actor || seesEveryCity(actor);
+    const crewBranches = everyCity ? [] : [...new Set([...(actor!.branchId ? [actor!.branchId] : []), ...(actor!.cityBranchIds ?? [])])];
+    const inReach: Prisma.UserWhereInput = everyCity ? {} : { OR: [{ branchId: null }, { branchId: { in: crewBranches } }] };
     // The rank and phone tell apart two staff with the same name, so the right account gets the trip.
     const select = { id: true, name: true, phone: true, role: true, rank: { select: { name: true } } } as const;
     // Someone whose rank cannot open their trips in the app would be assigned work they cannot see.
@@ -527,11 +628,11 @@ export class UsersService implements OnModuleInit, OnModuleDestroy {
     const crewRank = (tripRole: 'DRIVER' | 'SUPERVISOR') => ({
       role: { not: 'PASSENGER' as const },
       OR: [
-        { rank: { job: { tripRole }, permissions: { has: 'team:crew.trips' } } },
-        { rank: { job: { tripRole, permissions: { has: 'team:crew.trips' } } } },
+        { rank: { job: { tripRole }, permissions: { hasSome: ['team:crew.trips', 'team:crew.trips@city'] } } },
+        { rank: { job: { tripRole, permissions: { hasSome: ['team:crew.trips', 'team:crew.trips@city'] } } } },
         tripRole === 'DRIVER' ? { rank: { canDrive: true } } : { rank: { canSupervise: true } },
-        { extraRanks: { some: { rank: { job: { tripRole }, permissions: { has: 'team:crew.trips' } } } } },
-        { extraRanks: { some: { rank: { job: { tripRole, permissions: { has: 'team:crew.trips' } } } } } },
+        { extraRanks: { some: { rank: { job: { tripRole }, permissions: { hasSome: ['team:crew.trips', 'team:crew.trips@city'] } } } } },
+        { extraRanks: { some: { rank: { job: { tripRole, permissions: { hasSome: ['team:crew.trips', 'team:crew.trips@city'] } } } } } },
         tripRole === 'DRIVER' ? { extraRanks: { some: { rank: { canDrive: true } } } } : { extraRanks: { some: { rank: { canSupervise: true } } } },
         tripRole === 'DRIVER' ? { canDrive: true } : { canSupervise: true },
       ],
@@ -540,22 +641,26 @@ export class UsersService implements OnModuleInit, OnModuleDestroy {
     const working = { blockedAt: null, NOT: { employeeProfile: { is: { status: { in: ['TERMINATED', 'SUSPENDED'] as ('TERMINATED' | 'SUSPENDED')[] } } } } };
     const [drivers, supervisors] = await Promise.all([
       this.prisma.user.findMany({
-        where: { ...working, AND: [crewRank('DRIVER'), { NOT: { driverProfile: { is: { isActive: false } } } }] },
+        where: { ...working, AND: [crewRank('DRIVER'), inReach, { NOT: { driverProfile: { is: { isActive: false } } } }] },
         select: { ...select, driverProfile: { select: { iqamaNumber: true } } },
         orderBy: { name: 'asc' },
       }),
-      this.prisma.user.findMany({ where: { ...working, AND: [crewRank('SUPERVISOR')] }, select, orderBy: { name: 'asc' } }),
+      this.prisma.user.findMany({ where: { ...working, AND: [crewRank('SUPERVISOR'), inReach] }, select, orderBy: { name: 'asc' } }),
     ]);
     return { drivers, supervisors };
   }
 
-  async getCandidates(search: string) {
+  async getCandidates(search: string, actor?: UserActor) {
     const term = search.trim();
     // Phones are stored as +966 5..., so a local 05... has to lose its leading zero to match.
     const phone = /^0\d+$/.test(term) ? term.slice(1) : term;
+    // «فرعه / مدينته» (employees.manage): the customers with a booking in reach and the staff of the branches in reach;
+    // anyone else only by their exact full mobile, as a basic record (2026-12-13).
+    const scope = actor ? scopeFor(actor, STAFF_MANAGE_KEYS) : ({ kind: 'ALL' } as const);
     const users = await this.prisma.user.findMany({
       where: {
         role: { not: 'ADMIN' },
+        ...(scope.kind !== 'ALL' && { AND: [{ OR: [{ role: 'PASSENGER', ...customerWhere(scope) }, staffWhere(scope)] }] }),
         OR: [
           { name: { contains: term, mode: 'insensitive' } },
           { email: { contains: term, mode: 'insensitive' } },
@@ -581,7 +686,24 @@ export class UsersService implements OnModuleInit, OnModuleDestroy {
       orderBy: { name: 'asc' },
       take: 10,
     });
-    return users.map(({ passwordHash, ...user }) => ({ ...user, hasPassword: !!passwordHash }));
+    const rows = users.map(({ passwordHash, ...user }) => ({ ...user, hasPassword: !!passwordHash }));
+    if (scope.kind === 'ALL') return rows;
+    let exact: string | null = null;
+    try {
+      const lookup = parseCustomerLookup(term);
+      if (lookup.kind === 'phone') exact = lookup.phone;
+    } catch {
+      exact = null;
+    }
+    if (!exact) return rows;
+    const other = await this.prisma.user.findFirst({
+      where: { role: 'PASSENGER', mergedIntoId: null, phone: exact, id: { notIn: rows.map((row) => row.id) } },
+      select: { id: true, name: true, phone: true, email: true, role: true, passwordHash: true },
+    });
+    if (!other) return rows;
+    const { passwordHash, ...basic } = other;
+    const blank = { nationality: null, gender: null, birthDate: null, idType: null, idNumber: null, idIssueDate: null, idExpiryDate: null, rank: null };
+    return [...rows, { ...basic, ...blank, hasPassword: !!passwordHash }];
   }
 
   /** Replaces the account's photo; the bytes decide whether it is an image, not the name or type the phone sent. */
@@ -619,15 +741,44 @@ export class UsersService implements OnModuleInit, OnModuleDestroy {
 
   /** Staff reach a customer's photo with the same right that opens the customer; an employee's photo is HR's. */
   async assertCustomerPhotoAccess(actor: UserActor, userId: string, write: boolean) {
-    const user = await this.prisma.user.findUnique({ where: { id: userId }, select: { role: true } });
+    const user = await this.prisma.user.findUnique({ where: { id: userId }, select: { role: true, branchId: true } });
     if (!user) throw new NotFoundException('User not found');
     if (user.role !== 'PASSENGER') {
       if (write) throw new ForbiddenException('صورة الموظف تُدار من ملفه في الموارد البشرية');
       if (!actor.permissions.includes('employees.view')) throw new ForbiddenException('ليست لديك صلاحية لعرض هذا الحساب');
+      this.assertEmployeeReach(actor, user);
+      return;
     }
+    // A customer out of reach shows only their basic record, without a photo.
+    await this.assertCustomerReach(actor, write ? 'customers.manage' : CUSTOMER_KEYS, userId);
   }
 
+  /**
+   * «فرعه / مدينته»: an employee is shown when their branch is in reach (employees.view); a customer shows only the bookings
+   * in reach (customers.view / customers.list scope) and the wallet movements of those bookings or made by staff of the
+   * branches in reach. A customer with no booking in reach shows the basic record only (id, name, phone).
+   */
   async getUserDetails(actor: UserActor, userId: string) {
+    const head = await this.prisma.user.findUnique({ where: { id: userId }, select: { ...BASIC_CUSTOMER_SELECT, branchId: true } });
+    if (!head) throw new NotFoundException('User not found');
+    if (!actor.permissions.includes(head.role === 'PASSENGER' ? 'customers.view' : 'employees.view')) {
+      throw new ForbiddenException('ليست لديك صلاحية لعرض هذا الحساب');
+    }
+    const scope = scopeFor(actor, CUSTOMER_KEYS);
+    if (head.role !== 'PASSENGER') this.assertEmployeeReach(actor, head);
+    else if (scope.kind !== 'ALL' && !(await this.prisma.user.count({ where: { id: userId, ...customerWhere(scope) } }))) {
+      return { ...basicCustomerRow(head), bookings: [], walletTransactions: [], hasPassword: false, blockedReason: null, mergedIntoId: null, mergedAt: null, cityScope: null, scopeCities: [], conversation: null };
+    }
+    const bookingReach = bookingWhere(scope);
+    const walletReach: Prisma.WalletTransactionWhereInput | undefined =
+      scope.kind === 'ALL'
+        ? undefined
+        : {
+            OR: [
+              { bookingId: { in: (await this.prisma.booking.findMany({ where: { userId, ...bookingReach }, select: { id: true } })).map((row) => row.id) } },
+              { bookingId: null, createdById: { in: (await this.prisma.user.findMany({ where: staffWhere(scope), select: { id: true } })).map((row) => row.id) } },
+            ],
+          };
     const user = await this.prisma.user.findUnique({
       where: { id: userId },
       select: {
@@ -642,6 +793,7 @@ export class UsersService implements OnModuleInit, OnModuleDestroy {
         scopeCities: true,
         conversation: { select: { id: true } },
         bookings: {
+          ...(scope.kind !== 'ALL' && { where: bookingReach }),
           // Field by field: a ticket's signed token boards whoever holds it, and costs are not a support employee's concern.
           include: {
             trip: { select: { id: true, tripCode: true, origin: true, destination: true, departureTime: true, arrivalTime: true, tripStatus: true } },
@@ -652,15 +804,13 @@ export class UsersService implements OnModuleInit, OnModuleDestroy {
           orderBy: { createdAt: 'desc' },
         },
         walletTransactions: {
+          ...(walletReach && { where: walletReach }),
           orderBy: { createdAt: 'desc' },
         },
       },
     });
 
     if (!user) throw new NotFoundException('User not found');
-    if (!actor.permissions.includes(user.role === 'PASSENGER' ? 'customers.view' : 'employees.view')) {
-      throw new ForbiddenException('ليست لديك صلاحية لعرض هذا الحساب');
-    }
     const { passwordHash, ...details } = user;
     return { ...details, hasPassword: !!passwordHash };
   }
@@ -675,7 +825,7 @@ export class UsersService implements OnModuleInit, OnModuleDestroy {
   private async assignableRank(actor: UserActor, rankId: string) {
     const rank = await this.prisma.rank.findUnique({ where: { id: rankId }, include: { job: { select: { permissions: true } } } });
     if (!rank) throw new BadRequestException('الرتبة غير موجودة');
-    this.assertWithinOwnAccess(actor, permissionsOf({ role: rank.role, rank }));
+    this.assertWithinOwnAccess(actor, scopedPermissionsOf({ role: rank.role, rank }));
     return rank;
   }
 
@@ -692,7 +842,8 @@ export class UsersService implements OnModuleInit, OnModuleDestroy {
     });
     if (!target || target.role === 'PASSENGER') throw new NotFoundException('الموظف غير موجود');
     if (target.role === 'ADMIN') throw new BadRequestException('المدير العام يملك كل الصلاحيات');
-    this.assertWithinOwnAccess(actor, permissionsOf(target));
+    this.assertWithinOwnAccess(actor, scopedPermissionsOf(target));
+    this.assertEmployeeReach(actor, target, STAFF_MANAGE_KEYS);
 
     const wanted = data.rankIds?.length ? [...new Set(data.rankIds)] : null;
     const primaryId = wanted ? wanted[0] : data.rankId || target.rankId;
@@ -706,12 +857,14 @@ export class UsersService implements OnModuleInit, OnModuleDestroy {
     if (extras.length && !rank) throw new BadRequestException('اختر الرتبة الأساسية أولًا');
     this.assertWithinOwnAccess(actor, data.extraPermissions);
     // The ranks together: nobody gives a combination of ranks holding more than they hold.
-    this.assertWithinOwnAccess(actor, permissionsOf({ role: rank?.role ?? 'STAFF', rank, extraRanks: extras.map((one) => ({ rank: one })) }));
+    this.assertWithinOwnAccess(actor, scopedPermissionsOf({ role: rank?.role ?? 'STAFF', rank, extraRanks: extras.map((one) => ({ rank: one })) }));
 
     // Saving only what differs from the ranks and their jobs, so a later edit of any still reaches this employee.
     const fromRank = [rank, ...extras].flatMap((one) => [...(one?.job?.permissions ?? []), ...(one?.permissions ?? [])]);
     const extraPermissions = data.extraPermissions.filter((permission) => !fromRank.includes(permission));
-    const revokedPermissions = data.revokedPermissions.filter((permission) => fromRank.includes(permission));
+    // A removal takes a key away whatever its scope, so it is kept plain and matched against the ranks at either level.
+    const fromRankPlain = fromRank.map(stripCity);
+    const revokedPermissions = [...new Set(data.revokedPermissions.map(stripCity))].filter((permission) => fromRankPlain.includes(permission));
     const rankChanges = rank?.id !== target.rankId;
     const before = target.extraRanks.map((row) => row.rankId);
     const extrasChange = before.length !== extraIds.length || before.some((id) => !extraIds.includes(id));
@@ -753,7 +906,8 @@ export class UsersService implements OnModuleInit, OnModuleDestroy {
     if (!target || target.role === 'PASSENGER') throw new NotFoundException('الموظف غير موجود');
     const next = { canSupervise: data.canSupervise ?? target.canSupervise, canDrive: data.canDrive ?? target.canDrive };
     // Nobody hands out access beyond their own, the crew app's included.
-    this.assertWithinOwnAccess(actor, permissionsOf({ ...target, ...next }));
+    this.assertWithinOwnAccess(actor, scopedPermissionsOf({ ...target, ...next }));
+    this.assertEmployeeReach(actor, target, 'employees.manage');
 
     // A role the rank or its job already gives stays when the account's own mark is taken away.
     const rankSupervises = [target.rank, ...target.extraRanks.map((held) => held.rank)].some((rank) => !!rank?.canSupervise || rank?.job.tripRole === 'SUPERVISOR');
@@ -780,15 +934,17 @@ export class UsersService implements OnModuleInit, OnModuleDestroy {
    * scope, and only someone who sees every city can grant every city.
    */
   async updateCityScope(actor: UserActor, userId: string, data: { cityScope: CityScope; scopeCities?: string[] }) {
-    const target = await this.prisma.user.findUnique({ where: { id: userId }, select: { id: true, role: true } });
+    const target = await this.prisma.user.findUnique({ where: { id: userId }, select: { id: true, role: true, branchId: true } });
     if (!target || target.role === 'PASSENGER') throw new NotFoundException('الموظف غير موجود');
+    this.assertEmployeeReach(actor, target, STAFF_MANAGE_KEYS);
     if (target.role === 'ADMIN') throw new BadRequestException('المدير العام يرى كل المدن دائمًا');
     const cities = data.cityScope === 'CITIES' ? [...new Set((data.scopeCities ?? []).map((city) => city.trim()).filter(Boolean))] : [];
     if (data.cityScope === 'CITIES' && cities.length === 0) throw new BadRequestException('اختر مدينة واحدة على الأقل');
     const mine = await loadCityScope(this.prisma, actor.userId);
     if (!mine.all) {
       if (data.cityScope === 'ALL') throw new ForbiddenException('لا يمنح «كل المدن» إلا من يرى كل المدن');
-      const own = mine.cities.map((city) => city.toLowerCase());
+      // loadCityScope gives city ids now; the old free-text scope is matched by their names.
+      const own = (await this.prisma.city.findMany({ where: { id: { in: mine.cities } }, select: { name: true } })).map((city) => city.name.toLowerCase());
       const outside = cities.filter((city) => !own.includes(city.toLowerCase()));
       if (outside.length) throw new ForbiddenException(`هذه المدن خارج نطاقك: ${outside.join('، ')}`);
     }
@@ -796,7 +952,9 @@ export class UsersService implements OnModuleInit, OnModuleDestroy {
   }
 
   /** Working employees not yet able to take this role, to add them from the supervisors or drivers page. */
-  async getCrewCandidates(role: 'SUPERVISOR' | 'DRIVER', search?: string) {
+  async getCrewCandidates(role: 'SUPERVISOR' | 'DRIVER', search?: string, actor?: UserActor) {
+    // Employees of the branches in reach of employees.manage (their cities' at «مدينته»; all for an admin or cities.all).
+    const reach = actor ? scopeFor(actor, STAFF_MANAGE_KEYS) : ({ kind: 'ALL' } as const);
     const term = search?.trim();
     const phone = term && /^0\d+$/.test(term) ? term.slice(1) : term;
     const already = role === 'SUPERVISOR' ? SUPERVISOR_ELIGIBLE : DRIVER_ELIGIBLE;
@@ -805,6 +963,7 @@ export class UsersService implements OnModuleInit, OnModuleDestroy {
         role: { in: ['STAFF', 'DRIVER', 'ADMIN'] },
         blockedAt: null,
         NOT: [already, { employeeProfile: { is: { status: { in: ['TERMINATED', 'SUSPENDED'] } } } }],
+        ...(reach.kind !== 'ALL' && { AND: [staffWhere(reach)] }),
         ...(term && { OR: [{ name: { contains: term, mode: 'insensitive' as const } }, { phone: { contains: phone } }] }),
       },
       select: { id: true, name: true, phone: true, rank: { select: { name: true, job: { select: { name: true } } } }, branch: { select: { name: true } } },
@@ -823,7 +982,7 @@ export class UsersService implements OnModuleInit, OnModuleDestroy {
     if (!actor.permissions.includes('employees.manage')) {
       throw new ForbiddenException('ليست لديك صلاحية لإدارة الموظفين');
     }
-    this.assertWithinOwnAccess(actor, permissionsOf(user));
+    this.assertWithinOwnAccess(actor, scopedPermissionsOf(user));
   }
 
   async promoteToEmployee(actor: UserActor, userId: string, data: StaffIdentityInput & { rankId: string; email?: string; password?: string; iqamaNumber?: string; licenseExpiry?: string; hireDate?: string }) {
@@ -832,6 +991,14 @@ export class UsersService implements OnModuleInit, OnModuleDestroy {
     if (actor.userId === userId) throw new BadRequestException('لا يمكنك تغيير رتبة حسابك بنفسك');
     if (existing.role === 'ADMIN') throw new BadRequestException('لا يمكن تغيير رتبة المدير العام من هنا');
     if (existing.role !== 'PASSENGER') this.assertCanManage(actor, existing);
+    // «فرعه / مدينته»: an employee of a branch out of reach is not re-ranked here; a branch-scoped employee brings the
+    // person into their own branch (or keeps them in a branch in reach) — 2026-12-13.
+    const staffScope = scopeFor(actor, STAFF_MANAGE_KEYS);
+    if (existing.role !== 'PASSENGER') this.assertEmployeeReach(actor, existing, STAFF_MANAGE_KEYS);
+    const branchId = staffScope.kind === 'ALL' || (existing.branchId && canReachBranchIn(staffScope, existing.branchId)) ? undefined : actor.branchId ?? undefined;
+    if (staffScope.kind !== 'ALL' && !branchId && !(existing.branchId && canReachBranchIn(staffScope, existing.branchId))) {
+      throw new ForbiddenException('ليس لك فرع تضيف إليه الموظف');
+    }
     const rank = await this.assignableRank(actor, data.rankId);
     if (!existing.passwordHash && !data.password) {
       throw new BadRequestException('حسابات الموظفين تحتاج كلمة مرور لتتمكن من الدخول');
@@ -865,6 +1032,7 @@ export class UsersService implements OnModuleInit, OnModuleDestroy {
         role: rank.role,
         rankId: rank.id,
         extraPermissions: [],
+        ...(branchId && { branchId }),
         revokedPermissions: [],
         isVerified: true,
         ...(data.email && { email: data.email.trim().toLowerCase() }),
@@ -894,6 +1062,10 @@ export class UsersService implements OnModuleInit, OnModuleDestroy {
     const identity = staffIdentityData({ ...data, ...(!data.idType && legacyIdentity(data.iqamaNumber)) }, { required: true });
     const profile = rank.role === 'DRIVER' ? { ...driverProfileData(data), iqamaNumber: identity.driverNumber ?? undefined, nationality: identity.nationality ?? undefined } : null;
     const employment = this.employmentStart(data.hireDate);
+    // «فرعه / مدينته»: hired into a branch in reach of employees.manage; without one named, the hiring employee's own.
+    const scope = scopeFor(actor, STAFF_MANAGE_KEYS);
+    if (scope.kind !== 'ALL' && !data.branchId) data = { ...data, branchId: actor.branchId ?? undefined };
+    if (scope.kind !== 'ALL') assertBranchInScope(scope, data.branchId, 'اختر فرعًا ضمن نطاق صلاحيتك');
     if (data.branchId) {
       const branch = await this.prisma.branch.findUnique({ where: { id: data.branchId } });
       if (!branch?.isActive) throw new BadRequestException('الفرع غير موجود أو موقوف');
@@ -922,6 +1094,16 @@ export class UsersService implements OnModuleInit, OnModuleDestroy {
     const existing = await this.prisma.user.findUnique({ where: { id: userId }, include: { rank: true, extraRanks: EXTRA_RANKS_SELECT } });
     if (!existing) throw new NotFoundException('User not found');
     this.assertCanManage(actor, existing);
+    // «فرعه / مدينته»: a customer with a booking in reach, an employee of a branch in reach (and moved only to one in reach).
+    // (A customer being brought on as an employee, a rank given, is an employees.manage act on no branch's data.)
+    if (existing.role === 'PASSENGER') {
+      if (data.rankId === undefined) await this.assertCustomerReach(actor, 'customers.manage', userId);
+    }
+    else this.assertEmployeeReach(actor, existing, 'employees.manage');
+    if (data.branchId !== undefined && data.branchId !== existing.branchId) {
+      const scope = scopeFor(actor, 'employees.manage');
+      if (scope.kind !== 'ALL') assertBranchInScope(scope, data.branchId, 'اختر فرعًا ضمن نطاق صلاحيتك');
+    }
 
     // Both of these turn a customer record into a staff login, so customer access alone is not enough.
     if ((data.rankId !== undefined || data.branchId !== undefined || data.password !== undefined) && !actor.permissions.includes('employees.manage')) {
@@ -1025,6 +1207,7 @@ export class UsersService implements OnModuleInit, OnModuleDestroy {
     if (amount === 0) throw new BadRequestException('يجب أن يكون المبلغ أكبر من صفر');
     const admin = { id: actor.userId, name: actor.name };
     const descText = `${description.trim()} (بواسطة: ${admin.name || 'الإدارة'})`;
+    await this.assertCustomerReach(actor, 'wallet.adjust', userId);
 
     return this.prisma.$transaction(async (tx) => {
       await this.assertCanAdjustWallet(tx, actor, userId, amount);
@@ -1047,6 +1230,7 @@ export class UsersService implements OnModuleInit, OnModuleDestroy {
 
   async resetWalletBalance(actor: UserActor, userId: string) {
     const admin = { id: actor.userId, name: actor.name };
+    await this.assertCustomerReach(actor, 'wallet.adjust', userId);
     return this.prisma.$transaction(async (tx) => {
       const user = await tx.user.findUnique({ where: { id: userId } });
       if (!user) throw new NotFoundException('User not found');
@@ -1075,7 +1259,8 @@ export class UsersService implements OnModuleInit, OnModuleDestroy {
       if (!actor.permissions.includes('customers.delete')) throw new ForbiddenException('ليست لديك صلاحية حذف العملاء');
     } else {
       if (!actor.permissions.includes('employees.delete')) throw new ForbiddenException('ليست لديك صلاحية حذف الموظفين');
-      this.assertWithinOwnAccess(actor, permissionsOf(user));
+      this.assertEmployeeReach(actor, user, ['employees.delete', ...STAFF_MANAGE_KEYS]);
+      this.assertWithinOwnAccess(actor, scopedPermissionsOf(user));
     }
     if (user.role === 'ADMIN') await this.assertNotLastChange(actor.userId, userId, 'حذف');
 

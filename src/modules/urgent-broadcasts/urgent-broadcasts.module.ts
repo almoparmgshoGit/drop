@@ -47,15 +47,15 @@ export class UrgentBroadcastsController {
   @Get()
   @RequirePermission('alerts.send')
   @ApiOperation({ summary: 'Recent urgent broadcasts with their delivery and confirmation counts' })
-  list() {
-    return this.broadcasts.list();
+  list(@Req() req) {
+    return this.broadcasts.list(req.user);
   }
 
   @Get(':id')
   @RequirePermission('alerts.send')
   @ApiOperation({ summary: 'One urgent broadcast with who received and who confirmed it' })
-  detail(@Param('id') id: string) {
-    return this.broadcasts.detail(id);
+  detail(@Req() req, @Param('id') id: string) {
+    return this.broadcasts.detail(id, req.user);
   }
 
   @Post()

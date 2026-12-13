@@ -9,6 +9,7 @@ import { returningBookingIds } from '../../common/utils/linked-seats.util';
 import { journeyLegs, legOwed } from '../../common/utils/journey-money.util';
 import { toHalalas, toSar } from '../bookings/bookings.service';
 import { CashActor } from './cash.service';
+import { canReachTrip, completeScopeUser } from '../../common/utils/permission-scope.util';
 import { CollectionsService } from './collections.service';
 import { CrewCollectDto, CrewIncomeDto } from './crew-money.dto';
 
@@ -260,8 +261,10 @@ export class CrewMoneyService {
   async voidIncome(actor: CashActor, id: string, reason: string, asOffice: boolean) {
     const name = await this.nameOf(actor);
     const row = await this.prisma.$transaction(async (tx) => {
-      const found = await tx.tripIncome.findUnique({ where: { id }, include: { trip: { select: { financeClosedAt: true } } } });
+      const found = await tx.tripIncome.findUnique({ where: { id }, include: { trip: { select: { financeClosedAt: true, ownerCityId: true } } } });
       if (!found || (!asOffice && found.createdById !== actor.userId)) throw new NotFoundException('هذا الإيراد غير موجود');
+      // The office voids on the trips of its cities only (Trip.ownerCityId; 2026-12-13).
+      if (asOffice && !canReachTrip(await completeScopeUser(tx, actor), found.trip)) throw new NotFoundException('هذا الإيراد غير موجود');
       if (found.voidedAt) throw new ConflictException('هذا الإيراد ملغى مسبقًا');
       if (found.trip.financeClosedAt) throw new ConflictException('أُقفلت حسابات هذه الرحلة، فلا يمكن إلغاء إيرادها');
       if (!asOffice && Date.now() - found.createdAt.getTime() > SELF_VOID_MS) throw new ForbiddenException('مضى وقت الإلغاء من التطبيق، اطلب من المكتب إلغاءه');

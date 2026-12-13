@@ -76,7 +76,10 @@ export class CollectionsQuery {
   @IsIn(COLLECTION_STAGES)
   stage?: CollectionStage;
 
-  /** Every branch's bookings, not only the cashier's own (any cashier collects any booking). */
+  /**
+   * Ignored since 2026-12-13 («فرعه / مدينته»): the list reaches the branch, or the employee's cities when collections.view
+   * is «مدينته». Still accepted so an older screen that sends it is not refused.
+   */
   @IsOptional()
   @IsIn(['1', 'true'])
   allBranches?: string;

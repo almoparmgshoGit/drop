@@ -48,8 +48,8 @@ export class CollectionsController {
   @Get('assignees')
   @RequirePermission('collections.assign')
   @ApiOperation({ summary: 'Employees a booking collection can be assigned to' })
-  assignees() {
-    return this.collections.assignableEmployees();
+  assignees(@Req() req) {
+    return this.collections.assignableEmployees(req.user);
   }
 
   @Post('bookings/:id/assign')

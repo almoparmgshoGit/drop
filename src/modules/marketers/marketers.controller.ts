@@ -180,21 +180,24 @@ export class MarketersController {
   @Patch(':id')
   @RequirePermission('marketers.manage')
   @ApiOperation({ summary: 'Edit, suspend or reactivate a marketer, their contract, or set their password' })
-  update(@Param('id') id: string, @Body() dto: UpdateMarketerDto) {
+  async update(@Req() req, @Param('id') id: string, @Body() dto: UpdateMarketerDto) {
+    await this.marketers.assertInScope(req.user, id);
     return this.marketers.update(id, dto);
   }
 
   @Post(':id/employees')
   @RequirePermission('marketers.manage')
   @ApiOperation({ summary: "Add an employee to a marketing company, optionally with a sign-in" })
-  addEmployee(@Param('id') id: string, @Body() dto: MarketerEmployeeDto) {
+  async addEmployee(@Req() req, @Param('id') id: string, @Body() dto: MarketerEmployeeDto) {
+    await this.marketers.assertInScope(req.user, id);
     return this.marketers.addEmployee(id, dto);
   }
 
   @Patch(':id/employees/:employeeId')
   @RequirePermission('marketers.manage')
   @ApiOperation({ summary: "Edit, suspend or reactivate a company's employee, or set their password" })
-  updateEmployee(@Param('id') id: string, @Param('employeeId') employeeId: string, @Body() dto: UpdateMarketerEmployeeDto) {
+  async updateEmployee(@Req() req, @Param('id') id: string, @Param('employeeId') employeeId: string, @Body() dto: UpdateMarketerEmployeeDto) {
+    await this.marketers.assertInScope(req.user, id);
     return this.marketers.updateEmployee(id, employeeId, dto);
   }
 

@@ -12,7 +12,7 @@ export class BranchesController {
   constructor(private branches: BranchesService) {}
 
   @Get()
-  @RequirePermission('branches.view', 'branches.all', 'branches.manage')
+  @RequirePermission('branches.view', 'branches.manage')
   @ApiOperation({ summary: "Every branch with today's figures, or only the caller's own" })
   list(@Req() req) {
     return this.branches.list(req.user);
@@ -26,14 +26,14 @@ export class BranchesController {
   }
 
   @Get(':id/performance')
-  @RequirePermission('branches.view', 'branches.all', 'branches.manage')
+  @RequirePermission('branches.view', 'branches.manage')
   @ApiOperation({ summary: 'What a branch sold lately, by day, employee and route' })
   performance(@Req() req, @Param('id') id: string, @Query() query: BranchPerformanceQuery) {
     return this.branches.performance(req.user, id, query.days ?? 30);
   }
 
   @Get(':id')
-  @RequirePermission('branches.view', 'branches.all', 'branches.manage')
+  @RequirePermission('branches.view', 'branches.manage')
   @ApiOperation({ summary: "One branch's profile, performance and employees" })
   detail(@Req() req, @Param('id') id: string) {
     return this.branches.detail(req.user, id);

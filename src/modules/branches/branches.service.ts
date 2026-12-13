@@ -1,3 +1,4 @@
+import { isWide, scopeFor } from '../../common/utils/permission-scope.util';
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { NotificationsService } from '../../common/services/notifications.service';
@@ -52,7 +53,11 @@ export class BranchesService {
     private redis: RedisService,
   ) {}
 
-  private seesEveryBranch = (actor: CashActor) => actor.permissions.includes('branches.all') || actor.permissions.includes('branches.manage');
+  /**
+   * Every branch of the actor's cities: branches.view «مدينته» (was branches.all), or branches.manage (whoever adds and
+   * edits branches works on the whole list; still held to their cities by cityBranches).
+   */
+  private seesEveryBranch = (actor: CashActor) => isWide(scopeFor(actor, ['branches.view', 'branches.staff'])) || actor.permissions.includes('branches.manage');
 
   /** The branches of the actor's cities, or null for every city (cities.all). Read from the database when not on the actor. */
   private async cityBranches(actor: BranchActor): Promise<string[] | null> {

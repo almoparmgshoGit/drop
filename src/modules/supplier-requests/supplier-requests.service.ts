@@ -8,6 +8,7 @@ import { formatRiyadhTime, riyadhDate, riyadhDaysRange } from '../../common/util
 import { CashActor } from '../cash/cash.service';
 import { assertBranchRecord, branchLimitOf, FINANCE_ALL_BRANCHES, NO_BRANCH, ScopedActor, scopedBranchIds } from '../../common/utils/branch-scope.util';
 import { CompaniesService } from '../finance-vouchers/companies.service';
+import { ScopeUser, tripWhere } from '../../common/utils/permission-scope.util';
 import { nextCode, peekCode } from '../finance-vouchers/vouchers.util';
 import { ConfirmRequestDto, GenerateRequestsDto, NextRequestCodeQuery, RequestLineDto, RequestsQuery, SupplierRequestDto, TripLinesQuery } from './supplier-requests.dto';
 
@@ -129,7 +130,8 @@ export class SupplierRequestsService {
       this.prisma.busOffice.findMany({ where: { isActive: true }, orderBy: { name: 'asc' }, select: { id: true, name: true, phone: true, contactName: true } }),
       this.prisma.clientCompany.findMany({ where: { isActive: true }, orderBy: { name: 'asc' }, select: { id: true, name: true, vatNumber: true, phone: true, contactName: true, city: true } }),
       this.prisma.trip.findMany({
-        where: { tripStatus: { notIn: ['DRAFT', 'CANCELLED'] }, departureTime: { gte: new Date(Date.now() - 60 * DAY_MS) } },
+        // Their cities' trips only (2026-12-13).
+        where: { tripStatus: { notIn: ['DRAFT', 'CANCELLED'] }, departureTime: { gte: new Date(Date.now() - 60 * DAY_MS) }, ...tripWhere(actor) },
         orderBy: { departureTime: 'asc' },
         take: 500,
         select: { id: true, tripCode: true, origin: true, destination: true, departureTime: true },
@@ -160,7 +162,9 @@ export class SupplierRequestsService {
   }
 
   /** «جلب من الرحلات»: lines made from the system's trips, for the clerk to check and edit before saving. */
-  async tripLines(query: TripLinesQuery) {
+  async tripLines(query: TripLinesQuery, actor?: ScopeUser) {
+    // Only their cities' trips are read (2026-12-13).
+    const reach = actor ? tripWhere(actor) : {};
     if (query.kind === 'BUS_CHARTER') {
       if (!query.from || !query.to) throw new BadRequestException('اختر الفترة أولًا');
       const range = riyadhDaysRange(query.from, query.to);
@@ -168,7 +172,7 @@ export class SupplierRequestsService {
       if (nightsBetween(query.from, query.to) > 62) throw new BadRequestException('الفترة أطول من شهرين');
       const [trips, types] = await Promise.all([
         this.prisma.trip.findMany({
-          where: { departureTime: range, tripStatus: { notIn: ['DRAFT', 'CANCELLED'] }, ...(query.partyId && { bus: { officeId: query.partyId } }) },
+          where: { departureTime: range, tripStatus: { notIn: ['DRAFT', 'CANCELLED'] }, ...(query.partyId && { bus: { officeId: query.partyId } }), ...reach },
           orderBy: { departureTime: 'asc' },
           take: 300,
           select: {
@@ -208,7 +212,7 @@ export class SupplierRequestsService {
 
     if (!query.tripId) throw new BadRequestException('اختر الرحلة أولًا');
     const bookings = await this.prisma.hotelBooking.findMany({
-      where: { tripId: query.tripId, status: 'CONFIRMED', ...(query.partyId && { hotelId: query.partyId }) },
+      where: { tripId: query.tripId, status: 'CONFIRMED', ...(query.partyId && { hotelId: query.partyId }), trip: reach },
       orderBy: { createdAt: 'asc' },
       include: { hotel: { select: { id: true, name: true, city: true, contactName: true, phone: true } }, rooms: { select: { type: true, capacity: true } } },
     });

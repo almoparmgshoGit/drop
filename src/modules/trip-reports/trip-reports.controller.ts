@@ -91,8 +91,8 @@ export class OfficeReportsController {
   @Get('attachments/:id')
   @RequirePermission('reports.view')
   @ApiOperation({ summary: 'Download a photo or video from a report' })
-  async attachment(@Param('id') id: string) {
-    return toDownload(await this.reports.attachmentForOffice(id));
+  async attachment(@Req() req, @Param('id') id: string) {
+    return toDownload(await this.reports.attachmentForOffice(id, req.user));
   }
 
   @Get(':id')

@@ -1,3 +1,4 @@
+import { ScopeUser, isWide, scopeFor, tripWhere } from '../../common/utils/permission-scope.util';
 import { BadRequestException, ConflictException, ForbiddenException, forwardRef, Inject, Injectable, NotFoundException } from '@nestjs/common';
 import { Branch, CashBox, CashBoxLevel, CashSession, ExpenseApprover, ExpenseItem, ExpenseStatus, GeneralExpenseCategory, Prisma } from '@prisma/client';
 import { Permission } from '../../common/permissions';
@@ -46,8 +47,11 @@ export const EXPENSE_STATUS_LABELS: Record<ExpenseStatus, string> = {
 
 const LEVEL_LABELS: Record<CashBoxLevel, string> = { CASHIER: 'صندوق الكاشير', BRANCH: 'صندوق الفرع', CITY: 'صندوق المدينة' };
 
-/** Who sees the city boxes' own expenses (city box rows have no branch). */
-const CITY_EXPENSE_VIEWERS = ['city_box.view', 'city_box.expenses', 'expenses.approve_city', 'expenses.approve_owner', FINANCE_ALL_BRANCHES];
+/**
+ * Who sees the city boxes' own expenses (city box rows have no branch) — of their own cities only (their branch's city and
+ * the cities they keep or manage, CityStaff), never every city; and whoever holds a finance permission «مدينته».
+ */
+const CITY_EXPENSE_VIEWERS = ['city_box.view', 'city_box.expenses', 'expenses.approve_city', 'expenses.approve_owner'];
 
 const ROW_INCLUDE = {
   branch: { select: { name: true } },
@@ -105,7 +109,7 @@ export class GeneralExpensesService {
       const reach: Prisma.GeneralExpenseWhereInput[] = [];
       if (limit.branchIds.length) reach.push({ branchId: { in: limit.branchIds } });
       else reach.push(limit.branchId === null ? { branchId: null, cityId: null } : { branchId: limit.branchId });
-      if (limit.cityIds.length && CITY_EXPENSE_VIEWERS.some((key) => held.includes(key))) reach.push({ branchId: null, cityId: { in: limit.cityIds } });
+      if (limit.cityIds.length && (limit.scope === 'CITY' || CITY_EXPENSE_VIEWERS.some((key) => held.includes(key)))) reach.push({ branchId: null, cityId: { in: limit.cityIds } });
       scope = { OR: reach };
     }
     // Opened to the city box's staff for its own expenses only: without the expenses permissions, nothing else.
@@ -145,7 +149,7 @@ export class GeneralExpensesService {
         orderBy: { name: 'asc' },
       }),
       this.prisma.city.findMany({ where: access.all ? {} : { id: { in: access.cityIds } }, select: { id: true, name: true, code: true }, orderBy: { name: 'asc' } }),
-      this.tripOptions(),
+      this.tripOptions(actor),
     ]);
     const totalOf = (match: (category: GeneralExpenseCategory) => boolean) =>
       sar(groups.filter((group) => match(group.category)).reduce((sum, group) => sum + halalas(group._sum.amount ?? 0), 0));
@@ -524,7 +528,8 @@ export class GeneralExpensesService {
     if (held.includes('cash.operate')) {
       const managed = await this.prisma.branch.findMany({
         where: {
-          ...(!held.includes('cash.all_branches') && { OR: [{ managerId: actor.userId }, { managerId: null }] }),
+          // cash.operate «مدينته»: every branch of their cities (was cash.all_branches).
+          ...(!isWide(scopeFor(actor, 'cash.operate')) && { OR: [{ managerId: actor.userId }, { managerId: null }] }),
           ...(!access.all && { id: { in: access.branchIds } }),
         },
         select: { id: true },
@@ -691,10 +696,11 @@ export class GeneralExpensesService {
   }
 
   /** The trips an expense can be spent on: the recent ones, newest first. */
-  private tripOptions() {
+  private tripOptions(actor?: ScopeUser) {
     const since = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000);
     return this.prisma.trip.findMany({
-      where: { tripStatus: { notIn: ['DRAFT', 'CANCELLED'] }, departureTime: { gte: since } },
+      // Their cities' trips only (2026-12-13).
+      where: { tripStatus: { notIn: ['DRAFT', 'CANCELLED'] }, departureTime: { gte: since }, ...(actor && tripWhere(actor)) },
       select: { id: true, tripCode: true, origin: true, destination: true, departureTime: true },
       orderBy: { departureTime: 'desc' },
       take: 300,

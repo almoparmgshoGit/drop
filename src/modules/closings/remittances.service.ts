@@ -326,6 +326,7 @@ export class RemittancesService {
 
   /** Sends the owner a code on WhatsApp to confirm or refuse this remittance. */
   async sendCode(actor: CashActor, id: string) {
+    await this.assertVisible(actor, id);
     const row = await this.prisma.cashRemittance.findUnique({ where: { id }, select: { status: true, kind: true } });
     if (!row) throw new NotFoundException('التوريد غير موجود');
     if (row.status !== 'PENDING') throw new ConflictException('هذا التوريد ليس بانتظار التأكيد');
@@ -361,6 +362,7 @@ export class RemittancesService {
 
   /** The owner confirms the money reached him; a smaller amount is recorded as a difference on whoever made it. */
   async confirm(actor: CashActor, id: string, dto: { receivedAmount?: number; code?: string }) {
+    await this.assertVisible(actor, id);
     const via = await this.proveOwner(actor, id, dto.code);
     return this.prisma.$transaction(async (tx) => {
       const row = await this.lockedRow(tx, id);
@@ -401,6 +403,7 @@ export class RemittancesService {
 
   /** The owner says nothing reached him: the whole amount stays on whoever made the remittance until explained. */
   async reject(actor: CashActor, id: string, dto: { reason: string; code?: string }) {
+    await this.assertVisible(actor, id);
     const via = await this.proveOwner(actor, id, dto.code);
     return this.prisma.$transaction(async (tx) => {
       const row = await this.lockedRow(tx, id);
@@ -427,6 +430,7 @@ export class RemittancesService {
 
   /** A deposit checked against the bank statement: the amount the bank shows settles it, and any gap is a difference. */
   async match(actor: CashActor, id: string, bankAmount: number) {
+    await this.assertVisible(actor, id);
     return this.prisma.$transaction(async (tx) => {
       const row = await this.lockedRow(tx, id);
       if (row.method !== 'BANK_DEPOSIT' || CITY_KINDS.includes(row.kind)) throw new ConflictException('المطابقة مع البنك للإيداعات البنكية فقط');
@@ -448,6 +452,7 @@ export class RemittancesService {
 
   /** Someone explains a difference or a refusal; it then stops counting against whoever made the remittance. */
   async justify(actor: CashActor, id: string, reason: string) {
+    await this.assertVisible(actor, id);
     const updated = await this.prisma.cashRemittance.updateMany({
       where: { id, status: { in: ['DIFFERENCE', 'REJECTED'] }, justifiedAt: null },
       data: { justification: reason, justifiedByName: actor.name ?? null, justifiedAt: new Date() },

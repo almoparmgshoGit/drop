@@ -10,13 +10,30 @@ import { AdjustmentsService } from '../hr/adjustments.service';
 import { HrModule } from '../hr/hr.module';
 import { TripsModule } from '../trips/trips.module';
 import { TripsService } from '../trips/trips.service';
+import { ScopeUser, branchIdWhere, scopeFor, seesEveryCity, tripWhere } from '../../common/utils/permission-scope.util';
 
 const ROLE_LABELS: Record<string, string> = { SUPERVISOR: 'مشرف', DRIVER: 'سائق' };
 export const PENALTY_LABELS: Record<StaffPenaltyType, string> = { NOTICE: 'تنبيه', WARNING: 'إنذار', DEDUCTION: 'خصم من الراتب', SANCTION: 'جزاء' };
 const LIST_LIMIT = 200;
 const trimmed = () => Transform(({ value }) => (typeof value === 'string' ? value.trim() : value));
 
-type Actor = { userId: string; name?: string | null; permissions: string[] };
+type Actor = { userId: string; name?: string | null; permissions: string[] } & ScopeUser;
+
+/**
+ * «فرعه / مدينته» (2026-12-13): release requests belong to the trip's owning city; penalties to the employee's branch
+ * (employees.discipline's reach: their own, their cities' when held «مدينته») or to one of the viewer's cities' trips.
+ * Everything for an admin or cities.all (and for internal callers, no actor).
+ */
+const requestsWhere = (viewer?: Actor): Prisma.CrewReleaseRequestWhereInput => (!viewer || seesEveryCity(viewer) ? {} : { trip: tripWhere(viewer) });
+const staffWhere = (viewer?: Actor): Prisma.UserWhereInput => {
+  if (!viewer || seesEveryCity(viewer)) return {};
+  const trips = tripWhere(viewer);
+  return { OR: [branchIdWhere(scopeFor(viewer, 'employees.discipline')), { tripSupervisors: { some: { trip: trips } } }, { tripDrivers: { some: { trip: trips } } }] };
+};
+const penaltiesWhere = (viewer?: Actor): Prisma.StaffPenaltyWhereInput => {
+  if (!viewer || seesEveryCity(viewer)) return {};
+  return { OR: [{ user: branchIdWhere(scopeFor(viewer, 'employees.discipline')) }, { trip: tripWhere(viewer) }] };
+};
 
 class ReleaseRequestDto {
   @trimmed() @IsString() @Length(10, 500, { message: 'اكتب سبب طلب التخلي بوضوح (10 أحرف على الأقل)' }) reason: string;
@@ -123,9 +140,9 @@ export class CrewRequestsService {
 
   // ---- The office ----
 
-  async list(query: RequestsQuery) {
+  async list(query: RequestsQuery, viewer?: Actor) {
     const rows = await this.prisma.crewReleaseRequest.findMany({
-      where: query.status ? { status: query.status } : {},
+      where: { ...(query.status && { status: query.status }), ...requestsWhere(viewer) },
       orderBy: [{ createdAt: 'desc' }],
       take: LIST_LIMIT,
       select: {
@@ -180,8 +197,8 @@ export class CrewRequestsService {
     });
   }
 
-  async pendingCount() {
-    return { pending: await this.prisma.crewReleaseRequest.count({ where: { status: 'PENDING' } }) };
+  async pendingCount(viewer?: Actor) {
+    return { pending: await this.prisma.crewReleaseRequest.count({ where: { status: 'PENDING', ...requestsWhere(viewer) } }) };
   }
 
   private assertPenalty(penalty?: PenaltyDto) {
@@ -191,7 +208,7 @@ export class CrewRequestsService {
   async decide(actor: Actor, id: string, dto: DecisionDto) {
     if (dto.decision === 'REJECT' && !dto.note) throw new BadRequestException('اكتب سبب الرفض ليصل إلى الموظف');
     this.assertPenalty(dto.penalty);
-    const request = await this.prisma.crewReleaseRequest.findUnique({ where: { id }, select: { id: true, tripId: true, userId: true, role: true, status: true } });
+    const request = await this.prisma.crewReleaseRequest.findFirst({ where: { id, ...requestsWhere(actor) }, select: { id: true, tripId: true, userId: true, role: true, status: true } });
     if (!request) throw new NotFoundException('الطلب غير موجود');
     if (dto.penalty?.type === 'DEDUCTION' && dto.penalty.amount) await this.adjustments.assertPenaltyWithinCap(request.userId, dto.penalty.amount);
 
@@ -261,18 +278,19 @@ export class CrewRequestsService {
 
   async createPenalty(actor: Actor, dto: CreatePenaltyDto) {
     this.assertPenalty(dto);
-    const employee = await this.prisma.user.findUnique({ where: { id: dto.userId }, select: { role: true } });
+    const employee = await this.prisma.user.findFirst({ where: { AND: [{ id: dto.userId }, staffWhere(actor)] }, select: { role: true } });
     if (!employee || employee.role === 'PASSENGER') throw new NotFoundException('الموظف غير موجود');
     if (dto.userId === actor.userId) throw new ForbiddenException('لا يمكنك تسجيل جزاء على نفسك');
-    if (dto.tripId && !(await this.prisma.trip.findUnique({ where: { id: dto.tripId }, select: { id: true } }))) throw new NotFoundException('الرحلة غير موجودة');
+    if (dto.tripId && !(await this.prisma.trip.findFirst({ where: { id: dto.tripId, ...(seesEveryCity(actor) ? {} : tripWhere(actor)) }, select: { id: true } }))) throw new NotFoundException('الرحلة غير موجودة');
     if (dto.type === 'DEDUCTION' && dto.amount) await this.adjustments.assertPenaltyWithinCap(dto.userId, dto.amount);
     return this.prisma.$transaction((tx) => this.issue(tx, actor, dto));
   }
 
-  async penalties(query: PenaltiesQuery) {
+  async penalties(query: PenaltiesQuery, viewer?: Actor) {
     const search = query.search?.trim();
     const rows = await this.prisma.staffPenalty.findMany({
       where: {
+        ...penaltiesWhere(viewer),
         ...(query.userId && { userId: query.userId }),
         ...(search && { user: { OR: [{ name: { contains: search, mode: 'insensitive' as const } }, { phone: { contains: search } }] } }),
       },
@@ -284,9 +302,9 @@ export class CrewRequestsService {
   }
 
   /** Staff a penalty can be given to, for the panel's picker. */
-  async employees() {
+  async employees(viewer?: Actor) {
     return this.prisma.user.findMany({
-      where: { role: { not: 'PASSENGER' } },
+      where: { AND: [{ role: { not: 'PASSENGER' } }, staffWhere(viewer)] },
       orderBy: { name: 'asc' },
       select: { id: true, name: true, phone: true, rank: { select: { name: true } } },
     });
@@ -328,14 +346,14 @@ class CrewRequestsController {
 
   @Get()
   @ApiOperation({ summary: 'Requests from drivers and supervisors to leave trips' })
-  list(@Query() query: RequestsQuery) {
-    return this.requests.list(query);
+  list(@Req() req, @Query() query: RequestsQuery) {
+    return this.requests.list(query, req.user);
   }
 
   @Get('counts')
   @ApiOperation({ summary: 'How many requests wait for a decision' })
-  counts() {
-    return this.requests.pendingCount();
+  counts(@Req() req) {
+    return this.requests.pendingCount(req.user);
   }
 
   @Post(':id/decision')
@@ -354,14 +372,14 @@ class StaffPenaltiesController {
 
   @Get()
   @ApiOperation({ summary: 'Notices, warnings, deductions and sanctions recorded on employees' })
-  list(@Query() query: PenaltiesQuery) {
-    return this.requests.penalties(query);
+  list(@Req() req, @Query() query: PenaltiesQuery) {
+    return this.requests.penalties(query, req.user);
   }
 
   @Get('employees')
   @ApiOperation({ summary: 'Employees a penalty can be recorded on' })
-  employees() {
-    return this.requests.employees();
+  employees(@Req() req) {
+    return this.requests.employees(req.user);
   }
 
   @Post()

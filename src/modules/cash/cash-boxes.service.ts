@@ -3,7 +3,7 @@ import { PrismaService } from '../../common/services/prisma.service';
 import { assertCity, scopedCityIds } from '../../common/utils/city-scope.util';
 import { toHalalas, toSar } from '../bookings/bookings.service';
 import { dueToOwnerSoFar } from '../intercity/city-closing-figures';
-import { actorCityAccess, capFigures, cashierBoxName, cityBoxBalance, cityBoxOf, ensureBranchBox } from './cash-box.util';
+import { actorCityAccess, boxCityAccess, capFigures, cashierBoxName, cityBoxBalance, cityBoxOf, ensureBranchBox } from './cash-box.util';
 import { CashActor, CashService } from './cash.service';
 import { UpdateCashBoxDto } from './cash-transfers.dto';
 
@@ -69,11 +69,12 @@ export class CashBoxesService {
 
   /**
    * «شجرة الصناديق»: the owner's node with the cash in every box, then per city its box and staff, transfers waiting, and
-   * its branches with their cashiers. cash.overview sees every city in reach; city_box.view alone sees its own cities.
+   * its branches with their cashiers. Behaviour change (2026-12-13): cash.overview / city_box.view held «مدينته» see every
+   * branch of their cities; held at branch level, the cities they keep or manage (CityStaff) and their own branch only.
    */
   async tree(actor: CashActor, cityId?: string) {
     if (!['cash.overview', 'city_box.view'].some((permission) => actor.permissions.includes(permission))) throw new ForbiddenException('ليست لديك صلاحية لعرض الصناديق');
-    const limit = await actorCityAccess(this.prisma, actor);
+    const limit = await boxCityAccess(this.prisma, actor, ['cash.overview', 'city_box.view']);
     const ids = scopedCityIds(limit, cityId);
     const cities = await this.prisma.city.findMany({
       where: ids ? { id: { in: ids } } : {},
@@ -94,7 +95,7 @@ export class CashBoxesService {
         this.prisma.cashRemittance.aggregate({ where: { cityId: city.id, kind: { in: ['CITY_TO_OWNER', 'CITY_TO_BANK'] }, status: 'PENDING' }, _count: true, _sum: { amount: true } }),
       ]);
       const branches = [];
-      for (const branch of city.branches) branches.push(await this.branchCard(branch));
+      for (const branch of city.branches) if (limit.all || limit.branchIds.includes(branch.id)) branches.push(await this.branchCard(branch));
       nodes.push({
         id: city.id,
         name: city.name,

@@ -83,15 +83,15 @@ class ComplaintsController {
   @Get('hotels')
   @RequirePermission('complaints.view', 'hotels.view')
   @ApiOperation({ summary: 'Every hotel\'s complaints in one list, open ones first' })
-  hotels(@Query() query: ListHotelComplaintsQuery) {
-    return this.complaints.listHotelComplaints(query);
+  hotels(@Req() req, @Query() query: ListHotelComplaintsQuery) {
+    return this.complaints.listHotelComplaints(query, req.user);
   }
 
   @Get('staff')
   @RequirePermission('complaints.manage')
   @ApiOperation({ summary: 'Employees who can take tickets, with how many open ones each holds' })
-  staff() {
-    return this.complaints.supportStaff();
+  staff(@Req() req) {
+    return this.complaints.supportStaff(req.user);
   }
 
   @Get('attachments/:id')

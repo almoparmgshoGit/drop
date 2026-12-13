@@ -1,3 +1,4 @@
+import { ScopeUser, bookingInScope, canReachTrip, completeScopeUser, loadScopeFor, tripWhere } from '../../common/utils/permission-scope.util';
 import { fillContractRent } from '../../common/utils/contract-rent.util';
 import { BadRequestException, ConflictException, ForbiddenException, HttpException, HttpStatus, Injectable, NotFoundException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -192,6 +193,13 @@ export class TicketsService {
     private ticketAlerts: TicketAlertsService,
   ) {}
 
+  /** The office acts on the trips its cities own (Trip.ownerCityId); every trip for an admin or cities.all. */
+  async assertTripInReach(actor: ScopeUser, tripId: string) {
+    const trip = await this.prisma.trip.findUnique({ where: { id: tripId }, select: { ownerCityId: true } });
+    if (!trip) throw new NotFoundException('Trip not found');
+    if (!canReachTrip(await completeScopeUser(this.prisma, actor), trip)) throw new ForbiddenException('هذه الرحلة خارج نطاق مدينتك');
+  }
+
   private async assertAssigned(actor: Actor, tripId: string) {
     if (actor.role === 'ADMIN') return;
     const assigned = await this.prisma.trip.count({
@@ -245,15 +253,13 @@ export class TicketsService {
   }
 
   async getTicketsForBooking(actor: Actor, bookingId: string) {
-    const booking = await this.prisma.booking.findUnique({ where: { id: bookingId }, select: { userId: true, branchId: true } });
+    const booking = await this.prisma.booking.findUnique({ where: { id: bookingId }, select: { userId: true, branchId: true, sellingCityId: true, source: true, marketerId: true, trip: { select: { ownerCityId: true } } } });
     if (!booking) throw new NotFoundException('Booking not found');
     if (booking.userId !== actor.userId) {
       if (!actor.permissions.includes('bookings.view')) throw new ForbiddenException('Access denied to this booking');
-      // The same branch rule as the panel's booking routes: staff see only their own branch unless allowed all of them.
-      if (!actor.permissions.includes('bookings.all_branches')) {
-        const me = await this.prisma.user.findUnique({ where: { id: actor.userId }, select: { branchId: true } });
-        if (!me?.branchId || booking.branchId !== me.branchId) throw new ForbiddenException('هذا الحجز خارج نطاق فرعك');
-      }
+      // The same rule as the panel's booking routes (permission-scope.util): their branch's, their cities' at «مدينته».
+      const scope = await loadScopeFor(this.prisma, actor, ['bookings.view', 'bookings.list']);
+      if (!bookingInScope(scope, booking)) throw new ForbiddenException('هذا الحجز خارج نطاق فرعك');
     }
     const tickets = await this.prisma.ticket.findMany({
       where: { bookingId },
@@ -616,8 +622,11 @@ export class TicketsService {
     else if (status === 'ARRIVED') await this.notifications.toBookingOwners(tx, 'BUS_ARRIVED', bookingIds, route);
   }
 
-  getReports() {
+  /** The latest crew reports on the trips the employee's cities own (every trip for an admin or cities.all). */
+  async getReports(actor: ScopeUser) {
+    const me = await completeScopeUser(this.prisma, actor);
     return this.prisma.tripReport.findMany({
+      where: { trip: tripWhere(me) },
       orderBy: { createdAt: 'desc' },
       take: 100,
       include: { trip: { select: { tripCode: true, origin: true, destination: true, departureTime: true } } },

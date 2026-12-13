@@ -92,6 +92,11 @@ class BranchDetailsDto {
   @IsString()
   @MaxLength(500)
   notes?: string | null;
+
+  /** «يرى حجوزات التطبيق والموقع على رحلات مدينته»: the owner only (an admin or cities.all) may set it. */
+  @IsOptional()
+  @IsBoolean()
+  seesOnlineBookings?: boolean;
 }
 
 export class SaveBranchDto extends BranchDetailsDto {

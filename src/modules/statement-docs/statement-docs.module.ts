@@ -1,3 +1,4 @@
+import { ScopeUser } from '../../common/utils/permission-scope.util';
 import { BadRequestException, Body, Controller, Delete, Get, Injectable, Module, NotFoundException, Param, Patch, Post, Query, Req } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags, PartialType } from '@nestjs/swagger';
 import { Prisma, StatementDocKind } from '@prisma/client';
@@ -235,7 +236,7 @@ export class StatementDocsService {
   /** كشف حساب الفندق on the A4 form: the stays as room lines (early check-in nights on their own line), payments and the balance. */
   async hotelPrintable(actor: Actor, dto: HotelStatementPrintDto) {
     const scope = dto.scope === 'all' ? 'all' : 'ended';
-    const statement = (await this.hotels.accountStatement({ hotel: dto.hotel, from: dto.from, to: dto.to, scope, trip: dto.trip || undefined })) as any;
+    const statement = (await this.hotels.accountStatement({ hotel: dto.hotel, from: dto.from, to: dto.to, scope, trip: dto.trip || undefined }, actor as ScopeUser)) as any;
     if (!statement.hotel) throw new NotFoundException('الفندق غير موجود');
     const hotel = statement.hotel;
     const rows: any[] = statement.rows;
@@ -315,7 +316,7 @@ export class StatementDocsService {
 
   /** كشف حساب مكتب الباصات on the A4 form: the contract rates, the ended trips with their expenses, payments and the balance. */
   async busPrintable(actor: Actor, dto: BusStatementPrintDto) {
-    const statement = (await this.buses.statement(dto.office, { from: dto.from, to: dto.to })) as any;
+    const statement = (await this.buses.statement(dto.office, { from: dto.from, to: dto.to }, actor as ScopeUser)) as any;
     const office = statement.office;
     const rows: any[] = statement.rows;
     const payments: any[] = statement.payments.filter((p: any) => !p.voidedAt);

@@ -51,9 +51,9 @@ export class InvoicesController {
 
   @Get('tax-report')
   @RequirePermission('tax.view')
-  @ApiOperation({ summary: 'VAT return figures for the whole company, by month or quarter' })
-  taxReport(@Query() query: TaxReportQuery) {
-    return this.invoices.taxReport(query);
+  @ApiOperation({ summary: 'VAT return figures by month or quarter: the whole company for an admin or cities.all, otherwise the branches in reach' })
+  taxReport(@Req() req, @Query() query: TaxReportQuery) {
+    return this.invoices.taxReport(req.user, query);
   }
 
   @Get('tax-report/branches')

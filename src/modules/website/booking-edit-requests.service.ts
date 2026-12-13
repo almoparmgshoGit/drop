@@ -7,6 +7,15 @@ import { halalas, paymentFigures } from '../../common/utils/payment.util';
 import { cancelledTicketsTake } from '../../common/utils/ticket-cancel.util';
 import { holdAvailableTo } from '../bookings/bookings.service';
 import { TripsService } from '../trips/trips.service';
+import { ScopeUser, bookingWhere, scopeFor } from '../../common/utils/permission-scope.util';
+
+/** «فرعه / مدينته» (2026-12-13): the requests on bookings in reach of bookings.edit_requests (website bookings have no
+ * branch, so they are reached at «مدينته» — sold in, or on a trip of, the employee's cities — and by every-city staff). */
+const requestReach = (actor?: ScopeUser | null): Prisma.BookingEditRequestWhereInput => {
+  if (!actor) return {};
+  const scope = scopeFor(actor, 'bookings.edit_requests');
+  return scope.kind === 'ALL' ? {} : { booking: bookingWhere(scope) };
+};
 import { CreateBookingEditRequestDto, ListEditRequestsQuery, ResolveEditRequestDto } from './website.dto';
 
 const HOUR_MS = 60 * 60 * 1000;
@@ -246,11 +255,11 @@ export class BookingEditRequestsService {
 
   // ─── Staff ───
 
-  async counts() {
-    return { pending: await this.prisma.bookingEditRequest.count({ where: { status: 'PENDING' } }) };
+  async counts(actor?: ScopeUser) {
+    return { pending: await this.prisma.bookingEditRequest.count({ where: { AND: [{ status: 'PENDING' }, requestReach(actor)] } }) };
   }
 
-  async listForStaff(query: ListEditRequestsQuery) {
+  async listForStaff(query: ListEditRequestsQuery, actor?: ScopeUser) {
     const q = query.q?.trim();
     const digits = q?.replace(/\D/g, '');
     const where: Prisma.BookingEditRequestWhereInput = {
@@ -266,7 +275,7 @@ export class BookingEditRequestsService {
     };
     const [rows, pending] = await Promise.all([
       this.prisma.bookingEditRequest.findMany({
-        where,
+        where: { AND: [where, requestReach(actor)] },
         orderBy: [{ status: 'asc' }, { createdAt: 'desc' }],
         take: 300,
         select: {
@@ -290,7 +299,7 @@ export class BookingEditRequestsService {
           },
         },
       }),
-      this.prisma.bookingEditRequest.count({ where: { status: 'PENDING' } }),
+      this.prisma.bookingEditRequest.count({ where: { AND: [{ status: 'PENDING' }, requestReach(actor)] } }),
     ]);
     return {
       counts: { pending },
@@ -314,9 +323,9 @@ export class BookingEditRequestsService {
     };
   }
 
-  async resolve(actor: { userId: string; name?: string | null }, id: string, dto: ResolveEditRequestDto) {
+  async resolve(actor: ScopeUser & { userId: string; name?: string | null }, id: string, dto: ResolveEditRequestDto) {
     const request = await this.prisma.$transaction(async (tx) => {
-      const found = await tx.bookingEditRequest.findUnique({ where: { id }, select: { id: true, status: true, bookingId: true } });
+      const found = await tx.bookingEditRequest.findFirst({ where: { AND: [{ id }, requestReach(actor)] }, select: { id: true, status: true, bookingId: true } });
       if (!found) throw new NotFoundException('الطلب غير موجود');
       const updated = await tx.bookingEditRequest.updateMany({
         where: { id, status: 'PENDING' },

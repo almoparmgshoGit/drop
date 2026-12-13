@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Post, Query, Req, StreamableFile, UploadedFiles, UseInterceptors } from '@nestjs/common';
+import { Body, Controller, ForbiddenException, Get, Param, Post, Query, Req, StreamableFile, UploadedFiles, UseInterceptors } from '@nestjs/common';
 import { FilesInterceptor } from '@nestjs/platform-express';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
@@ -6,6 +6,12 @@ import { RequirePermission } from '../../common/decorators/auth.decorators';
 import { MAX_INVOICE_BYTES, MAX_INVOICES, UploadedInvoice } from '../cash/cash.service';
 import { ApproveClosingDto, ClosingQuery, ClosingsListQuery, CreateGeneralExpenseDto, GeneralExpensesQuery, PendingExpensesQuery, RejectGeneralExpenseDto, VoidClosingDto, VoidGeneralExpenseDto } from './closings.dto';
 import { ClosingsService } from './closings.service';
+import { seesEveryCity } from '../../common/utils/permission-scope.util';
+
+/** A closing covers every branch, so approving or voiding one is for who reaches every city (an admin, cities.all; 2026-12-13). */
+const assertEveryCity = (user: Parameters<typeof seesEveryCity>[0]) => {
+  if (!seesEveryCity(user)) throw new ForbiddenException('التقفيل يشمل كل الفروع، فاعتماده وإلغاؤه لمن يرى كل المدن');
+};
 import { GeneralExpensesService } from './general-expenses.service';
 
 @ApiTags('Closings')
@@ -35,6 +41,7 @@ export class ClosingsController {
   @Throttle({ default: { limit: 10, ttl: 60_000 } })
   @ApiOperation({ summary: 'Approve a closing: its figures are saved as they stand and cannot change afterwards' })
   approve(@Req() req, @Body() dto: ApproveClosingDto) {
+    assertEveryCity(req.user);
     return this.closings.approve(req.user, dto);
   }
 
@@ -49,6 +56,7 @@ export class ClosingsController {
   @RequirePermission('closings.approve')
   @ApiOperation({ summary: 'Void an approved closing so its period can be closed again; it stays on record with the reason' })
   void(@Req() req, @Param('id') id: string, @Body() dto: VoidClosingDto) {
+    assertEveryCity(req.user);
     return this.closings.void(req.user, id, dto.reason);
   }
 }

@@ -1,3 +1,4 @@
+import { loadScopeFor, scopeFor } from '../../common/utils/permission-scope.util';
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { PayrollItemKind, Prisma, SalaryPaymentMethod } from '@prisma/client';
 import { NotificationsService } from '../../common/services/notifications.service';
@@ -5,7 +6,7 @@ import { csvFile } from '../../common/utils/csv.util';
 import { CashService } from '../cash/cash.service';
 import { adjustmentProgress } from './adjustments.service';
 import { advanceSchedule, installmentDue } from './advances.service';
-import { Db, HrActor, HrCoreService, riyadhInstant, TX_OPTIONS } from './hr-core.service';
+import { Db, HR_SCOPE_KEYS, HrActor, HrCoreService, riyadhInstant, TX_OPTIONS } from './hr-core.service';
 import {
   ADJUSTMENT_LABELS,
   addDays,
@@ -92,24 +93,29 @@ export class PayrollService {
 
   // ---------------------------------------------------------------- branch reach
 
-  /** hr.all_branches (or an ADMIN) handles the whole company's payroll; anyone else only their own branch's lines. */
+  /**
+   * The whole company's payroll is for whoever reaches every city (an admin, cities.all); anyone else sees their own
+   * branch's lines, or their cities' with an HR permission «مدينته». Behaviour change (2026-12-13): was hr.all_branches.
+   */
   private seesAll(actor?: HrActor | null) {
-    return !actor || actor.role === 'ADMIN' || this.core.can(actor, 'hr.all_branches');
+    return !actor || scopeFor(actor, HR_SCOPE_KEYS).kind === 'ALL';
   }
 
   /**
-   * The payroll lines an actor may see: every line with hr.all_branches, otherwise the lines of their branch
+   * The payroll lines an actor may see: every line for an admin or cities.all, their cities' with an HR permission «مدينته», otherwise the lines of their branch
    * (as written on the line when it was worked out); someone with no branch then sees none, as in the rest of HR.
    */
   private async lineScope(actor?: HrActor | null): Promise<Prisma.PayrollLineWhereInput> {
     if (this.seesAll(actor)) return {};
-    const me = await this.prisma.user.findUnique({ where: { id: actor!.userId }, select: { branchId: true } });
-    return { branchId: me?.branchId ?? '__none__' };
+    const scope = await loadScopeFor(this.prisma, actor, HR_SCOPE_KEYS);
+    if (scope.kind === 'ALL') return {};
+    if (scope.kind === 'CITY') return { branchId: { in: scope.branchIds } };
+    return { branchId: scope.branchId ?? '__none__' };
   }
 
-  /** A run is company-wide: working it out, approving it or deleting it is for hr.all_branches only. */
+  /** A run is company-wide: working it out, approving it or deleting it is for whoever reaches every city only. */
   private assertWholeCompany(actor: HrActor | null | undefined, action: string) {
-    if (!this.seesAll(actor)) throw new ForbiddenException(`${action} مسيّر الرواتب يشمل كل الفروع ويحتاج صلاحية الموارد البشرية لكل الفروع`);
+    if (!this.seesAll(actor)) throw new ForbiddenException(`${action} مسيّر الرواتب يشمل كل الفروع ويحتاج الوصول إلى كل المدن`);
   }
 
   // ---------------------------------------------------------------- the engine

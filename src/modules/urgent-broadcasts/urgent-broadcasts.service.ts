@@ -6,6 +6,7 @@ import { PrismaService } from '../../common/services/prisma.service';
 import { PushService } from '../../common/services/push.service';
 import { cityTripWhere, servedCity, tripInCity } from '../../common/utils/branch-city.util';
 import { riyadhDate, riyadhDayRange } from '../../common/utils/time.util';
+import { scopeBranchIds, scopeFor } from '../../common/utils/permission-scope.util';
 
 export interface BroadcastActor {
   userId: string;
@@ -53,6 +54,7 @@ const TRIP_CREW_SELECT = {
   id: true,
   tripCode: true,
   origin: true,
+  ownerCityId: true,
   destination: true,
   departureTime: true,
   drivers: { select: { user: { select: { id: true, name: true, phone: true } } } },
@@ -235,8 +237,41 @@ export class UrgentBroadcastsService implements OnModuleInit, OnModuleDestroy {
     return this.detail(id);
   }
 
-  async list() {
+  /**
+   * The broadcasts a sender may follow (2026-12-13): their own, those to a branch alerts.send reaches (their own, their
+   * cities' when held «مدينته»), those sent by that branch's staff, and those to one of their cities' trips. Everything for
+   * an admin or cities.all, and for internal callers (no actor).
+   */
+  private async visibleWhere(actor?: BroadcastActor): Promise<Prisma.UrgentBroadcastWhereInput> {
+    if (!actor) return {};
+    const city = await servedCity(this.prisma, actor);
+    if (!city) return {};
+    const branchIds = scopeBranchIds(scopeFor(actor, 'alerts.send')) ?? [];
+    const [senders, tripRows] = await Promise.all([
+      branchIds.length ? this.prisma.user.findMany({ where: { branchId: { in: branchIds }, role: { not: 'PASSENGER' } }, select: { id: true } }) : Promise.resolve([]),
+      this.prisma.urgentBroadcast.findMany({ where: { tripId: { not: null } }, distinct: ['tripId'], select: { tripId: true } }),
+    ]);
+    const tripIds = tripRows.map((row) => row.tripId).filter((id): id is string => !!id);
+    const trips = tripIds.length ? await this.prisma.trip.findMany({ where: { id: { in: tripIds }, ...cityTripWhere(city) }, select: { id: true } }) : [];
+    return {
+      OR: [
+        { senderId: actor.userId },
+        { branchId: { in: branchIds } },
+        { senderId: { in: senders.map((user) => user.id) } },
+        { tripId: { in: trips.map((trip) => trip.id) } },
+      ],
+    };
+  }
+
+  private async assertVisible(actor: BroadcastActor | undefined, id: string) {
+    if (!actor) return;
+    const where = await this.visibleWhere(actor);
+    if (!(await this.prisma.urgentBroadcast.count({ where: { AND: [{ id }, where] } }))) throw new NotFoundException('البث غير موجود');
+  }
+
+  async list(actor?: BroadcastActor) {
     const rows = await this.prisma.urgentBroadcast.findMany({
+      where: await this.visibleWhere(actor),
       orderBy: { createdAt: 'desc' },
       take: LIST_LIMIT,
       include: { receipts: { select: { deliveredAt: true, acknowledgedAt: true } } },
@@ -249,7 +284,8 @@ export class UrgentBroadcastsService implements OnModuleInit, OnModuleDestroy {
     }));
   }
 
-  async detail(id: string) {
+  async detail(id: string, actor?: BroadcastActor) {
+    await this.assertVisible(actor, id);
     const row = await this.prisma.urgentBroadcast.findUnique({ where: { id }, include: { receipts: { select: RECEIPT_SELECT, orderBy: [{ tripCode: 'asc' }, { crewRole: 'desc' }, { userName: 'asc' }] } } });
     if (!row) throw new NotFoundException('البث غير موجود');
     return {
@@ -262,6 +298,7 @@ export class UrgentBroadcastsService implements OnModuleInit, OnModuleDestroy {
 
   /** The sender's «إعادة البث»: everyone who has not confirmed is called again, with a new notification. */
   async resend(actor: BroadcastActor, id: string) {
+    await this.assertVisible(actor, id);
     const row = await this.prisma.urgentBroadcast.findUnique({ where: { id }, select: { id: true, message: true, senderName: true, closedAt: true, receipts: { where: { acknowledgedAt: null }, select: { userId: true, tripId: true } } } });
     if (!row) throw new NotFoundException('البث غير موجود');
     if (row.closedAt) throw new ConflictException('هذا البث مغلق');
@@ -275,6 +312,7 @@ export class UrgentBroadcastsService implements OnModuleInit, OnModuleDestroy {
 
   /** Ends the calling: whoever did not confirm stops being rung, and the record stays. */
   async close(actor: BroadcastActor, id: string) {
+    await this.assertVisible(actor, id);
     const actorRow = await this.prisma.user.findUnique({ where: { id: actor.userId }, select: { name: true, phone: true } });
     const result = await this.prisma.urgentBroadcast.updateMany({ where: { id, closedAt: null }, data: { closedAt: new Date(), closedByName: actorRow?.name ?? actorRow?.phone ?? null } });
     if (result.count === 0) {

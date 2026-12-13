@@ -1,3 +1,4 @@
+import { bookingWhere, loadScopeFor } from '../../common/utils/permission-scope.util';
 import { Body, Controller, ForbiddenException, ConflictException, Delete, Get, HttpCode, Injectable, Module, NotFoundException, Param, Post, Put, Req } from '@nestjs/common';
 import { TRIP_STOP_REASON_LABELS } from '../../common/utils/trip-status.util';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
@@ -443,11 +444,15 @@ class TrackingService {
   }
 
   /** The same branch rule as branch bookings: another branch's booking stays hidden unless this employee works the trip. */
-  private async staffCanSee(actor: { userId: string; permissions: string[] }, booking: { branchId: string | null; tripId: string }) {
+  private async staffCanSee(actor: { userId: string; permissions: string[] }, booking: { id: string; branchId: string | null; tripId: string }) {
     if (!actor.permissions.includes('bookings.view')) return false;
-    if (actor.permissions.includes('bookings.all_branches')) return true;
-    const me = await this.prisma.user.findUnique({ where: { id: actor.userId }, select: { branchId: true } });
-    if (me?.branchId && booking.branchId === me.branchId) return true;
+    // permission-scope.util: their branch's booking, or their cities' when bookings.view is «مدينته».
+    const scope = await loadScopeFor(this.prisma, actor, ['bookings.view', 'bookings.list']);
+    if (scope.kind === 'ALL') return true;
+    if (scope.kind === 'BRANCH' && scope.branchId && booking.branchId === scope.branchId) return true;
+    // A wider reach (their cities, or the app / website bookings the owner let their branch see) is read from the booking itself.
+    const wider = scope.kind === 'CITY' || (scope.kind === 'BRANCH' && !!scope.branchId && !!scope.online && !booking.branchId);
+    if (wider && (await this.prisma.booking.count({ where: { AND: [{ id: booking.id }, bookingWhere(scope)] } })) > 0) return true;
     const crew = await this.prisma.trip.count({
       where: { id: booking.tripId, OR: [{ drivers: { some: { userId: actor.userId } } }, { supervisors: { some: { userId: actor.userId } } }] },
     });
@@ -491,7 +496,7 @@ class TrackingService {
         },
       },
     });
-    if (!booking || (booking.userId !== actor.userId && !(await this.staffCanSee(actor, booking)))) throw new NotFoundException('Booking not found');
+    if (!booking || (booking.userId !== actor.userId && !(await this.staffCanSee(actor, { ...booking, id: bookingId })))) throw new NotFoundException('Booking not found');
     if (booking.status === 'CANCELLED') throw new ConflictException('هذا الحجز ملغى');
 
     const { trip } = booking;

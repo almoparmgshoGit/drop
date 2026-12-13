@@ -1,3 +1,4 @@
+import { SCOPE_KEYS, loadScopeFor } from '../../common/utils/permission-scope.util';
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { AppSettingsService } from '../../common/services/app-settings.service';
@@ -20,6 +21,9 @@ export const riyadhInstant = (day: Day) => new Date(toDbDate(day).getTime() - RI
 
 export const TX_OPTIONS = { maxWait: 10_000, timeout: 30_000 };
 
+/** The HR permissions whose «مدينته» reaches the staff of every branch of the employee's cities. */
+export const HR_SCOPE_KEYS: readonly string[] = SCOPE_KEYS.hr;
+
 @Injectable()
 export class HrCoreService {
   constructor(
@@ -38,13 +42,14 @@ export class HrCoreService {
   can = (actor: HrActor, ...permissions: string[]) => permissions.some((permission) => actor.permissions.includes(permission));
 
   /**
-   * Without hr.all_branches an employee handles only the staff of their own branch; someone with no branch
-   * then handles nobody, rather than everybody.
+   * An employee handles only the staff of their own branch, or of every branch of their cities when an HR permission is
+   * «مدينته» (was hr.all_branches); everybody for an admin or cities.all. Someone with no branch handles nobody.
    */
   async scopeWhere(actor: HrActor): Promise<Prisma.UserWhereInput> {
-    if (this.can(actor, 'hr.all_branches')) return {};
-    const me = await this.prisma.user.findUnique({ where: { id: actor.userId }, select: { branchId: true } });
-    return { branchId: me?.branchId ?? '__none__' };
+    const scope = await loadScopeFor(this.prisma, actor, HR_SCOPE_KEYS);
+    if (scope.kind === 'ALL') return {};
+    if (scope.kind === 'CITY') return { branchId: { in: scope.branchIds } };
+    return { branchId: scope.branchId ?? '__none__' };
   }
 
   /** A staff account in the caller's reach, with its employment record when there is one. */

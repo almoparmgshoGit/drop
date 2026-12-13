@@ -7,8 +7,8 @@ import { halalas } from '../../common/utils/payment.util';
 import { legOwed } from '../../common/utils/journey-money.util';
 import { branchLimitOf, ScopedActor, scopedBranchIds } from '../../common/utils/branch-scope.util';
 
-/** Who sees every branch's staff figures; anyone else their own branch's (the head office's for an employee with no branch). */
-const ACHIEVEMENTS_ALL_BRANCHES = ['hr.all_branches', 'branches.all'];
+/** «فرعه / مدينته»: the staff of the employee's branch, or of their cities' branches when employees.view / employees.manage is held «مدينته». */
+const ACHIEVEMENTS_ALL_BRANCHES = ['employees.view', 'employees.manage'];
 
 /** cityId: one city's staff only (checked against the employee's cities). */
 export type AchievementRange = { from?: string; to?: string; cityId?: string };

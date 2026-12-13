@@ -95,8 +95,8 @@ export class CashActivityService {
   private async reach(actor: CashActor) {
     const limit = await branchLimitOf(this.prisma, actor, [...ALL_KEYS]);
     if (limit.all) return { limit, branchIds: null as string[] | null, wide: true };
-    const held = actor.permissions ?? [];
-    const wide = [...ALL_KEYS, 'owner.confirm'].some((key) => held.includes(key));
+    // Every branch of their cities when a cash or finance permission is «مدينته».
+    const wide = limit.scope === 'CITY';
     return { limit, branchIds: wide ? limit.branchIds : limit.branchId ? [limit.branchId] : [], wide };
   }
 

@@ -4,22 +4,15 @@ import { CanActivate, ExecutionContext, ForbiddenException, Injectable } from '@
 export const BRANCH_HEADER = 'x-branch-id';
 
 /**
- * Permissions that let an employee reach more than their own branch in at least one part of the system.
- * Holding one only lets a request past this guard: each service still applies its own, narrower rule.
+ * Management keys that work on the list of branches itself (adding branches, placing employees in them). Like every other
+ * key they reach another branch only when held «مدينته»: any permission held at city level (req.user.cityPermissions)
+ * lets a request name another branch of the employee's cities past this guard, and each service still applies its own,
+ * narrower rule (permission-scope.util scopeFor). Behaviour change (2026-12-13): the old «all branches» keys,
+ * owner.confirm, and branches.manage / employees.manage held at branch level no longer open other branches.
  */
-export const CROSS_BRANCH_PERMISSIONS = [
-  'bookings.all_branches',
-  'cash.all_branches',
-  'finance.all_branches',
-  'vouchers.all_branches',
-  'owner.confirm',
-  'hr.all_branches',
-  'branches.all',
-  'branches.manage',
-  'employees.manage',
-] as const;
+export const CROSS_BRANCH_PERMISSIONS = ['branches.manage', 'employees.manage'] as const;
 
-export const worksAcrossBranches = (permissions: string[] = []) => CROSS_BRANCH_PERMISSIONS.some((key) => permissions.includes(key));
+export const worksAcrossBranches = (_permissions: string[] = [], cityPermissions: string[] = []) => cityPermissions.length > 0;
 
 /** The header the panel may send with the city an employee of several cities is working in. */
 export const CITY_HEADER = 'x-city-id';
@@ -45,7 +38,7 @@ export class BranchAccessGuard implements CanActivate {
     if (context.getType() !== 'http') return true;
     const req = context.switchToHttp().getRequest();
     const user = req.user as
-      | { role?: string; permissions?: string[]; branchId?: string | null; cityIds?: string[] | null; cityBranchIds?: string[] | null }
+      | { role?: string; permissions?: string[]; cityPermissions?: string[]; branchId?: string | null; cityIds?: string[] | null; cityBranchIds?: string[] | null }
       | undefined;
     // Public routes and customers have no branch to stay inside.
     if (!user || user.role === 'PASSENGER') return true;
@@ -78,7 +71,9 @@ export class BranchAccessGuard implements CanActivate {
     }
 
     const branches = collect(BRANCH_HEADER, 'branchId', ['toBranchId'], BRANCH_ID_ROUTE);
-    if (worksAcrossBranches(user.permissions)) {
+    // Whoever reaches every city (an admin, cities.all) names any branch.
+    if (user.role === 'ADMIN' || (user.cityIds === null && user.cityBranchIds === null)) return true;
+    if (worksAcrossBranches(user.permissions, user.cityPermissions)) {
       // Every branch of their cities, or every branch for cities.all.
       if (!Array.isArray(user.cityBranchIds)) return true;
       for (const branchId of branches) {

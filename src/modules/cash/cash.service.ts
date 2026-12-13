@@ -11,10 +11,17 @@ import { startOfRiyadhMonth } from '../../common/utils/time.util';
 import { toHalalas, toSar } from '../bookings/bookings.service';
 import { EXTRA_RANKS_SELECT, permissionsOf } from '../../common/permissions';
 import { assertBranchInCity, assertCity, cityWhereForBranch } from '../../common/utils/city-scope.util';
+import { assertBranchInScope, branchIdWhere, isWide, scopeFor, seesEveryCity, tripWhere } from '../../common/utils/permission-scope.util';
 import { actorCityAccess, branchBoxName, cityBoxOf, ensureBranchBox, ensureCashierBox } from './cash-box.util';
 import { CloseSessionDto, HandOverDto, IssueCustodyDto, ReceiveHandoverDto, OpenCashierBoxDto, OpenSessionDto, SaveBranchDto, SettleCustodyDto, UpdateBranchDto } from './cash.dto';
 
 type Db = Prisma.TransactionClient;
+
+/** The cash permissions whose «مدينته» lets an employee work in every branch of their cities. */
+const CASH_ACCESS_KEYS = ['cash.view', 'cash.operate', 'custody.issue', 'custody.settle'];
+
+/** Refused to anyone but the owner (an admin or cities.all) who sets Branch.seesOnlineBookings. */
+const ONLINE_BOOKINGS_OWNER_ONLY = 'رؤية حجوزات التطبيق والموقع يحددها المالك فقط';
 
 export interface CashActor {
   userId: string;
@@ -25,6 +32,9 @@ export interface CashActor {
   allPermissions?: string[];
   cityIds?: string[] | null;
   cityBranchIds?: string[] | null;
+  /** Set by the JWT strategy: the permissions held «مدينته» in this program, and the employee's own branch. */
+  cityPermissions?: string[];
+  branchId?: string | null;
 }
 
 export interface UploadedInvoice {
@@ -166,13 +176,25 @@ export class CashService {
     private redis: RedisService,
   ) {}
 
+  /**
+   * Whether the employee holds one of these permissions «مدينته» (every branch of their cities) or reaches every city.
+   * Replaces the old cash.all_branches (2026-12-13): without it, their own branch only.
+   */
+  private cityWide(actor: CashActor, keys: string | string[]) {
+    return isWide(scopeFor(actor, keys));
+  }
+
   // ---------------------------------------------------------------- branches
 
-  /** Drawers the caller can open, unless a branch or employee manager asks for every branch to administer. */
+  /**
+   * Drawers the caller can open; with forAdministration, the branches a branch or employee manager administers. Behaviour
+   * change (2026-12-13): branches.manage / employees.manage reach their own branch only, every branch of their cities when
+   * held «مدينته» — never every branch on their own.
+   */
   async listBranches(actor: CashActor, forAdministration = false, cityId?: string) {
     const administers = forAdministration && ['branches.manage', 'employees.manage'].some((p) => actor.permissions.includes(p));
     const include = { cityRef: { select: { id: true, name: true, code: true, kind: true } } } satisfies Prisma.BranchInclude;
-    if (administers || actor.permissions.includes('cash.all_branches')) {
+    if (this.cityWide(actor, administers ? ['branches.manage', 'employees.manage', 'cash.view'] : 'cash.view')) {
       // «كل الفروع» reaches every branch of the employee's own cities, unless they hold every city.
       const limit = await actorCityAccess(this.prisma, actor);
       if (cityId) assertCity(limit, cityId);
@@ -184,6 +206,7 @@ export class CashService {
 
   /** A new branch belongs to a city (the caller's own when they hold only one and send none), and gets its box «صندوق <name>». */
   async createBranch(dto: SaveBranchDto, actor?: CashActor) {
+    if (dto.seesOnlineBookings && actor && !seesEveryCity(actor)) throw new ForbiddenException(ONLINE_BOOKINGS_OWNER_ONLY);
     const { cityId: requested, ...data } = dto;
     const created = await this.prisma.$transaction(async (tx) => {
       const limit = actor ? await actorCityAccess(tx, actor) : null;
@@ -213,6 +236,12 @@ export class CashService {
       const branch = await this.lockBranch(tx, id);
       const limit = actor ? await actorCityAccess(tx, actor) : null;
       if (limit) assertCity(limit, branch.cityId);
+      // branches.manage reaches the employee's own branch, every branch of their cities when held «مدينته».
+      if (actor) assertBranchInScope(scopeFor(actor, 'branches.manage'), id);
+      // Whether the branch sees the app / website bookings is the owner's call alone.
+      if (actor && dto.seesOnlineBookings !== undefined && dto.seesOnlineBookings !== branch.seesOnlineBookings && !seesEveryCity(actor)) {
+        throw new ForbiddenException(ONLINE_BOOKINGS_OWNER_ONLY);
+      }
       if (dto.isActive === false) {
         const [openSessions, openCustodies] = await Promise.all([
           tx.cashSession.count({ where: { branchId: id, status: 'OPEN' } }),
@@ -259,7 +288,7 @@ export class CashService {
       orderBy: { openedAt: 'asc' },
     });
     // A cashier sees their own box; the manager and those over every branch see them all.
-    const shownBoxes = manages || actor.permissions.includes('cash.all_branches') ? cashierBoxes : cashierBoxes.filter((box) => box.holderId === actor.userId);
+    const shownBoxes = manages || this.cityWide(actor, 'cash.view') ? cashierBoxes : cashierBoxes.filter((box) => box.holderId === actor.userId);
     const monthStart = startOfRiyadhMonth();
     const thisMonth = { gte: monthStart, lt: nextMonthStart(monthStart) };
 
@@ -393,17 +422,36 @@ export class CashService {
 
   /** Who can receive a custody and which trips it can be charged to. */
   /** With a branch, only that branch's employees are offered (the cashier program's issue form). */
-  async custodyOptions(branchId?: string) {
+  /**
+   * Behaviour change (2026-12-13): held to the caller's reach — a named branch is checked; without one, the employees of
+   * the branches custody.issue reaches (their own, their cities' when held «مدينته») plus drivers and staff with no branch
+   * who crew their cities' trips; trips are their cities' (tripWhere). No actor (internal): everything, as before.
+   */
+  async custodyOptions(branchId?: string, actor?: CashActor) {
     const since = new Date(Date.now() - 60 * 24 * 60 * 60 * 1000);
+    if (actor && branchId) await this.assertBranchAccess(actor, branchId);
+    const scope = actor ? scopeFor(actor, ['custody.issue', ...CASH_ACCESS_KEYS]) : ({ kind: 'ALL' } as const);
+    const reachTrips = actor ? tripWhere(actor) : {};
+    const staffWhere: Prisma.UserWhereInput = branchId
+      ? { branchId }
+      : scope.kind === 'ALL'
+        ? {}
+        : {
+            OR: [
+              branchIdWhere(scope),
+              // Crew with no branch (drivers, supervisors) on the caller's cities' trips.
+              { branchId: null, OR: [{ tripDrivers: { some: { trip: reachTrips } } }, { tripSupervisors: { some: { trip: reachTrips } } }] },
+            ],
+          };
     const [recipients, trips] = await Promise.all([
       this.prisma.user.findMany({
-        where: { role: { not: 'PASSENGER' }, NOT: { driverProfile: { is: { isActive: false } } }, ...(branchId && { branchId }) },
+        where: { role: { not: 'PASSENGER' }, NOT: { driverProfile: { is: { isActive: false } } }, ...staffWhere },
         select: { id: true, name: true, phone: true, rank: { select: { job: { select: { name: true } } } } },
         orderBy: { name: 'asc' },
         take: 500,
       }),
       this.prisma.trip.findMany({
-        where: { tripStatus: { not: 'CANCELLED' }, departureTime: { gte: since } },
+        where: { tripStatus: { not: 'CANCELLED' }, departureTime: { gte: since }, ...reachTrips },
         select: { id: true, tripCode: true, origin: true, destination: true, departureTime: true },
         orderBy: { departureTime: 'desc' },
         take: 200,
@@ -457,12 +505,12 @@ export class CashService {
         },
       });
       if (changed) {
-        await this.notifications.toStaff(tx, 'CASH_OPENING_CHANGED', ['cash.all_branches'], {
+        await this.notifications.toStaff(tx, 'CASH_OPENING_CHANGED', ['cash.view'], {
           senderName: actor.name ?? 'موظف',
           branchName: branch.name,
           amount: formatSar(dto.openingBalance),
           carriedAmount: formatSar(carried!),
-        }, { exceptUserId: actor.userId });
+        }, { exceptUserId: actor.userId, branchId });
       }
       return session;
     }, TX_OPTIONS);
@@ -783,7 +831,7 @@ export class CashService {
   /** The branch's handovers: every one waiting, then the latest received or cancelled. A cashier sees only their own. */
   async listHandovers(actor: CashActor, branchId: string) {
     const branch = await this.visibleBranch(actor, branchId);
-    const all = this.managesBranch(actor, branch) || actor.permissions.includes('cash.all_branches');
+    const all = this.managesBranch(actor, branch) || this.cityWide(actor, 'cash.view');
     const mine = all ? {} : { cashierId: actor.userId };
     const [pending, recent] = await Promise.all([
       this.prisma.cashHandover.findMany({ where: { branchId, status: 'PENDING', ...mine }, orderBy: { createdAt: 'asc' } }),
@@ -825,12 +873,12 @@ export class CashService {
       await tx.cashMovement.create({ data: { sessionId: session.mainSessionId!, type: 'CASHIER_HANDOVER', amount: toSar(input.received), cashierSessionId: session.id, handoverId: input.handoverId ?? null, createdById: actor.userId, createdByName: actor.name ?? null } });
     }
     if (difference !== 0) {
-      await this.notifications.toStaff(tx, 'CASH_CLOSING_DIFFERENCE', ['cash.all_branches'], {
+      await this.notifications.toStaff(tx, 'CASH_CLOSING_DIFFERENCE', ['cash.view'], {
         senderName: actor.name ?? 'موظف',
         branchName: session.kind === 'CASHIER' ? `${branch.name} — صندوق ${session.holderName ?? 'الكاشير'}` : branch.name,
         businessDate: dateOnly(session.businessDate),
         differenceAmount: `${difference > 0 ? '+' : '-'}${formatSar(toSar(Math.abs(difference)))}`,
-      }, { exceptUserId: actor.userId });
+      }, { exceptUserId: actor.userId, branchId: branch.id });
     }
     return closed;
   }
@@ -841,7 +889,7 @@ export class CashService {
     if (!session) throw new NotFoundException('الصندوق غير موجود');
     await this.assertBranchAccess(actor, session.branchId);
     if (session.kind === 'CASHIER' && session.holderId === actor.userId) return;
-    if (actor.permissions.includes('cash.all_branches') || this.managesBranch(actor, session.branch)) return;
+    if (this.cityWide(actor, 'cash.view') || this.managesBranch(actor, session.branch)) return;
     throw new ForbiddenException('سجل هذا الصندوق لصاحبه ومدير الفرع');
   }
 
@@ -1105,14 +1153,14 @@ export class CashService {
 
   /**
    * The expected balance, in riyals, of each open drawer among these branches that the caller could read on the cash
-   * page (cash.view, and the branch is theirs unless they hold cash.all_branches). Branches left out are closed or not
+   * page (cash.view, and the branch is theirs unless cash.view is «مدينته»). Branches left out are closed or not
    * the caller's to see.
    */
   async openDrawerBalances(actor: CashActor, branchIds: string[]) {
     const balances = new Map<string, number>();
     if (!actor.permissions.includes('cash.view') || branchIds.length === 0) return balances;
     let visible = branchIds;
-    if (!actor.permissions.includes('cash.all_branches')) {
+    if (!this.cityWide(actor, 'cash.view')) {
       const me = await this.prisma.user.findUnique({ where: { id: actor.userId }, select: { branchId: true } });
       visible = branchIds.filter((id) => id === me?.branchId);
     } else {
@@ -1457,7 +1505,7 @@ export class CashService {
    */
   managesBranch(actor: CashActor, branch: Pick<Branch, 'managerId'>) {
     if (!actor.permissions.includes('cash.operate')) return false;
-    return actor.permissions.includes('cash.all_branches') || !branch.managerId || branch.managerId === actor.userId;
+    return this.cityWide(actor, 'cash.operate') || !branch.managerId || branch.managerId === actor.userId;
   }
 
   /**
@@ -1506,7 +1554,7 @@ export class CashService {
    */
   async custodiesOf(actor: CashActor, recipientId: string) {
     let branchFilter: Prisma.CustodyWhereInput = {};
-    if (!actor.permissions.includes('cash.all_branches')) {
+    if (!this.cityWide(actor, ['custody.issue', 'custody.settle', 'cash.view'])) {
       const me = await this.prisma.user.findUnique({ where: { id: actor.userId }, select: { branchId: true } });
       branchFilter = { branchId: me?.branchId ?? '__none__' };
     } else {
@@ -1538,7 +1586,7 @@ export class CashService {
         totalSpent: toSar(items.filter((row) => row.status === 'SETTLED').reduce((sum, row) => sum + toHalalas(row.spentAmount ?? 0), 0)),
       },
       // Branches seen by the caller: a custody elsewhere is not shown, and the page says so.
-      limitedToBranch: !actor.permissions.includes('cash.all_branches'),
+      limitedToBranch: !this.cityWide(actor, ['custody.issue', 'custody.settle', 'cash.view']),
     };
   }
 
@@ -1562,7 +1610,7 @@ export class CashService {
 
   /** The assigned branch is read from the database, so moving an employee applies immediately. */
   async assertBranchAccess(actor: CashActor, branchId: string) {
-    if (actor.permissions.includes('cash.all_branches')) {
+    if (this.cityWide(actor, CASH_ACCESS_KEYS)) {
       // Every branch of the employee's own cities, unless they hold every city.
       assertBranchInCity(await actorCityAccess(this.prisma, actor), branchId);
       return;

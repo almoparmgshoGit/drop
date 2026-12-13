@@ -11,6 +11,9 @@ import { companyBalance, dayOf, halalas, invoiceRemaining, METHOD_LABELS, nextCo
 type Actor = { userId: string; name?: string | null; permissions?: string[] };
 
 /** Who sees every branch's company invoices and receipts; anyone else their own branch's (the head office's with no branch). */
+/** The keys whose reach («فرعه / مدينته») decides the supplier balances an employee sees. */
+export const SUPPLIER_SCOPE_KEYS = ['suppliers.manage', 'vouchers.view', 'vouchers.create', 'vouchers.approve', 'vouchers.post'];
+
 export const COMPANIES_ALL_BRANCHES = [FINANCE_ALL_BRANCHES, 'vouchers.all_branches'];
 type InvoiceLine = { description: string; quantity: number; unitPrice: number };
 
@@ -294,7 +297,13 @@ export class CompaniesService {
 
   // ---------------------------------------------------------------- suppliers
 
-  async listSuppliers(q?: string) {
+  /**
+   * Suppliers are shared reference data: the list stays whole, but what each is owed counts only the vouchers of the
+   * branches the employee reaches (2026-12-13), with the opening balance for whoever sees everything.
+   */
+  async listSuppliers(q?: string, actor?: ScopedActor) {
+    const ids = await scopedBranchIds(this.prisma, actor, {}, SUPPLIER_SCOPE_KEYS);
+    const branch = ids === undefined ? undefined : { branchId: ids === null ? null : { in: ids } };
     const suppliers = await this.prisma.supplier.findMany({
       where: q ? { OR: [{ name: { contains: q, mode: 'insensitive' } }, { phone: { contains: q } }, { category: { contains: q, mode: 'insensitive' } }] } : {},
       orderBy: [{ isActive: 'desc' }, { name: 'asc' }],
@@ -302,8 +311,8 @@ export class CompaniesService {
     });
     return Promise.all(
       suppliers.map(async (supplier) => {
-        const totals = await supplierBalance(this.prisma, supplier);
-        return { ...supplier, openingBalance: Number(supplier.openingBalance), paid: sar(totals.paid), balance: sar(totals.balance) };
+        const totals = await supplierBalance(this.prisma, supplier, branch);
+        return { ...supplier, openingBalance: sar(totals.opening), paid: sar(totals.paid), balance: sar(totals.balance) };
       }),
     );
   }

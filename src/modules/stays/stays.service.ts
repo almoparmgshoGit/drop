@@ -538,15 +538,15 @@ export class StaysService {
   // ---------------------------------------------------------------- branch reach
 
   /**
-   * The stays an employee may see and act on, by the bookings page's rule: every one with bookings.all_branches (or an
-   * ADMIN / owner); otherwise their own branch's and a marketer's own (no branch: every branch approves and collects
+   * The stays an employee may see and act on, by the bookings page's rule: their cities' with a bookings permission «مدينته» (every one for an
+   * admin or cities.all); otherwise their own branch's and a marketer's own (no branch: every branch approves and collects
    * them). An employee of the head office (no branch) has the stays with no branch, the app's and website's among them.
    * No actor (an internal caller): no limit.
    */
   private async stayReach(actor?: ScopedActor | null): Promise<Prisma.StayBookingWhereInput> {
     const limit = await branchLimitOf(this.prisma, actor, 'bookings.all_branches');
     if (limit.all) return {};
-    // Every branch of the employee's cities with bookings.all_branches, otherwise their own.
+    // Every branch of the employee's cities with a bookings permission «مدينته» (the old key name stands for them), otherwise their own.
     const branches: Prisma.StayBookingWhereInput = limit.branchIds.length ? { branchId: { in: limit.branchIds } } : { branchId: limit.branchId };
     return { OR: [branches, { branchId: null, marketerId: { not: null } }] };
   }

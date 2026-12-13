@@ -3,7 +3,10 @@ import { Prisma } from '@prisma/client';
 import { transactionCode } from '../../common/services/payment-ledger.service';
 import { PrismaService } from '../../common/services/prisma.service';
 import { csvFile } from '../../common/utils/csv.util';
-import { FINANCE_ALL_BRANCHES, ScopedActor, branchLimitOf, scopedBranchIds } from '../../common/utils/branch-scope.util';
+import { ScopedActor, branchLimitOf, scopedBranchIds } from '../../common/utils/branch-scope.util';
+
+/** «فرعه / مدينته» (2026-12-13): the register reaches the employee's branch, or their cities' when payments.view is «مدينته». */
+const PAYMENT_SCOPE_KEYS = ['payments.view'];
 import { halalas } from '../../common/utils/payment.util';
 import { riyadhDaysRange, riyadhMonth, riyadhMonthRange } from '../../common/utils/time.util';
 import { PAGE_SIZE, PaymentState, PaymentsQuery } from './payments.dto';
@@ -58,16 +61,17 @@ export class PaymentsService {
   }
 
   /**
-   * Without finance.all_branches the register holds only the operations of the employee's own branch's bookings; an
-   * employee without a branch (the head office) sees the bookings with no branch, the app's and online ones among them.
+   * The register holds the operations of the bookings of the employee's own branch (payments.view), or of their cities'
+   * branches and app sales at «مدينته»; everything for an admin or cities.all. No branch: nothing.
    */
   private async reach(actor?: ScopedActor | null, cityId?: string): Promise<Prisma.PaymentTransactionWhereInput> {
-    // The branches in reach: every branch of the employee's cities with finance.all_branches, or one city's (checked).
-    const [limit, ids] = await Promise.all([branchLimitOf(this.prisma, actor, FINANCE_ALL_BRANCHES), scopedBranchIds(this.prisma, actor, { cityId }, FINANCE_ALL_BRANCHES)]);
+    // The branches in reach: every branch of the employee's cities at «مدينته», or one city's (checked).
+    const [limit, ids] = await Promise.all([branchLimitOf(this.prisma, actor, PAYMENT_SCOPE_KEYS), scopedBranchIds(this.prisma, actor, { cityId }, PAYMENT_SCOPE_KEYS)]);
     if (ids === undefined) return {};
     if (ids === null) return { booking: { branchId: null } };
     // A city's app and online sales (no branch) go with the city that sold them.
-    const cities = cityId ? [cityId] : !limit.all && (actor?.permissions ?? []).some((key) => key === FINANCE_ALL_BRANCHES || key === 'owner.confirm') ? limit.cityIds : [];
+    // Only at «مدينته» or for everyone: an employee held to their branch never reaches app sales (no branch).
+    const cities = limit.all ? (cityId ? [cityId] : []) : limit.scope === 'CITY' ? (cityId ? [cityId] : limit.cityIds) : [];
     const branches: Prisma.BookingWhereInput = { branchId: { in: ids } };
     return { booking: cities.length ? { OR: [branches, { branchId: null, sellingCityId: { in: cities } }] } : branches };
   }

@@ -1,3 +1,5 @@
+import { ScopeUser, bookingWhere, branchIdWhere, scopeFor, tripWhere } from '../../common/utils/permission-scope.util';
+import { assertMarketerInScope, marketerScopeWhere } from './marketer-scope.util';
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { BookingCategory, MarketerKind, MarketerStatus, Prisma } from '@prisma/client';
 import * as argon2 from 'argon2';
@@ -43,7 +45,7 @@ import {
 } from './marketers.dto';
 
 
-export interface MarketerActor {
+export interface MarketerActor extends ScopeUser {
   userId: string;
   role: string;
   name?: string | null;
@@ -286,17 +288,22 @@ export class MarketersService {
 
   // ---------------------------------------------------------------- scope
 
-  private seesAll(actor: MarketerActor) {
-    return actor.role === 'ADMIN' || actor.permissions.includes('bookings.all_branches') || actor.permissions.includes('marketers.commissions');
+  /**
+   * «فرعه / مدينته» (2026-12-13): marketers belong to no branch; an employee reaches those tied to their branch (or their
+   * cities' branches with marketers.view / marketers.manage «مدينته») by bookings, approvals or registration — see
+   * marketer-scope.util. marketers.commissions does not widen it. The counter's code lookup stays open to every counter.
+   */
+  private marketerScope(actor: MarketerActor): Promise<Prisma.MarketerWhereInput> {
+    return marketerScopeWhere(this.prisma, actor);
   }
 
-  /** Marketers belong to no branch, so every counter works with every marketer. */
-  private marketerScope(_actor: MarketerActor): Prisma.MarketerWhereInput {
-    return {};
+  /** Refuses a marketer out of the employee's reach (for the edit endpoints). */
+  assertInScope(actor: MarketerActor, id: string) {
+    return assertMarketerInScope(this.prisma, actor, id);
   }
 
   private async scopedMarketer(actor: MarketerActor, id: string) {
-    const marketer = await this.prisma.marketer.findFirst({ where: { AND: [{ id }, this.marketerScope(actor)] }, include: MARKETER_INCLUDE });
+    const marketer = await this.prisma.marketer.findFirst({ where: { AND: [{ id }, await this.marketerScope(actor)] }, include: MARKETER_INCLUDE });
     if (!marketer) throw new NotFoundException('المسوّق غير موجود');
     return marketer;
   }
@@ -351,7 +358,7 @@ export class MarketersService {
     const marketers = await this.prisma.marketer.findMany({
       where: {
         AND: [
-          this.marketerScope(actor),
+          await this.marketerScope(actor),
           ...(filters.kind === 'COMPANY' || filters.kind === 'INDIVIDUAL' ? [{ kind: filters.kind as MarketerKind }] : []),
           ...(filters.status === 'ACTIVE' || filters.status === 'SUSPENDED' ? [{ status: filters.status as MarketerStatus }] : []),
           ...(text
@@ -494,12 +501,17 @@ export class MarketersService {
 
   /** The left column of «الطلبات والحجوزات»: today's bookings carrying a marketer's code at this counter's branch. */
   async today(actor: MarketerActor) {
+    const scope = scopeFor(actor, 'marketers.view');
     const bookings = await this.prisma.booking.findMany({
       where: {
         marketerId: { not: null },
         createdAt: { gte: startOfRiyadhDay() },
         // This branch's counter bookings with a code, and marketers' own bookings (which belong to no branch).
-        ...(!this.seesAll(actor) && { OR: [{ branchId: actor.branchId ?? '' }, { branchId: null }] }),
+        // Their branch's, or their cities' branches' when marketers.view is «مدينته» (bookings.all_branches and
+        // marketers.commissions no longer widen it, 2026-12-13); every branch for an admin or cities.all.
+        ...(scope.kind === 'CITY' && bookingWhere(scope)),
+        // At branch level, marketers' own bookings (no branch) on trips of the employee's cities, which their cashiers approve.
+        ...(scope.kind === 'BRANCH' && { OR: [branchIdWhere(scope), { branchId: null, trip: { ownerCityId: { in: scope.cityIds } } }] }),
       },
       orderBy: { createdAt: 'desc' },
       take: 200,
@@ -935,7 +947,7 @@ export class MarketersService {
   async report(actor: MarketerActor, query: MonthRangeQuery) {
     const range = this.monthRange(query);
     const marketers = await this.prisma.marketer.findMany({
-      where: this.marketerScope(actor),
+      where: await this.marketerScope(actor),
       include: { employees: { select: { id: true, name: true } } },
       orderBy: { code: 'asc' },
     });
@@ -1078,8 +1090,11 @@ export class MarketersService {
   async requests(actor: MarketerActor) {
     const requests = await this.prisma.marketerHoldRequest.findMany({
       where: {
-        marketer: this.marketerScope(actor),
-        OR: [{ status: { in: ['PENDING', 'HELD'] } }, { updatedAt: { gte: startOfRiyadhDay() } }],
+        // A marketer in reach, or a trip of the employee's cities (whose counters answer the request).
+        AND: [
+          { OR: [{ marketer: await this.marketerScope(actor) }, { trip: tripWhere(actor) }] },
+          { OR: [{ status: { in: ['PENDING', 'HELD'] } }, { updatedAt: { gte: startOfRiyadhDay() } }] },
+        ],
       },
       orderBy: { createdAt: 'desc' },
       take: 100,
@@ -1091,7 +1106,7 @@ export class MarketersService {
   }
 
   private async scopedRequest(actor: MarketerActor, id: string) {
-    const request = await this.prisma.marketerHoldRequest.findFirst({ where: { id, marketer: this.marketerScope(actor) }, select: { id: true } });
+    const request = await this.prisma.marketerHoldRequest.findFirst({ where: { id, OR: [{ marketer: await this.marketerScope(actor) }, { trip: tripWhere(actor) }] }, select: { id: true } });
     if (!request) throw new NotFoundException('الطلب غير موجود');
   }
 

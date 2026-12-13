@@ -1,3 +1,4 @@
+import { scopeFor } from '../../common/utils/permission-scope.util';
 import { Controller, Post, Get, Delete, Param, Body, Req, Headers, Query } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
 import { BookingsService } from './bookings.service';
@@ -75,7 +76,10 @@ export class BookingsController {
   @Get(':id')
   @ApiOperation({ summary: 'Get booking details with IDOR protection' })
   async getBookingById(@Req() req, @Param('id') id: string) {
-    return this.bookingsService.getBookingById(req.user.userId, id, req.user.permissions.includes('bookings.all_branches'), req.user.permissions.includes('bookings.view'));
+    // Staff: the bookings of their branch, or of their cities when bookings.view is «مدينته»; every booking for cities.all.
+    const scope = scopeFor(req.user, ['bookings.view', 'bookings.list']);
+    const staff = req.user.permissions.includes('bookings.view');
+    return this.bookingsService.getBookingById(req.user.userId, id, staff && scope.kind === 'ALL', staff ? scope : false);
   }
 
   @Post(':id/cancel')
@@ -89,7 +93,7 @@ export class BookingsController {
   @ApiOperation({ summary: 'Approve or reject a pending cancellation request' })
   async reviewCancellation(@Req() req, @Param('id') id: string, @Body() dto: ReviewCancellationDto) {
     // The same reach as a direct cancellation: a booking the reviewer may see (own branch, or shared in their city).
-    await this.admin.assertVisible(req.user, id);
+    await this.admin.assertVisible(req.user, id, ['cancellations.review', 'cancellations.approve']);
     return this.bookingsService.reviewCancellation(req.user, id, dto, req.ip);
   }
 
@@ -97,8 +101,8 @@ export class BookingsController {
   @RequirePermission('bookings.cancel')
   @ApiOperation({ summary: 'Cancel a booking directly from the admin panel' })
   async adminCancel(@Req() req, @Param('id') id: string, @Body() dto: AdminCancelDto) {
-    // Staff without bookings.all_branches act on their own branch's bookings only, as everywhere else on bookings.
-    await this.admin.assertVisible(req.user, id);
+    // Staff act on the bookings in their reach only (own branch, or their cities at «مدينته»), as everywhere else on bookings.
+    await this.admin.assertVisible(req.user, id, ['bookings.cancel']);
     return this.bookingsService.adminCancel(req.user, id, dto, req.ip);
   }
 
@@ -106,7 +110,7 @@ export class BookingsController {
   @RequirePermission('bookings.cancel')
   @ApiOperation({ summary: "What cancelling one passenger's ticket would move, and what the cancellation policy suggests refunding" })
   async ticketCancelEstimate(@Req() req, @Param('id') id: string, @Param('passengerId') passengerId: string) {
-    await this.admin.assertVisible(req.user, id);
+    await this.admin.assertVisible(req.user, id, ['bookings.cancel']);
     return this.bookingsService.ticketCancelEstimate(id, passengerId);
   }
 
@@ -114,7 +118,7 @@ export class BookingsController {
   @RequirePermission('bookings.cancel')
   @ApiOperation({ summary: "Cancel one passenger's ticket; the rest of the booking keeps travelling" })
   async cancelTicket(@Req() req, @Param('id') id: string, @Param('passengerId') passengerId: string, @Body() dto: AdminCancelDto) {
-    await this.admin.assertVisible(req.user, id);
+    await this.admin.assertVisible(req.user, id, ['bookings.cancel']);
     return this.bookingsService.adminCancelTicket(req.user, id, passengerId, dto, req.ip);
   }
 }

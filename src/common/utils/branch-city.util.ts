@@ -1,64 +1,51 @@
 import { Prisma } from '@prisma/client';
+import { CITIES_ALL, loadCityAccess } from './city-scope.util';
+import { PERMISSION_USER_SELECT, permissionsOf } from '../permissions';
 
 type Db = Prisma.TransactionClient;
 
-const cityList = (city: string | string[]) => (Array.isArray(city) ? city : [city]).map((name) => name.trim()).filter(Boolean);
+/**
+ * Behaviour change (2026-12-13, backend/docs/branch-scope-plan.md): a trip belongs to the city that owns it
+ * (Trip.ownerCityId) — no more matching cities by NAME on origin / destination / departure areas, and User.cityScope /
+ * scopeCities no longer widen anything. The helpers below keep their old names so callers compile, but they now take and
+ * return CITY IDS (City.id), from the employee's branch city + CityStaff (req.user.cityIds). New code: use tripWhere /
+ * canReachTrip / bookingWhere in permission-scope.util.
+ */
+const cityList = (cityIds: string | string[]) => (Array.isArray(cityIds) ? cityIds : [cityIds]).map((id) => id.trim()).filter(Boolean);
+
+/** The trips owned by one of these cities (ids). Given none, no trip. */
+export const cityTripWhere = (cityIds: string | string[]): Prisma.TripWhereInput => ({ ownerCityId: { in: cityList(cityIds) } });
+
+/** Whether a trip is owned by one of these cities (ids). A trip whose owner city was not selected is never in. */
+export const tripInCity = (trip: { ownerCityId?: string | null }, cityIds: string | string[]) => !!trip.ownerCityId && cityList(cityIds).includes(trip.ownerCityId);
 
 /**
- * The trips a city's branch serves: those leaving from its city and those arriving at it, a multi-city route's other
- * boarding cities and destinations included. Given several cities, a trip of any of them; given none, no trip.
+ * An employee's cities: all for an admin or cities.all; otherwise the ids of their branch's city and their CityStaff
+ * cities. branchId is their own branch, for what stays per branch.
  */
-export const cityTripWhere = (city: string | string[]): Prisma.TripWhereInput => ({
-  OR: cityList(city).flatMap((name) => {
-    const match = { contains: name, mode: 'insensitive' } as const;
-    return [{ origin: match }, { destination: match }, { departureAreas: { some: { city: match } } }, { destinationStops: { some: { city: match } } }];
-  }),
-});
-
-/** Whether a trip runs from or to the city (or any of the cities), by the same rule as cityTripWhere. */
-export const tripInCity = (
-  trip: { origin: string; destination: string; departureAreas?: { city: string }[]; destinationStops?: { city: string }[] },
-  city: string | string[],
-) => {
-  const wanted = cityList(city).map((name) => name.toLowerCase());
-  const cities = [trip.origin, trip.destination, ...(trip.departureAreas ?? []).map((row) => row.city), ...(trip.destinationStops ?? []).map((row) => row.city)];
-  return cities.some((name) => wanted.some((one) => name.toLowerCase().includes(one)));
-};
-
-/** What decides an employee's cities, as selected from their account. */
-export const CITY_SCOPE_SELECT = { role: true, branchId: true, cityScope: true, scopeCities: true, branch: { select: { city: true } } } as const;
-type ScopeRow = Prisma.UserGetPayload<{ select: typeof CITY_SCOPE_SELECT }>;
-
-/**
- * The cities whose trips, operations and trip accounts an employee works with («نطاق المدن» on their account):
- * all: every city (the owner, or «كل المدن»); otherwise the listed cities, their branch's city always among them.
- * branchId is their own branch, for what stays per branch.
- */
-export function cityScopeOf(me: ScopeRow | null | undefined): { all: boolean; cities: string[]; branchId: string | null } {
+export async function loadCityScope(db: Db, userId: string): Promise<{ all: boolean; cities: string[]; branchId: string | null }> {
+  const me = await db.user.findUnique({ where: { id: userId }, select: { branchId: true, ...PERMISSION_USER_SELECT } });
   if (!me) return { all: false, cities: [], branchId: null };
-  if (me.role === 'ADMIN' || me.cityScope === 'ALL') return { all: true, cities: [], branchId: me.branchId };
-  const own = me.branch?.city?.trim();
-  const picked = me.cityScope === 'CITIES' ? me.scopeCities.map((name) => name.trim()).filter(Boolean) : [];
-  return { all: false, cities: [...new Set([...(own ? [own] : []), ...picked])], branchId: me.branchId };
-}
-
-export async function loadCityScope(db: Db, userId: string) {
-  return cityScopeOf(await db.user.findUnique({ where: { id: userId }, select: CITY_SCOPE_SELECT }));
+  const permissions = permissionsOf(me);
+  if (me.role === 'ADMIN' || permissions.includes(CITIES_ALL)) return { all: true, cities: [], branchId: me.branchId };
+  const access = await loadCityAccess(db, userId, permissions);
+  return access.all ? { all: true, cities: [], branchId: me.branchId } : { all: false, cities: access.cityIds, branchId: me.branchId };
 }
 
 /**
- * The cities whose trips an employee sees on the trips and operations screens. Null means no limit: every city, or an
- * employee whose own scope names no city at all (no branch, or a branch with no city entered), as before scopes existed.
+ * The cities (ids) whose trips an employee sees on the trips and operations screens; null means every city (an admin or
+ * cities.all). Behaviour change: an employee with no city now gets [] (no trip), not null (every trip).
  */
-export async function servedCity(db: Db, actor: { userId: string; permissions?: string[] }): Promise<string[] | null> {
+export async function servedCity(db: Db, actor: { userId: string; permissions?: string[]; cityIds?: string[] | null; cityBranchIds?: string[] | null }): Promise<string[] | null> {
+  if (actor.cityIds === null && actor.cityBranchIds === null) return null;
+  if (Array.isArray(actor.cityIds)) return actor.cityIds;
   const scope = await loadCityScope(db, actor.userId);
-  if (scope.all || scope.cities.length === 0) return null;
-  return scope.cities;
+  return scope.all ? null : scope.cities;
 }
 
 /**
- * The bookings an employee without bookings.all_branches sees besides their branch's own: those on trips of their cities
- * (all of them for «كل المدن»). Empty when they serve no city.
+ * Behaviour change: the bookings of their cities' trips are no longer added to an employee's own branch's — bookings are
+ * reached by bookingWhere(scopeFor(user, key)) in permission-scope.util. Kept so old callers compile: every booking for
+ * «all», otherwise nothing more.
  */
-export const cityBookingsWhere = (scope: { all: boolean; cities: string[] }): Prisma.BookingWhereInput[] =>
-  scope.all ? [{}] : scope.cities.length ? [{ trip: cityTripWhere(scope.cities) }] : [];
+export const cityBookingsWhere = (scope: { all: boolean; cities: string[] }): Prisma.BookingWhereInput[] => (scope.all ? [{}] : []);

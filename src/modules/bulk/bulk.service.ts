@@ -5,7 +5,7 @@ import { TripsService } from '../trips/trips.service';
 import { UsersService } from '../users/users.service';
 import { DriversService } from '../buses/drivers.service';
 import { TAX_RECORDS_KEPT_MESSAGE } from '../../common/utils/tax-records.util';
-import { cityBookingsWhere, loadCityScope } from '../../common/utils/branch-city.util';
+import { bookingWhere, loadScopeFor } from '../../common/utils/permission-scope.util';
 
 /** The tables whose rows can be picked together in the panel and stopped, shown again, or deleted. */
 export const BULK_ENTITIES = [
@@ -220,15 +220,16 @@ export class BulkService {
   // ------------------------------------------------------------------ Bookings
 
   /**
-   * The bookings an employee may act on, by the bookings page's rule: every one with bookings.all_branches; otherwise
-   * their branch's, a marketer's own (no branch) and those on their cities' trips; none for an employee without a branch.
+   * The bookings an employee may act on, by the bookings page's rule (permission-scope.util): their branch's, or their
+   * cities' when bookings.manage_records / bookings.delete is «مدينته», plus a marketer's own (no branch); every one for an admin or
+   * cities.all; none for an employee without a branch.
    */
   private async visibleBookings(actor?: BulkActor): Promise<Prisma.BookingWhereInput> {
-    if (!actor || actor.permissions?.includes('bookings.all_branches')) return {};
-    const scope = await loadCityScope(this.prisma, actor.userId);
-    if (!scope.branchId) return { id: { in: [] } };
+    const scope = await loadScopeFor(this.prisma, actor, ['bookings.manage_records', 'bookings.delete']);
+    if (scope.kind === 'ALL') return {};
+    if (scope.kind === 'BRANCH' && !scope.branchId) return { id: { in: [] } };
     const marketers: Prisma.BookingWhereInput = { branchId: null, marketerId: { not: null } };
-    return { AND: [{ OR: [{ branchId: scope.branchId }, marketers, ...cityBookingsWhere(scope)] }] };
+    return { AND: [{ OR: [bookingWhere(scope), marketers] }] };
   }
 
   private bookingsHandler(): Handler {

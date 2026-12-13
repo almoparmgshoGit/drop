@@ -1,10 +1,12 @@
-import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../common/services/prisma.service';
 import { RealtimeService } from '../../common/services/realtime.service';
 import { customerComplaintReference } from '../complaints/complaints.service';
 import { complaintReference } from '../hotels/hotels.service';
 import type { UserActor } from './users.service';
+import { ScopeUser, bookingWhere, scopeFor } from '../../common/utils/permission-scope.util';
+import { customerReachWhere } from '../../common/utils/customer-scope.util';
 
 const TX_OPTIONS = { maxWait: 10_000, timeout: 60_000 };
 const MAX_GROUPS = 50;
@@ -76,7 +78,7 @@ export class CustomerMergeService {
    * Groups of customer accounts that look like one person: the same ID number (under different document types), the same
    * mobile written differently, or the same name once spelling is folded. A name group needs a name of two words or more.
    */
-  async duplicateGroups(reason?: DuplicateReason) {
+  async duplicateGroups(reason?: DuplicateReason, actor?: ScopeUser) {
     const reasons: DuplicateReason[] = reason ? [reason] : ['idNumber', 'phone', 'name'];
     const groups: { reason: DuplicateReason; key: string; ids: string[] }[] = [];
     for (const kind of reasons) {
@@ -99,21 +101,28 @@ export class CustomerMergeService {
       groups.push(...rows.map((row) => ({ reason: kind, key: row.key, ids: row.ids })));
     }
     const ids = [...new Set(groups.flatMap((group) => group.ids))];
-    const users = await this.prisma.user.findMany({ where: { id: { in: ids } }, select: CANDIDATE_SELECT });
+    // «فرعه / مدينته»: only accounts with a booking in reach of customers.manage, or with no booking at all, are offered;
+    // a group left with fewer than two such accounts is not shown.
+    const reach = actor ? customerReachWhere(scopeFor(actor, 'customers.manage')) : {};
+    const users = await this.prisma.user.findMany({ where: { id: { in: ids }, ...reach }, select: CANDIDATE_SELECT });
     const byId = new Map(users.map((user) => [user.id, candidate(user)]));
     return {
-      groups: groups.slice(0, MAX_GROUPS * reasons.length).map((group) => ({
-        reason: group.reason,
-        reasonLabel: DUPLICATE_REASON_LABELS[group.reason],
-        key: group.key,
-        customers: group.ids.map((id) => byId.get(id)).filter((row): row is NonNullable<typeof row> => !!row),
-      })),
+      groups: groups
+        .slice(0, MAX_GROUPS * reasons.length)
+        .map((group) => ({
+          reason: group.reason,
+          reasonLabel: DUPLICATE_REASON_LABELS[group.reason],
+          key: group.key,
+          customers: group.ids.map((id) => byId.get(id)).filter((row): row is NonNullable<typeof row> => !!row),
+        }))
+        .filter((group) => group.customers.length > 1),
     };
   }
 
   /** Accounts that may be the same person as this customer, each with why it was suggested. */
-  async duplicatesOf(userId: string) {
-    const user = await this.prisma.user.findUnique({ where: { id: userId }, select: { id: true, role: true, name: true, phone: true, idNumber: true } });
+  async duplicatesOf(userId: string, actor?: ScopeUser) {
+    const reach = actor ? customerReachWhere(scopeFor(actor, 'customers.manage')) : {};
+    const user = await this.prisma.user.findFirst({ where: { id: userId, ...reach }, select: { id: true, role: true, name: true, phone: true, idNumber: true } });
     if (!user || user.role !== 'PASSENGER') throw new NotFoundException('العميل غير موجود');
     const name = nameKey(user.name);
     const ends = nameEnds(user.name);
@@ -126,7 +135,7 @@ export class CustomerMergeService {
       WHERE ${ACTIVE_CUSTOMER_SQL} AND u."id" <> ${user.id} AND (${Prisma.join(conditions, ' OR ')})
       ORDER BY u."createdAt" DESC
       LIMIT ${MAX_CANDIDATES}`;
-    const users = await this.prisma.user.findMany({ where: { id: { in: rows.map((row) => row.id) } }, select: CANDIDATE_SELECT });
+    const users = await this.prisma.user.findMany({ where: { id: { in: rows.map((row) => row.id) }, ...reach }, select: CANDIDATE_SELECT });
     return {
       items: users.map((row) => {
         const reasons: DuplicateReason[] = [];
@@ -149,6 +158,12 @@ export class CustomerMergeService {
    */
   async merge(actor: UserActor, primaryId: string, duplicateId: string, meta: { ip?: string; userAgent?: string }) {
     if (primaryId === duplicateId) throw new BadRequestException('اختر حسابًا آخر لدمجه');
+    // «فرعه / مدينته»: both accounts must have a booking in reach of customers.manage, or no booking at all.
+    const scope = scopeFor(actor, 'customers.manage');
+    if (scope.kind !== 'ALL') {
+      const inReach = await this.prisma.user.count({ where: { id: { in: [primaryId, duplicateId] }, ...customerReachWhere(scope) } });
+      if (inReach < 2) throw new ForbiddenException('أحد الحسابين خارج نطاق فرعك');
+    }
 
     const result = await this.prisma.$transaction(async (tx) => {
       // Both rows are locked so a booking or wallet change cannot slip between reading the balances and moving them.
@@ -352,12 +367,16 @@ export class CustomerMergeService {
   }
 
   /** The customer's complaints from the app, and hotel complaints made on their bookings or by their travellers. */
-  async complaintsOf(userId: string) {
+  async complaintsOf(userId: string, actor?: ScopeUser) {
     const user = await this.prisma.user.findUnique({ where: { id: userId }, select: { id: true } });
     if (!user) throw new NotFoundException('العميل غير موجود');
+    // «فرعه / مدينته» (complaints.view): complaints on bookings in reach; one on no booking when the customer is in reach.
+    const scope = actor ? scopeFor(actor, 'complaints.view') : ({ kind: 'ALL' } as const);
+    const reach = scope.kind === 'ALL' ? null : bookingWhere(scope);
+    const customerInReach = !reach || (await this.prisma.user.count({ where: { id: userId, ...customerReachWhere(scope) } })) > 0;
     const [customer, hotel] = await Promise.all([
       this.prisma.customerComplaint.findMany({
-        where: { userId },
+        where: { userId, ...(reach && { OR: [{ booking: reach }, ...(customerInReach ? [{ bookingId: null }] : [])] }) },
         orderBy: { createdAt: 'desc' },
         select: {
           id: true,
@@ -375,7 +394,9 @@ export class CustomerMergeService {
         },
       }),
       this.prisma.hotelComplaint.findMany({
-        where: { OR: [{ booking: { userId } }, { passenger: { booking: { userId } } }] },
+        where: reach
+          ? { OR: [{ booking: { userId, ...reach } }, { passenger: { booking: { userId, ...reach } } }] }
+          : { OR: [{ booking: { userId } }, { passenger: { booking: { userId } } }] },
         orderBy: { createdAt: 'desc' },
         select: {
           id: true,

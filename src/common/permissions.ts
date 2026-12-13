@@ -23,7 +23,6 @@ export const PERMISSION_GROUPS = [
     items: [
       { key: 'bookings.view', label: 'البحث عن حجوزات فرعه وفتحها' },
       { key: 'bookings.list', label: 'عرض جدول الحجوزات وتصفحه وتصفيته (بدونها يصل للحجز بالبحث الدقيق فقط)' },
-      { key: 'bookings.all_branches', label: 'عرض حجوزات كل الفروع وحجوزات التطبيق' },
       { key: 'bookings.create', label: 'تسجيل الحجوزات والباقات من الفرع' },
       { key: 'bookings.price_override', label: 'تعديل سعر الحجز عند تسجيله' },
       { key: 'bookings.edit', label: 'تعديل الركاب والمقاعد ونقاط الصعود والملاحظات' },
@@ -95,7 +94,6 @@ export const PERMISSION_GROUPS = [
       { key: 'collections.view', label: 'عرض الحجوزات التي عليها متبقٍ وأرقام التحصيل' },
       { key: 'collections.collect', label: 'تسجيل دفعات التحصيل على الحجوزات' },
       { key: 'collections.assign', label: 'إسناد التحصيل لموظف' },
-      { key: 'cash.all_branches', label: 'الوصول إلى صناديق وتحصيلات وفواتير كل الفروع ضمن مدينته ما لم يملك كل المدن، واستلام تنبيهات فروقات الصندوق' },
     ],
   },
   {
@@ -103,7 +101,7 @@ export const PERMISSION_GROUPS = [
     items: [
       { key: 'cities.view', label: 'عرض المدن وفروعها وصناديقها ضمن نطاقه' },
       { key: 'cities.manage', label: 'إدارة المدن: الإضافة والتعديل والإيقاف وتعيين مدراء وأمناء صناديقها وشروط الفرنشايز وعمولة البيع بين المدن' },
-      { key: 'cities.all', label: 'الوصول إلى كل المدن (المالك والإدارة العامة)؛ بدونها مدينته فقط حتى مع صلاحيات «كل الفروع»' },
+      { key: 'cities.all', label: 'الوصول إلى كل المدن (المالك والإدارة العامة)؛ بدونها فرعه فقط، أو مدينته فيما جُعل «مدينته»' },
       { key: 'city_box.view', label: 'عرض صندوق المدينة ورصيده وحركاته وتحويلاته' },
       { key: 'city_box.operate', label: 'تشغيل صندوق المدينة: استلام توريدات الفروع وعدّها، تمويل الفروع، الجرد، والتوريد للمالك أو البنك' },
       { key: 'city_box.expenses', label: 'تسجيل مصروفات صندوق المدينة (المصاريف المشتركة للمدينة)' },
@@ -121,7 +119,6 @@ export const PERMISSION_GROUPS = [
     title: 'الفروع',
     items: [
       { key: 'branches.view', label: 'عرض بيانات فرعه وموظفيه وأدائه' },
-      { key: 'branches.all', label: 'عرض كل الفروع وأدائها' },
       { key: 'branches.staff', label: 'إدارة موظفي فرعه ورتبهم وصلاحياتهم' },
       { key: 'branches.manage', label: 'إضافة الفروع وتعديلها وإيقافها وتعيين مدرائها' },
       { key: 'branches.delete', label: 'حذف الفروع نهائيًا' },
@@ -140,7 +137,6 @@ export const PERMISSION_GROUPS = [
     title: 'التقارير',
     items: [
       { key: 'analytics.view', label: 'عرض التقارير المالية والتشغيلية وإحصائيات التطبيق' },
-      { key: 'finance.all_branches', label: 'التقارير والحسابات المالية لكل الفروع: التقارير وتقفيل الحسابات والتصفية وأداء الفروع والمصروفات العامة والثابتة والمدفوعات والإلغاءات والشركات والخطابات (بدونها فرعه فقط)' },
       { key: 'analytics.export', label: 'تصدير وتنزيل التقارير والكشوف وطباعتها (Excel وPDF وCSV): التقارير وكشوف الحساب والتقفيل وأداء الفروع والمدفوعات والضريبة والمسوّقين والحضور وتصدير الحجوزات (لمنع تسرب التقارير؛ مدير النظام يملكها دائمًا)' },
     ],
   },
@@ -170,7 +166,6 @@ export const PERMISSION_GROUPS = [
       { key: 'vouchers.approve', label: 'اعتماد سندات الصرف فوق حد الموافقة أو رفضها' },
       { key: 'vouchers.post', label: 'ترحيل السندات للمالية والمحاسبة (المكتب، الباصات، الفندق، أخرى)' },
       { key: 'vouchers.void', label: 'إلغاء السندات بقيد عكسي مع ذكر السبب' },
-      { key: 'vouchers.all_branches', label: 'سندات كل الفروع والإدارة العامة (بدونها سندات فرعه فقط)' },
       { key: 'vouchers.design', label: 'تصميم السندات المطبوعة واعتماد التصميم الرسمي للطباعة' },
       { key: 'companies.view', label: 'عرض الشركات العملاء وفواتيرها وكشوف حساباتها' },
       { key: 'companies.manage', label: 'إضافة الشركات وتعديلها وإصدار فواتير الشركات وإلغاؤها' },
@@ -269,7 +264,6 @@ export const PERMISSION_GROUPS = [
       { key: 'hr.view', label: 'عرض الملفات الوظيفية للموظفين وإجازاتهم وسلفهم' },
       { key: 'hr.salaries', label: 'عرض الرواتب والبدلات والآيبان ومسيّرات الرواتب وقسائمها' },
       { key: 'hr.manage', label: 'تعديل الملف الوظيفي والعقد والراتب وإيقاف الموظف عن العمل' },
-      { key: 'hr.all_branches', label: 'التعامل مع موظفي كل الفروع (بدونها موظفو فرعه فقط)' },
       { key: 'leaves.approve', label: 'البت في طلبات الإجازات وتسجيلها نيابة عن الموظف وقطعها' },
       { key: 'leaves.manage', label: 'إدارة أنواع الإجازات وتعديل الأرصدة يدويًا' },
       { key: 'attendance.view', label: 'عرض حضور الموظفين وانصرافهم ومواقع التسجيل وملخص الشهر' },
@@ -347,6 +341,24 @@ export function splitScoped(stored: string): { program: Program; key: string } {
 export const inEveryProgram = (keys: readonly string[]) => keys.flatMap((key) => PROGRAMS.map((program) => scopedKey(program, key)));
 
 /**
+ * «فرعه / مدينته» (user decision 2026-12-13): every permission works on the employee's own branch only; one held at city
+ * level («مدينته»: every branch of the employee's cities) is stored with this suffix after the stored key, e.g.
+ * "cashier:bookings.view@city" or "collections.collect@city", in Rank.permissions, JobType.permissions and
+ * User.extraPermissions. Holding "x@city" also means holding "x". revokedPermissions take a key away whatever its scope.
+ */
+export const CITY_SUFFIX = '@city';
+export const isCityKey = (stored: string) => stored.endsWith(CITY_SUFFIX);
+/** The stored key without its «مدينته» mark. */
+export const stripCity = (stored: string) => (isCityKey(stored) ? stored.slice(0, -CITY_SUFFIX.length) : stored);
+/** The stored key held at city level. */
+export const cityKey = (stored: string) => stripCity(stored) + CITY_SUFFIX;
+/** A stored key read apart: its program, the permission, and whether it is held at city level. */
+export function splitStored(stored: string): { program: Program; key: string; city: boolean } {
+  const { program, key } = splitScoped(stripCity(stored));
+  return { program, key, city: isCityKey(stored) };
+}
+
+/**
  * The program a request came from: the header each client sends, or the cashier program's own origin. Unknown (an old
  * build that sends nothing): undefined, and the employee keeps what they hold in any program, as before the split.
  */
@@ -403,7 +415,7 @@ const NOT_IN_CASHIER = new Set<string>([
   // Website, audit, system reset
   'website.faq', 'website.messages', 'website.content', 'audit.view', 'system.reset',
   // HR and payroll (the cashier has only the employee's own HR page, which needs no permission)
-  'hr.view', 'hr.salaries', 'hr.manage', 'hr.all_branches', 'leaves.approve', 'leaves.manage', 'attendance.view',
+  'hr.view', 'hr.salaries', 'hr.manage', 'leaves.approve', 'leaves.manage', 'attendance.view',
   'attendance.manage', 'advances.approve', 'deductions.manage', 'payroll.prepare', 'payroll.approve', 'payroll.pay',
   'settlements.manage', 'hr.delete',
 ]);
@@ -469,7 +481,8 @@ export const PERMISSION_USER_SELECT = {
  */
 export function holdsPermissionWhere(wanted: string[]): Prisma.UserWhereInput {
   // Held in any program: stored as is for the panel and with each program's prefix for the others.
-  const permissions = inEveryProgram(wanted);
+  // At either level («فرعه» or «مدينته»).
+  const permissions = inEveryProgram(wanted).flatMap((key) => [key, cityKey(key)]);
   return {
     OR: [
       { role: 'ADMIN' },
@@ -490,6 +503,8 @@ export function holdsPermissionWhere(wanted: string[]): Prisma.UserWhereInput {
 export const ALL_PERMISSIONS = PERMISSION_GROUPS.flatMap((group) => group.items.map((item) => item.key)) as Permission[];
 /** Every key a job, a rank or an employee can be given: each permission once per program. */
 export const ALL_SCOPED_PERMISSIONS = inEveryProgram(ALL_PERMISSIONS);
+/** Every key that may be stored on a job, a rank or an employee: each scoped key at branch level and at city level («@city»). */
+export const ALL_STORABLE_PERMISSIONS = ALL_SCOPED_PERMISSIONS.flatMap((key) => [key, cityKey(key)]);
 
 /** Holding the right to send must not itself make someone a member of a section, so the notifications group is not one. */
 export const NOTIFICATION_SECTIONS = PERMISSION_GROUPS.filter((group) => group.title !== NOTIFICATIONS_GROUP_TITLE).map((group) => ({
@@ -517,28 +532,57 @@ type PermissionHolder = {
 /**
  * Each program has its own permissions. With a program: what the employee holds in it. Without one: what they hold in
  * any program (for "who can do X" lookups, and for a client build that does not say which program it is).
+ * Plain keys, whatever their scope («فرعه / مدينته»): see cityPermissionsOf for the ones held at city level.
  */
 export function permissionsOf(user: PermissionHolder, program?: Program): string[] {
   if (user.role === 'ADMIN') return ALL_PERMISSIONS;
   if (user.role === 'PASSENGER') return [];
-  const keys = scopedPermissionsOf(user).map(splitScoped).filter((entry) => !program || entry.program === program).map((entry) => entry.key);
+  const keys = scopedPermissionsOf(user).map(splitStored).filter((entry) => !program || entry.program === program).map((entry) => entry.key);
+  return [...new Set(keys)];
+}
+
+/**
+ * The permissions an employee holds at city level («مدينته»), as plain keys, in a program (any program without one).
+ * Several ranks, a job and personal additions add up: held at city level by any of them wins over branch level.
+ * An admin holds everything everywhere.
+ */
+export function cityPermissionsOf(user: PermissionHolder, program?: Program): string[] {
+  if (user.role === 'ADMIN') return ALL_PERMISSIONS;
+  if (user.role === 'PASSENGER') return [];
+  const keys = scopedPermissionsOf(user)
+    .map(splitStored)
+    .filter((entry) => entry.city && (!program || entry.program === program))
+    .map((entry) => entry.key);
   return [...new Set(keys)];
 }
 
 /**
  * Nobody hands out, or takes over an account holding, access beyond their own: every key (of any program) must be a
- * permission the actor holds in one program or another.
+ * permission the actor holds in one program or another. A key given at city level ("x@city") also needs the actor to
+ * hold it at city level, or to reach every city (an admin, cities.all).
  */
-export function holdsEvery(actor: { permissions: string[]; allPermissions?: string[] }, keys: readonly string[]) {
+export function holdsEvery(
+  actor: { permissions: string[]; allPermissions?: string[]; role?: string | null; cityIds?: string[] | null; allCityPermissions?: string[] },
+  keys: readonly string[],
+) {
   const held = actor.allPermissions ?? actor.permissions;
-  return keys.every((stored) => held.includes(splitScoped(stored).key));
+  const everyCity = actor.role === 'ADMIN' || actor.cityIds === null || held.includes('cities.all');
+  return keys.every((stored) => {
+    const { key, city } = splitStored(stored);
+    if (!held.includes(key)) return false;
+    return !city || everyCity || (actor.allCityPermissions ?? []).includes(key);
+  });
 }
 
-/** What an employee holds, as stored: each key with its program's prefix ("cashier:…", "team:…", or none for the panel). */
+/**
+ * What an employee holds, as stored: each key with its program's prefix ("cashier:…", "team:…", or none for the panel),
+ * and "@city" after it when held at city level (a key held at both levels is listed once, at city level).
+ */
 export function scopedPermissionsOf(user: PermissionHolder): string[] {
   if (user.role === 'ADMIN') return ALL_SCOPED_PERMISSIONS;
   if (user.role === 'PASSENGER') return [];
-  const revoked = new Set(user.revokedPermissions ?? []);
+  // A removal takes the key away whatever its scope.
+  const revoked = new Set((user.revokedPermissions ?? []).map(stripCity));
   const ranks = [user.rank, ...(user.extraRanks ?? []).map((held) => held.rank)].filter((rank): rank is RankPermissions => !!rank);
   // An employee marked as a supervisor or a driver works their trips from the crew app, whatever their rank.
   // Marked on the account, or by any of their ranks set to be put on trips.
@@ -546,5 +590,7 @@ export function scopedPermissionsOf(user: PermissionHolder): string[] {
   const drives = user.canDrive || ranks.some((rank) => !!rank.canDrive);
   const crew = [...(supervises ? crewJobPermissions.supervisor : []), ...(drives ? crewJobPermissions.driver : [])];
   const held = ranks.flatMap((rank) => [...(rank.job?.permissions ?? []), ...rank.permissions]);
-  return [...new Set([...held, ...crew, ...(user.extraPermissions ?? [])])].filter((permission) => !revoked.has(permission));
+  const all = [...new Set([...held, ...crew, ...(user.extraPermissions ?? [])])].filter((permission) => !revoked.has(stripCity(permission)));
+  const atCity = new Set(all.filter(isCityKey).map(stripCity));
+  return [...new Set(all.map((permission) => (atCity.has(stripCity(permission)) ? cityKey(permission) : permission)))];
 }

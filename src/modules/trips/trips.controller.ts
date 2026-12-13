@@ -198,8 +198,8 @@ export class TripsController {
   @RequirePermission('trips.manage')
   @ApiBearerAuth()
   @ApiOperation({ summary: 'Stop drafting a weekly schedule, optionally removing its unpublished drafts' })
-  async stopSeries(@Param('seriesId') seriesId: string, @Body() dto: StopSeriesDto) {
-    return this.tripsService.stopSeries(seriesId, dto.deleteDrafts);
+  async stopSeries(@Req() req, @Param('seriesId') seriesId: string, @Body() dto: StopSeriesDto) {
+    return this.tripsService.stopSeries(seriesId, dto.deleteDrafts, req.user);
   }
 
   @Get('admin/bus-rent')

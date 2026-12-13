@@ -2340,6 +2340,8 @@ model Branch {
   managerId            String?
   manager              User?                 @relation("BranchManager", fields: [managerId], references: [id], onDelete: SetNull)
   isActive             Boolean               @default(true)
+  /// Set by the owner only: the branch's staff also see the app / website bookings (no branch, not a marketer's) of its city's trips.
+  seesOnlineBookings   Boolean               @default(false)
   createdAt            DateTime              @default(now())
   updatedAt            DateTime              @updatedAt
   users                User[]                @relation("BranchEmployees")

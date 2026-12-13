@@ -26,6 +26,11 @@ import { startOfRiyadhDay } from '../../common/utils/time.util';
 import { LoyaltyService } from '../../common/services/loyalty.service';
 import { NotificationsService } from '../../common/services/notifications.service';
 import { PrismaService } from '../../common/services/prisma.service';
+import { PermissionScope, ScopeUser, bookingWhere, customerWhere, scopeFor } from '../../common/utils/permission-scope.util';
+import { assertCustomerInScope } from '../../common/utils/customer-scope.util';
+
+/** «فرعه / مدينته» (2026-12-13): loyalty staff reach the customers with a booking at their branch (their cities' with the key «مدينته»). */
+const loyaltyScope = (actor: ScopeUser | undefined, key: string): PermissionScope => (actor ? scopeFor(actor, key) : { kind: 'ALL' });
 
 const trimmed = () => Transform(({ value }) => (typeof value === 'string' ? value.trim() : value));
 
@@ -172,11 +177,13 @@ class LoyaltyAdminService {
     return { success: true };
   }
 
-  async customers(search?: string) {
+  async customers(search?: string, actor?: ScopeUser) {
+    const reach = customerWhere(loyaltyScope(actor, 'loyalty.view'));
     const term = search?.trim();
     const users = await this.prisma.user.findMany({
       where: {
         role: 'PASSENGER',
+        ...reach,
         ...(term
           ? { OR: [{ name: { contains: term, mode: 'insensitive' as const } }, { phone: { contains: term } }, { referralCode: { equals: term.toUpperCase() } }] }
           : { loyaltyPoints: { gt: 0 } }),
@@ -188,18 +195,22 @@ class LoyaltyAdminService {
     return users;
   }
 
-  async customerLedger(userId: string) {
-    const exists = await this.prisma.user.count({ where: { id: userId } });
+  async customerLedger(userId: string, actor?: ScopeUser) {
+    const scope = loyaltyScope(actor, 'loyalty.view');
+    const exists = await this.prisma.user.count({ where: { id: userId, ...customerWhere(scope) } });
     if (exists === 0) throw new NotFoundException('العميل غير موجود');
     return this.prisma.loyaltyTransaction.findMany({
-      where: { userId },
+      // The points of bookings in reach, and those on no booking (bonuses, referrals, adjustments).
+      where: { userId, ...(scope.kind !== 'ALL' && { OR: [{ bookingId: null }, { booking: bookingWhere(scope) }] }) },
       orderBy: { createdAt: 'desc' },
       take: 100,
       select: { id: true, type: true, points: true, balanceAfter: true, description: true, createdAt: true, createdByName: true },
     });
   }
 
-  async adjust({ userId: actorId, permissions }: { userId: string; permissions: string[] }, userId: string, dto: AdjustPointsDto) {
+  async adjust(actorUser: ScopeUser & { userId: string; permissions: string[] }, userId: string, dto: AdjustPointsDto) {
+    const { userId: actorId, permissions } = actorUser;
+    await assertCustomerInScope(this.prisma, loyaltyScope(actorUser, 'loyalty.adjust'), userId);
     if (dto.points === 0) throw new BadRequestException('أدخل عدد النقاط');
     // Points buy discounts and vouchers, so they carry the same limits as wallet credit.
     if (actorId === userId && !permissions.includes('loyalty.adjust_self')) {
@@ -239,21 +250,25 @@ class LoyaltyAdminService {
     });
   }
 
-  async report() {
+  async report(actor?: ScopeUser) {
+    // Program totals over the customers in reach of loyalty.manage (everyone for an admin or cities.all).
+    const scope = loyaltyScope(actor, 'loyalty.manage');
+    const people = customerWhere(scope);
+    const own = scope.kind === 'ALL' ? {} : { user: people };
     const program = await this.loyalty.getProgram();
     const [byType, outstanding, members, referrals, plans, withdrawals] = await Promise.all([
-      this.prisma.loyaltyTransaction.groupBy({ by: ['type'], _sum: { points: true }, _count: true }),
-      this.prisma.user.aggregate({ _sum: { loyaltyPoints: true } }),
-      this.prisma.user.count({ where: { loyaltyPoints: { gt: 0 } } }),
-      this.prisma.user.count({ where: { referredById: { not: null } } }),
+      this.prisma.loyaltyTransaction.groupBy({ by: ['type'], where: own, _sum: { points: true }, _count: true }),
+      this.prisma.user.aggregate({ where: people, _sum: { loyaltyPoints: true } }),
+      this.prisma.user.count({ where: { loyaltyPoints: { gt: 0 }, ...people } }),
+      this.prisma.user.count({ where: { referredById: { not: null }, ...people } }),
       this.prisma.booking.findMany({
-        where: { loyaltyPlan: { not: Prisma.DbNull }, status: { not: 'CANCELLED' } },
+        where: { loyaltyPlan: { not: Prisma.DbNull }, status: { not: 'CANCELLED' }, ...bookingWhere(scope) },
         orderBy: { createdAt: 'desc' },
         take: 2000,
         select: { loyaltyPlan: true },
       }),
       // REFUNDED holds both the redeemed points a cancellation gives back and the earned points it takes back.
-      this.prisma.loyaltyTransaction.aggregate({ where: { type: 'REFUNDED', points: { lt: 0 } }, _sum: { points: true } }),
+      this.prisma.loyaltyTransaction.aggregate({ where: { type: 'REFUNDED', points: { lt: 0 }, ...own }, _sum: { points: true } }),
     ]);
     const sum = (types: string[]) => byType.filter((row) => types.includes(row.type)).reduce((total, row) => total + (row._sum.points ?? 0), 0);
     const withdrawn = withdrawals._sum.points ?? 0;
@@ -333,15 +348,15 @@ class LoyaltyController {
   @Get('customers')
   @RequirePermission('loyalty.view')
   @ApiOperation({ summary: 'Customer point balances' })
-  customers(@Query() query: CustomersQuery) {
-    return this.admin.customers(query.search);
+  customers(@Req() req, @Query() query: CustomersQuery) {
+    return this.admin.customers(query.search, req.user);
   }
 
   @Get('customers/:id/transactions')
   @RequirePermission('loyalty.view')
   @ApiOperation({ summary: 'A customer point history' })
-  ledger(@Param('id') id: string) {
-    return this.admin.customerLedger(id);
+  ledger(@Req() req, @Param('id') id: string) {
+    return this.admin.customerLedger(id, req.user);
   }
 
   @Post('customers/:id/adjust')
@@ -354,8 +369,8 @@ class LoyaltyController {
   @Get('report')
   @RequirePermission('loyalty.manage')
   @ApiOperation({ summary: 'Program totals, including the outstanding liability' })
-  report() {
-    return this.admin.report();
+  report(@Req() req) {
+    return this.admin.report(req.user);
   }
 }
 

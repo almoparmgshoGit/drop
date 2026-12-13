@@ -99,8 +99,8 @@ export class OperationsController {
   @Get('custody/:holderId')
   @RequirePermission('collections.view')
   @ApiOperation({ summary: "A custodian's cash collections waiting to be handed in" })
-  pending(@Param('holderId') holderId: string) {
-    return this.ops.pendingCustody(holderId);
+  pending(@Req() req, @Param('holderId') holderId: string) {
+    return this.ops.pendingCustody(holderId, req.user);
   }
 
   @Post('custody/:holderId/handover')

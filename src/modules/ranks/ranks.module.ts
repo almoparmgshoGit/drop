@@ -4,7 +4,7 @@ import { ArrayUnique, IsArray, IsBoolean, IsEnum, IsIn, IsNotEmpty, IsNumber, Is
 import { JobTripRole, Prisma, Role } from '@prisma/client';
 import { PrismaService } from '../../common/services/prisma.service';
 import { RequirePermission } from '../../common/decorators/auth.decorators';
-import { ALL_SCOPED_PERMISSIONS, DRIVER_JOB_ID, MARKETER_JOB_ID, PERMISSION_GROUPS_BY_APP, PROGRAM_LABELS, SUPERVISOR_JOB_ID, holdsEvery, permissionsOf, setCrewJobPermissions } from '../../common/permissions';
+import { ALL_STORABLE_PERMISSIONS, DRIVER_JOB_ID, MARKETER_JOB_ID, PERMISSION_GROUPS_BY_APP, PROGRAM_LABELS, SUPERVISOR_JOB_ID, holdsEvery, permissionsOf, scopedPermissionsOf, setCrewJobPermissions } from '../../common/permissions';
 
 class CreateRankDto {
   @IsString()
@@ -22,7 +22,7 @@ class CreateRankDto {
 
   @IsArray()
   @ArrayUnique()
-  @IsIn(ALL_SCOPED_PERMISSIONS, { each: true })
+  @IsIn(ALL_STORABLE_PERMISSIONS, { each: true })
   permissions: string[];
 
   /** Holders can be put on trips as supervisors / drivers, whatever their job. */
@@ -61,7 +61,7 @@ class UpdateRankDto {
   @IsOptional()
   @IsArray()
   @ArrayUnique()
-  @IsIn(ALL_SCOPED_PERMISSIONS, { each: true })
+  @IsIn(ALL_STORABLE_PERMISSIONS, { each: true })
   permissions?: string[];
 
   @IsOptional()
@@ -97,7 +97,7 @@ class CreateJobTypeDto {
   @IsOptional()
   @IsArray()
   @ArrayUnique()
-  @IsIn(ALL_SCOPED_PERMISSIONS, { each: true })
+  @IsIn(ALL_STORABLE_PERMISSIONS, { each: true })
   permissions?: string[];
 }
 
@@ -119,7 +119,7 @@ class UpdateJobTypeDto {
   @IsOptional()
   @IsArray()
   @ArrayUnique()
-  @IsIn(ALL_SCOPED_PERMISSIONS, { each: true })
+  @IsIn(ALL_STORABLE_PERMISSIONS, { each: true })
   permissions?: string[];
 }
 
@@ -203,7 +203,7 @@ class RanksService implements OnModuleInit, OnModuleDestroy {
     const rank = await this.prisma.rank.findUnique({ where: { id } });
     if (!rank) throw new NotFoundException('الرتبة غير موجودة');
     if (rank.isSystem) throw new BadRequestException('لا يمكن تعديل أو حذف رتبة المدير العام');
-    this.assertWithinOwnAccess(actor, permissionsOf({ role: rank.role, rank }));
+    this.assertWithinOwnAccess(actor, scopedPermissionsOf({ role: rank.role, rank }));
     return rank;
   }
 

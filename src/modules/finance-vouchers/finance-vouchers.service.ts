@@ -1,3 +1,4 @@
+import { customerWhere, loadScopeFor, tripWhere } from '../../common/utils/permission-scope.util';
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { FinanceVoucher, GeneralExpenseCategory, Prisma } from '@prisma/client';
 import { AppSettingsService } from '../../common/services/app-settings.service';
@@ -14,7 +15,7 @@ import { TripAccountsService } from '../invoices/trip-accounts.service';
 import { CompaniesService } from './companies.service';
 import { BalanceQuery, NextCodeQuery, VoucherFormDto, VouchersQuery } from './finance-vouchers.dto';
 import {
-  companyBalance,
+  companyBalanceIn,
   Db,
   dayOf,
   halalas,
@@ -49,6 +50,8 @@ const DETAIL_INCLUDE = {
 } satisfies Prisma.FinanceVoucherInclude;
 
 const can = (actor: CashActor, permission: string) => actor.permissions.includes(permission);
+/** The voucher permissions whose «مدينته» reaches every branch of the employee's cities. */
+const VOUCHER_SCOPE_KEYS = ['vouchers.view', 'vouchers.create', 'vouchers.approve', 'vouchers.post', 'vouchers.void'];
 
 /**
  * Receipt and payment vouchers (السندات). A receipt takes effect when saved: its cash goes into the branch's main box and
@@ -71,16 +74,22 @@ export class FinanceVouchersService {
 
   // ---------------------------------------------------------------- access
 
-  /** The branch the actor works in, and whether they may see every branch and the head office. */
+  /**
+   * The branch the actor works in, the branches they reach (their cities' when a voucher permission is «مدينته»), and
+   * whether they see every branch and the head office (an admin, cities.all). Behaviour change (2026-12-13): was
+   * vouchers.all_branches, which opened every branch of every city.
+   */
   private async scope(actor: CashActor) {
-    if (can(actor, 'vouchers.all_branches')) return { all: true as const, branchId: null };
+    const reach = await loadScopeFor(this.prisma, actor, VOUCHER_SCOPE_KEYS);
+    if (reach.kind === 'ALL') return { all: true as const, branchId: null, branchIds: [] as string[] };
     const me = await this.prisma.user.findUnique({ where: { id: actor.userId }, select: { branchId: true } });
-    return { all: false as const, branchId: me?.branchId ?? null };
+    const branchIds = reach.kind === 'CITY' ? reach.branchIds : me?.branchId ? [me.branchId] : [];
+    return { all: false as const, branchId: me?.branchId ?? null, branchIds };
   }
 
   private async assertVisible(actor: CashActor, voucher: Pick<FinanceVoucher, 'branchId'>) {
     const scope = await this.scope(actor);
-    if (!scope.all && (!voucher.branchId || voucher.branchId !== scope.branchId)) throw new ForbiddenException('هذا السند ليس من فرعك');
+    if (!scope.all && (!voucher.branchId || !scope.branchIds.includes(voucher.branchId))) throw new ForbiddenException('هذا السند ليس من فرعك');
   }
 
   // ---------------------------------------------------------------- options for the form
@@ -88,19 +97,20 @@ export class FinanceVouchersService {
   async options(actor: CashActor) {
     const scope = await this.scope(actor);
     const [branches, companies, suppliers, hotels, busOffices, employees, trips, numbers] = await Promise.all([
-      this.prisma.branch.findMany({ where: { isActive: true, ...(!scope.all && { id: scope.branchId ?? '-' }) }, orderBy: { createdAt: 'asc' }, select: { id: true, name: true, city: true } }),
+      this.prisma.branch.findMany({ where: { isActive: true, ...(!scope.all && { id: { in: scope.branchIds } }) }, orderBy: { createdAt: 'asc' }, select: { id: true, name: true, city: true } }),
       this.prisma.clientCompany.findMany({ where: { isActive: true }, orderBy: { name: 'asc' }, select: { id: true, name: true, vatNumber: true, phone: true } }),
       this.prisma.supplier.findMany({ where: { isActive: true }, orderBy: { name: 'asc' }, select: { id: true, name: true, category: true, phone: true, city: true } }),
       this.prisma.hotel.findMany({ where: { isActive: true }, orderBy: { name: 'asc' }, select: { id: true, name: true, city: true } }),
       this.prisma.busOffice.findMany({ orderBy: { name: 'asc' }, select: { id: true, name: true, phone: true } }),
       this.prisma.user.findMany({
-        where: { role: { not: 'PASSENGER' }, blockedAt: null, ...(!scope.all && { branchId: scope.branchId ?? '-' }) },
+        where: { role: { not: 'PASSENGER' }, blockedAt: null, ...(!scope.all && { branchId: { in: scope.branchIds } }) },
         orderBy: { name: 'asc' },
         take: 1000,
         select: { id: true, name: true, phone: true, rank: { select: { name: true } } },
       }),
       this.prisma.trip.findMany({
-        where: { tripStatus: { notIn: ['DRAFT', 'CANCELLED'] }, departureTime: { gte: new Date(Date.now() - 120 * 24 * 60 * 60 * 1000) } },
+        // Their cities' trips only (2026-12-13).
+        where: { tripStatus: { notIn: ['DRAFT', 'CANCELLED'] }, departureTime: { gte: new Date(Date.now() - 120 * 24 * 60 * 60 * 1000) }, ...tripWhere(actor) },
         orderBy: { departureTime: 'desc' },
         take: 300,
         select: { id: true, tripCode: true, origin: true, destination: true, departureTime: true },
@@ -125,12 +135,16 @@ export class FinanceVouchersService {
   }
 
   /** Passenger accounts matching a name or a phone, for «استلمنا من: عميل». */
-  async searchCustomers(q?: string) {
+  async searchCustomers(q?: string, actor?: Parameters<typeof loadScopeFor>[1]) {
     const text = q?.trim();
     if (!text || text.length < 2) return [];
     const digits = text.replace(/\D/g, '');
+    // «فرعه / مدينته» (vouchers.create): customers with a booking at the employee's branch (their cities' with the key
+    // «مدينته»); a customer out of reach is found only by their whole mobile number, as the basic record (id, name, phone).
+    const scope = await loadScopeFor(this.prisma, actor, 'vouchers.create');
+    const reach: Prisma.UserWhereInput = scope.kind === 'ALL' ? {} : { OR: [customerWhere(scope), ...(digits.length >= 9 ? [{ phone: { endsWith: digits.slice(-9) } }] : [])] };
     const users = await this.prisma.user.findMany({
-      where: { role: 'PASSENGER', OR: [{ name: { contains: text, mode: 'insensitive' } }, ...(digits.length >= 4 ? [{ phone: { contains: digits.slice(-9) } }] : [])] },
+      where: { role: 'PASSENGER', AND: [reach], OR: [{ name: { contains: text, mode: 'insensitive' } }, ...(digits.length >= 4 ? [{ phone: { contains: digits.slice(-9) } }] : [])] },
       take: 10,
       orderBy: { createdAt: 'desc' },
       select: { id: true, name: true, phone: true },
@@ -144,31 +158,39 @@ export class FinanceVouchersService {
   }
 
   /** The party's balance before a new voucher: what is left on an invoice, what a company owes, or what a supplier is owed. */
-  async balance(query: BalanceQuery) {
-    return { before: await this.balanceBefore(this.prisma, query.partyType, query.partyId, { month: query.month, invoiceId: query.invoiceId }) };
+  async balance(query: BalanceQuery, actor?: CashActor) {
+    return { before: await this.balanceBefore(this.prisma, query.partyType, query.partyId, { month: query.month, invoiceId: query.invoiceId }, actor) };
   }
 
-  private async balanceBefore(db: Db, partyType: string, partyId: string | undefined, input: { month?: string; invoiceId?: string; exceptVoucherId?: string }): Promise<number | null> {
+  /**
+   * Behaviour change (2026-12-13): for an employee held to some branches, a party's balance counts only what is in their
+   * reach — a company's invoices and receipts of their branches, a supplier's vouchers of their branches (no opening
+   * balance), a hotel's or bus office's account over their cities' trips and their branches' payments.
+   */
+  private async balanceBefore(db: Db, partyType: string, partyId: string | undefined, input: { month?: string; invoiceId?: string; exceptVoucherId?: string }, actor?: CashActor): Promise<number | null> {
     if (!partyId) return null;
+    const scope = actor ? await this.scope(actor) : null;
+    const branch = !scope || scope.all ? undefined : { branchId: { in: scope.branchIds } };
     if (partyType === 'COMPANY') {
       if (input.invoiceId) {
-        const invoice = await db.companyInvoice.findUnique({ where: { id: input.invoiceId }, select: { id: true, total: true } });
+        const invoice = await db.companyInvoice.findUnique({ where: { id: input.invoiceId }, select: { id: true, total: true, branchId: true } });
+        if (invoice && branch && (!invoice.branchId || !branch.branchId.in.includes(invoice.branchId))) return null;
         return invoice ? sar(await invoiceRemaining(db, invoice, input.exceptVoucherId)) : null;
       }
-      return sar((await companyBalance(db, partyId)).balance);
+      return sar((await companyBalanceIn(db, partyId, branch)).balance);
     }
     if (partyType === 'SUPPLIER') {
       const supplier = await db.supplier.findUnique({ where: { id: partyId }, select: { id: true, openingBalance: true } });
-      return supplier ? sar((await supplierBalance(db, supplier)).balance) : null;
+      return supplier ? sar((await supplierBalance(db, supplier, branch)).balance) : null;
     }
     const month = input.month ?? riyadhMonth(new Date());
     if (partyType === 'HOTEL') {
-      const statement = await this.hotels.accountStatement({ hotel: partyId, month });
+      const statement = await this.hotels.accountStatement({ hotel: partyId, month }, actor);
       return statement.monthly.find((row) => row.month === month)?.remaining ?? null;
     }
     if (partyType === 'BUS_OFFICE') {
       // The office's running account (opening balance + finished trips − every payment), whatever month the voucher is for.
-      return this.busAccounts.officeBalance(partyId);
+      return this.busAccounts.officeBalance(partyId, actor);
     }
     return null;
   }
@@ -250,7 +272,7 @@ export class FinanceVouchersService {
     if (dto.date > today) throw new BadRequestException('لا يُسجَّل سند بتاريخ لاحق');
     const scope = await this.scope(actor);
     if (!dto.branchId && !scope.all) throw new BadRequestException('اختر الفرع');
-    if (dto.branchId && !scope.all && dto.branchId !== scope.branchId) throw new ForbiddenException('تسجل سندات فرعك فقط');
+    if (dto.branchId && !scope.all && !scope.branchIds.includes(dto.branchId)) throw new ForbiddenException('تسجل سندات فرعك فقط');
     const branch = dto.branchId ? await this.prisma.branch.findUnique({ where: { id: dto.branchId }, select: { id: true, name: true, isActive: true } }) : null;
     if (dto.branchId && !branch) throw new BadRequestException('الفرع غير موجود');
     if (dto.method === 'CASH' && !branch) throw new BadRequestException('النقد يدخل صندوق فرع ويخرج منه، فاختر الفرع');
@@ -297,14 +319,15 @@ export class FinanceVouchersService {
 
     let tripCode: string | null = null;
     if (dto.tripId) {
-      const trip = await this.prisma.trip.findUnique({ where: { id: dto.tripId }, select: { tripCode: true, tripStatus: true } });
+      // One of their cities' trips (2026-12-13).
+      const trip = await this.prisma.trip.findFirst({ where: { id: dto.tripId, ...tripWhere(actor) }, select: { tripCode: true, tripStatus: true } });
       if (!trip || trip.tripStatus === 'DRAFT') throw new BadRequestException('الرحلة غير موجودة');
       tripCode = trip.tripCode;
     }
 
     const partyId = party.companyId ?? party.supplierId ?? party.hotelId ?? party.busOfficeId;
     // What a hotel or bus office is owed falls by a payment only, so a receipt from one shows no balance.
-    const balanceBefore = receipt && (dto.partyType === 'HOTEL' || dto.partyType === 'BUS_OFFICE') ? null : await this.balanceBefore(this.prisma, dto.partyType, partyId, { month: statementMonth ?? undefined, invoiceId: companyInvoiceId ?? undefined });
+    const balanceBefore = receipt && (dto.partyType === 'HOTEL' || dto.partyType === 'BUS_OFFICE') ? null : await this.balanceBefore(this.prisma, dto.partyType, partyId, { month: statementMonth ?? undefined, invoiceId: companyInvoiceId ?? undefined }, actor);
 
     return {
       data: {
@@ -577,7 +600,10 @@ export class FinanceVouchersService {
     const scope = await this.scope(actor);
     const where: Prisma.FinanceVoucherWhereInput = {};
     const and: Prisma.FinanceVoucherWhereInput[] = [];
-    if (!scope.all) where.branchId = scope.branchId ?? '-';
+    if (!scope.all) {
+      if (query.branchId && query.branchId !== 'none' && !scope.branchIds.includes(query.branchId)) throw new ForbiddenException('هذا الفرع خارج نطاق صلاحيتك');
+      where.branchId = query.branchId && query.branchId !== 'none' ? query.branchId : { in: scope.branchIds };
+    }
     else if (query.branchId) where.branchId = query.branchId === 'none' ? null : query.branchId;
     if (query.kind) where.kind = query.kind;
     if (query.status) where.status = query.status;
@@ -617,7 +643,10 @@ export class FinanceVouchersService {
       this.prisma.financeVoucher.count({ where: { ...where, status: 'APPROVED' } }),
     ]);
     const sumOf = (kind: 'RECEIPT' | 'PAYMENT') => sums.find((row) => row.kind === kind);
-    const branches = scope.all ? await this.prisma.branch.findMany({ orderBy: { createdAt: 'asc' }, select: { id: true, name: true, isActive: true } }) : [];
+    const branches =
+      scope.all || scope.branchIds.length > 1
+        ? await this.prisma.branch.findMany({ where: scope.all ? {} : { id: { in: scope.branchIds } }, orderBy: { createdAt: 'asc' }, select: { id: true, name: true, isActive: true } })
+        : [];
     return {
       page,
       pageSize: PAGE_SIZE,

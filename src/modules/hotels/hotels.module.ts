@@ -58,22 +58,22 @@ class HotelsController {
   @Get('overview')
   @RequirePermission('hotels.rates')
   @ApiOperation({ summary: 'Monthly hotel bookings with cost, sales and profit (Admin only)' })
-  overview(@Query() query: HotelsOverviewQuery) {
-    return this.hotels.overview(query.month, query.from, query.to);
+  overview(@Req() req, @Query() query: HotelsOverviewQuery) {
+    return this.hotels.overview(query.month, query.from, query.to, req.user);
   }
 
   @Get('statement')
   @RequirePermission('hotels.rates')
   @ApiOperation({ summary: 'Occupied rooms of ended trips across hotels, filtered by hotel, city, trip and check-in days' })
-  accountStatement(@Query() query: HotelStatementQuery) {
-    return this.hotels.accountStatement(query);
+  accountStatement(@Req() req, @Query() query: HotelStatementQuery) {
+    return this.hotels.accountStatement(query, req.user);
   }
 
   @Post('payments/:paymentId/void')
   @RequirePermission('hotels.accounts')
   @ApiOperation({ summary: 'Void a payment to a hotel; it stays on the statement as history' })
-  voidPayment(@Param('paymentId') paymentId: string, @Body() dto: VoidHotelPaymentDto) {
-    return this.hotels.voidHotelPayment(paymentId, dto.reason);
+  voidPayment(@Req() req, @Param('paymentId') paymentId: string, @Body() dto: VoidHotelPaymentDto) {
+    return this.hotels.voidHotelPayment(paymentId, dto.reason, req.user);
   }
 
   @Post(':id/payments')
@@ -86,8 +86,8 @@ class HotelsController {
   @Get(':id/statement')
   @RequirePermission('hotels.rates')
   @ApiOperation({ summary: "A hotel's statement for a period: room bills by room type, extras, prepayments and balance" })
-  statement(@Param('id') id: string, @Query() query: HotelsOverviewQuery) {
-    return this.hotels.statement(id, query);
+  statement(@Req() req, @Param('id') id: string, @Query() query: HotelsOverviewQuery) {
+    return this.hotels.statement(id, query, req.user);
   }
 
   @Get('trips/:tripId')
@@ -121,8 +121,8 @@ class HotelsController {
   @Patch('bookings/:id/early-check-in')
   @RequirePermission('hotels.rates')
   @ApiOperation({ summary: "Mark a stay's first night as an early check-in, billed at the hotel's early check-in rate (statement; company and hotel only)" })
-  setEarlyCheckIn(@Param('id') id: string, @Body() dto: HotelBookingEarlyCheckInDto) {
-    return this.hotels.setEarlyCheckIn(id, dto.earlyCheckIn);
+  setEarlyCheckIn(@Req() req, @Param('id') id: string, @Body() dto: HotelBookingEarlyCheckInDto) {
+    return this.hotels.setEarlyCheckIn(id, dto.earlyCheckIn, req.user);
   }
 
   @Post('bookings/:id/rooms')
@@ -184,8 +184,8 @@ class HotelsController {
   @Get(':id/complaint-travelers')
   @RequirePermission('hotels.book')
   @ApiOperation({ summary: 'Search travelers on this hotel\'s trips, with or without a room now' })
-  complaintTravelers(@Param('id') id: string, @Query() query: ComplaintTravelersQuery) {
-    return this.hotels.complaintTravelers(id, query.q);
+  complaintTravelers(@Req() req, @Param('id') id: string, @Query() query: ComplaintTravelersQuery) {
+    return this.hotels.complaintTravelers(req.user, id, query.q);
   }
 
   @Post(':id/room-blocks')

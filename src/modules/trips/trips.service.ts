@@ -1750,18 +1750,17 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
       ? await this.prisma.user.findUnique({ where: { id: actor.userId }, select: { branch: { select: { id: true, name: true, city: true } } } })
       : null;
     const own = me?.branch?.city?.trim() ? { id: me.branch.id, name: me.branch.name, city: me.branch.city.trim() } : null;
-    // «نطاق المدن» on the employee's account decides which cities' branches they may pick.
+    // The employee's cities (ids; null: every city) decide which cities' branches they may pick.
     const cities = actor.userId ? await servedCity(this.prisma, { userId: actor.userId }) : null;
     if (own && cities && cities.length === 1) return { branches: [own], ownBranchId: own.id, locked: true };
     const branches = await this.prisma.branch.findMany({
-      where: { isActive: true, city: { not: null } },
+      where: { isActive: true, city: { not: null }, ...(cities && { cityId: { in: cities } }) },
       orderBy: { name: 'asc' },
       select: { id: true, name: true, city: true },
     });
-    const wanted = cities?.map((city) => city.toLowerCase());
     return {
       branches: branches
-        .filter((b) => b.city?.trim() && (!wanted || wanted.some((city) => b.city!.trim().toLowerCase().includes(city))))
+        .filter((b) => b.city?.trim())
         .map((b) => ({ id: b.id, name: b.name, city: b.city!.trim() })),
       ownBranchId: own?.id ?? null,
       locked: false,
@@ -3730,6 +3729,7 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
    * stay drafts so they are not put on sale by accident. One that cannot go out yet is listed with why, and the rest still go.
    */
   async publishSeries(seriesId: string, actor?: CrewActor) {
+    await this.assertSeriesInCity(seriesId, actor);
     const now = new Date();
     const drafts = await this.prisma.trip.findMany({
       where: { seriesId, tripStatus: 'DRAFT', departureTime: { gt: now, lt: this.draftWindow(now).end } },
@@ -3751,8 +3751,21 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
     return { published, failed };
   }
 
+  /**
+   * A weekly schedule is run by the city that owns its trips (2026-12-13): an employee held to their cities may not
+   * publish or stop another city's schedule. No actor (internal), an admin or cities.all: any schedule.
+   */
+  private async assertSeriesInCity(seriesId: string, actor?: { userId?: string }) {
+    if (!actor?.userId) return;
+    const cities = await servedCity(this.prisma, actor as { userId: string });
+    if (!cities) return;
+    const foreign = await this.prisma.trip.count({ where: { seriesId, NOT: cityTripWhere(cities) } });
+    if (foreign) throw new ForbiddenException('هذا الجدول يخص مدينة أخرى');
+  }
+
   /** No more weekly copies are drafted. Trips already made stay; with deleteDrafts, the unpublished ones still ahead go. */
-  async stopSeries(seriesId: string, deleteDrafts = false) {
+  async stopSeries(seriesId: string, deleteDrafts = false, actor?: CrewActor) {
+    await this.assertSeriesInCity(seriesId, actor);
     const stopped = await this.prisma.$transaction(async (tx) => {
       // Waits for a drafting run on this series to finish its current copy.
       await tx.$queryRaw`SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtext(${seriesId}))`;

@@ -19,6 +19,8 @@ import {
 import { IntegrationsService } from '../../common/services/integrations.service';
 import { PrismaService } from '../../common/services/prisma.service';
 import { WhatsAppError, WhatsAppService } from '../../common/services/whatsapp.service';
+import { ScopeUser, customerWhere, scopeFor } from '../../common/utils/permission-scope.util';
+import { staffWhere } from '../../common/utils/customer-scope.util';
 
 const LAST_CHECK_KEY = 'whatsappLastCheck';
 const DAY_MS = 24 * 60 * 60_000;
@@ -226,12 +228,17 @@ export class WhatsAppAdminService {
   }
 
   /** The send log. Phones are masked: finding a customer's number is the customers page's job, under its own permission. */
-  async log(query: { status?: MessageDeliveryStatus; event?: string; before?: string; limit?: number }) {
+  async log(query: { status?: MessageDeliveryStatus; event?: string; before?: string; limit?: number }, actor?: ScopeUser) {
+    // «فرعه / مدينته» (notifications.log): messages to customers with a booking at the employee's branch (their cities'
+    // with the key «مدينته»), or to staff of those branches; everything for an admin or cities.all.
+    const scope = actor ? scopeFor(actor, 'notifications.log') : null;
+    const reach: Prisma.MessageDeliveryWhereInput = scope && scope.kind !== 'ALL' ? { user: { OR: [{ role: 'PASSENGER', ...customerWhere(scope) }, staffWhere(scope)] } } : {};
     const limit = query.limit ?? DEFAULT_LOG_SIZE;
     const where: Prisma.MessageDeliveryWhereInput = {
       ...(query.status && { status: query.status }),
       ...(query.event && { event: query.event }),
       ...(query.before && { createdAt: { lt: new Date(query.before) } }),
+      ...reach,
     };
     const rows = await this.prisma.messageDelivery.findMany({
       where,

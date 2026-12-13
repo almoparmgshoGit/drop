@@ -6,6 +6,8 @@ import { PrismaService } from '../../common/services/prisma.service';
 import { RealtimeService } from '../../common/services/realtime.service';
 import { cleanFileName } from '../cash/cash.service';
 import { complaintReference, hotelBookingReference, HOUSED_STATUSES } from '../hotels/hotels.service';
+import { PermissionScope, ScopeUser, bookingWhere, scopeFor as permissionScopeFor, tripWhere } from '../../common/utils/permission-scope.util';
+import { customerReachWhere, staffWhere } from '../../common/utils/customer-scope.util';
 import { CreateCustomerComplaintDto, ListCustomerComplaintsQuery, ListHotelComplaintsQuery, TicketView } from './complaints.dto';
 
 const TX_OPTIONS = { maxWait: 10_000, timeout: 30_000 };
@@ -36,7 +38,7 @@ const MISSING_BOOKING: Partial<Record<CustomerComplaintCategory, string>> = {
 export const customerComplaintReference = (number: number) => `C-${number}`;
 
 /** The signed-in employee as the auth guard gives it. */
-export interface SupportStaff {
+export interface SupportStaff extends ScopeUser {
   userId: string;
   role: string;
   name?: string | null;
@@ -363,21 +365,51 @@ export class ComplaintsService {
 
   // ---------------------------------------------------------------- support staff
 
+  /** «فرعه / مدينته» (complaints.view / complaints.manage): the reach of the employee's complaint permissions. */
+  private branchScope(staff: ScopeUser | null | undefined): PermissionScope {
+    return staff ? permissionScopeFor(staff, ['complaints.view', 'complaints.manage']) : { kind: 'ALL' };
+  }
+
+  /**
+   * The tickets of the employee's branch (or their cities' branches when held «مدينته»; all for an admin or cities.all):
+   * on a booking in reach, or — on no booking — from a customer with a booking in reach or with no booking at all (a
+   * customer who never booked belongs to no branch, so any support desk may answer them). Supervisors are held to it too.
+   */
+  private reach(staff: ScopeUser | null | undefined): Prisma.CustomerComplaintWhereInput {
+    const scope = this.branchScope(staff);
+    if (scope.kind === 'ALL') return {};
+    return { OR: [{ booking: bookingWhere(scope) }, { bookingId: null, user: customerReachWhere(scope) }] };
+  }
+
+  /** Hotel complaints in reach: on a booking (or a traveller's booking) in reach, else on a hotel booking of a trip of the employee's cities. */
+  private hotelReach(staff: ScopeUser | null | undefined): Prisma.HotelComplaintWhereInput {
+    const scope: PermissionScope = staff ? permissionScopeFor(staff, ['complaints.view', 'complaints.manage', 'hotels.view']) : { kind: 'ALL' };
+    if (scope.kind === 'ALL') return {};
+    const bookings = bookingWhere(scope);
+    return {
+      OR: [
+        { booking: bookings },
+        { passenger: { booking: bookings } },
+        { bookingId: null, passengerId: null, hotelBooking: { trip: tripWhere(staff) } },
+      ],
+    };
+  }
+
   /**
    * A supervisor (complaints.assign) sees every ticket. Everyone else sees what waits for someone to take it and what
    * they hold or closed themselves, so each employee works their own queue.
    */
   private scopeFor(staff: SupportStaff): Prisma.CustomerComplaintWhereInput {
-    if (supervises(staff)) return {};
-    return { OR: [{ status: 'OPEN', assignedToId: null }, { assignedToId: staff.userId }, { resolvedById: staff.userId }] };
+    if (supervises(staff)) return this.reach(staff);
+    return { AND: [this.reach(staff), { OR: [{ status: 'OPEN', assignedToId: null }, { assignedToId: staff.userId }, { resolvedById: staff.userId }] }] };
   }
 
   private viewWhere(staff: SupportStaff, view: TicketView): Prisma.CustomerComplaintWhereInput {
     switch (view) {
       case 'new':
-        return { status: 'OPEN', assignedToId: null };
+        return { AND: [this.reach(staff), { status: 'OPEN', assignedToId: null }] };
       case 'mine':
-        return { status: 'OPEN', assignedToId: staff.userId };
+        return { AND: [this.reach(staff), { status: 'OPEN', assignedToId: staff.userId }] };
       case 'closed':
         return { AND: [{ status: 'RESOLVED' }, this.scopeFor(staff)] };
       default:
@@ -483,9 +515,12 @@ export class ComplaintsService {
   }
 
   /** Employees who may answer complaints, for the assignee filter and the transfer picker. */
-  async supportStaff() {
+  async supportStaff(actor?: ScopeUser | null) {
+    // Colleagues of the branches in reach (their cities' at «مدينته»; everyone for an admin or cities.all), and the owner.
+    const scope = this.branchScope(actor);
     const staff = await this.prisma.user.findMany({
       where: {
+        AND: [{ OR: [staffWhere(scope), { role: 'ADMIN' }] }],
         role: { not: 'PASSENGER' },
         blockedAt: null,
         NOT: { driverProfile: { is: { isActive: false } } },
@@ -502,7 +537,7 @@ export class ComplaintsService {
   }
 
   private async ticketFor(staff: SupportStaff, id: string) {
-    const ticket = await this.prisma.customerComplaint.findUnique({ where: { id }, select: ACTION_SELECT });
+    const ticket = await this.prisma.customerComplaint.findFirst({ where: { AND: [{ id }, this.reach(staff)] }, select: ACTION_SELECT });
     if (!ticket) throw new NotFoundException('الشكوى غير موجودة');
     return ticket;
   }
@@ -532,11 +567,11 @@ export class ComplaintsService {
   async claim(staff: SupportStaff, id: string) {
     await this.prisma.$transaction(async (tx) => {
       const { count } = await tx.customerComplaint.updateMany({
-        where: { id, status: 'OPEN', assignedToId: null },
+        where: { AND: [{ id, status: 'OPEN', assignedToId: null }, this.reach(staff)] },
         data: { assignedToId: staff.userId, assignedToName: staff.name ?? null, assignedAt: new Date(), lastActivityAt: new Date() },
       });
       if (count === 0) {
-        const ticket = await tx.customerComplaint.findUnique({ where: { id }, select: { status: true, assignedToId: true, assignedToName: true } });
+        const ticket = await tx.customerComplaint.findFirst({ where: { AND: [{ id }, this.reach(staff)] }, select: { status: true, assignedToId: true, assignedToName: true } });
         if (!ticket) throw new NotFoundException('الشكوى غير موجودة');
         if (ticket.assignedToId === staff.userId) return;
         if (ticket.status !== 'OPEN') throw new ConflictException('هذه الشكوى مغلقة');
@@ -554,7 +589,7 @@ export class ComplaintsService {
     this.assertHandles(staff, ticket);
     if (ticket.status !== 'OPEN') throw new ConflictException('أعد فتح الشكوى قبل إسنادها');
     if (assigneeId === ticket.assignedToId) throw new ConflictException(assigneeId ? 'التذكرة مسندة إلى هذا الموظف بالفعل' : 'التذكرة غير مسندة لأحد');
-    const assignee = assigneeId ? (await this.supportStaff()).find((user) => user.id === assigneeId) : null;
+    const assignee = assigneeId ? (await this.supportStaff(staff)).find((user) => user.id === assigneeId) : null;
     if (assigneeId && !assignee) throw new BadRequestException('هذا الموظف لا يملك صلاحية الرد على الشكاوى');
 
     await this.prisma.$transaction(async (tx) => {
@@ -710,12 +745,14 @@ export class ComplaintsService {
    * Hotel complaints keep their own table and their own reply and reopen endpoints under /hotels, which notify the traveler;
    * this only gathers every hotel's into one list, so nobody has to open each hotel to find what is waiting.
    */
-  async listHotelComplaints(query: ListHotelComplaintsQuery) {
+  async listHotelComplaints(query: ListHotelComplaintsQuery, actor?: ScopeUser) {
+    const reach = this.hotelReach(actor);
     const page = query.page ?? 1;
     const limit = query.limit ?? 20;
     const search = query.search?.trim();
     const number = search && /^hc-?\d+$/i.test(search) ? Number(search.replace(/\D/g, '')) : null;
     const where: Prisma.HotelComplaintWhereInput = {
+      AND: [reach],
       ...(query.status && { status: query.status }),
       ...(query.source && { source: query.source }),
       ...(search && {
@@ -742,7 +779,7 @@ export class ComplaintsService {
         },
       }),
       this.prisma.hotelComplaint.count({ where }),
-      this.prisma.hotelComplaint.count({ where: { status: 'OPEN' } }),
+      this.prisma.hotelComplaint.count({ where: { status: 'OPEN', ...reach } }),
     ]);
     return {
       items: items.map(({ number, hotelBooking, ...complaint }) => ({

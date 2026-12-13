@@ -2,6 +2,7 @@ import { NotFoundException } from '@nestjs/common';
 import { CashBox, Prisma } from '@prisma/client';
 import { ALL_CITIES, CityAccess, loadCityAccess } from '../../common/utils/city-scope.util';
 import { toHalalas, toSar } from '../bookings/bookings.service';
+import { isWide, scopeFor } from '../../common/utils/permission-scope.util';
 
 type Db = Prisma.TransactionClient;
 
@@ -16,6 +17,35 @@ export async function actorCityAccess(
   if (actor.cityIds === null) return ALL_CITIES;
   if (Array.isArray(actor.cityIds)) return { all: false, cityIds: actor.cityIds, branchIds: actor.cityBranchIds ?? [] };
   return loadCityAccess(db, actor.userId, actor.allPermissions ?? actor.permissions);
+}
+
+/**
+ * Where the city-box keys reach (2026-12-13): every branch of the employee's cities when one of keys is held «مدينته» (or
+ * every city for an admin / cities.all); otherwise only the cities they actually keep or manage (CityStaff) with all
+ * their branches, plus their own branch — never the other branches of their branch's city through an ordinary key.
+ */
+export async function boxCityAccess(
+  db: Db,
+  actor: { userId: string; permissions: string[]; allPermissions?: string[]; cityIds?: string[] | null; cityBranchIds?: string[] | null; role?: string | null; branchId?: string | null; cityPermissions?: string[] },
+  keys: readonly string[],
+): Promise<CityAccess> {
+  const limit = await actorCityAccess(db, actor);
+  if (limit.all || isWide(scopeFor(actor, keys))) return limit;
+  const [me, managed] = await Promise.all([
+    db.user.findUnique({ where: { id: actor.userId }, select: { branchId: true, branch: { select: { cityId: true } } } }),
+    db.cityStaff.findMany({ where: { userId: actor.userId }, select: { cityId: true } }),
+  ]);
+  const managedIds = [...new Set(managed.map((row) => row.cityId))];
+  const branches = managedIds.length ? await db.branch.findMany({ where: { cityId: { in: managedIds } }, select: { id: true } }) : [];
+  const cityIds = [...new Set([...managedIds, ...(me?.branch ? [me.branch.cityId] : [])])];
+  const branchIds = [...new Set([...branches.map((branch) => branch.id), ...(me?.branchId ? [me.branchId] : [])])];
+  return { all: false, cityIds, branchIds };
+}
+
+/** The cities an employee keeps or manages (CityStaff). */
+export async function managedCityIds(db: Db, userId: string): Promise<string[]> {
+  const rows = await db.cityStaff.findMany({ where: { userId }, select: { cityId: true } });
+  return [...new Set(rows.map((row) => row.cityId))];
 }
 
 /** «صندوق <branch>»: a branch's box, and the name the pages give its main drawer. */

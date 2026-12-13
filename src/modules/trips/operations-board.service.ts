@@ -25,6 +25,7 @@ const BOARD_TRIP_SELECT = {
   tripCode: true,
   title: true,
   origin: true,
+  ownerCityId: true,
   destination: true,
   departureTime: true,
   arrivalTime: true,

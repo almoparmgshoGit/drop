@@ -18,7 +18,7 @@ import { NATIONALITIES } from '../../common/profile-options';
 import { riyadhDaysRange } from '../../common/utils/time.util';
 import { PROFILE_ACCOUNT_SELECT, PROFILE_PASSENGER_SELECT, passengerProfiles } from '../../common/utils/passenger-profile.util';
 import { compareSeats } from '../../common/utils/seat-label.util';
-import { cityBookingsWhere, loadCityScope } from '../../common/utils/branch-city.util';
+import { PermissionScope, ScopeUser, bookingWhere, canReachTrip, completeScopeUser, loadScopeFor, scopeBranchIds, scopeFor, seesEveryCity, tripWhere } from '../../common/utils/permission-scope.util';
 import {
   AssignBookingRoomDto,
   AssignRoomDto,
@@ -45,6 +45,13 @@ const placeholderNumber = (seq: number) => `${ROOM_PLACEHOLDER} ${seq}`;
 
 /** What the hotel shows customers, its services and photos, which every staff view of a hotel carries for its edit form. */
 type StatementFilters = { month?: string; from?: string; to?: string; hotel?: string; city?: string; trip?: string; scope?: 'ended' | 'all' };
+
+/**
+ * What of the hotels' accounts an employee reaches (2026-12-13): the stays of trips their cities own, and the payments
+ * recorded by staff of the branches hotels.rates / hotels.accounts reach (their own, their cities' when held «مدينته»).
+ * null: everything (an admin, cities.all, internal callers).
+ */
+type HotelReach = { trips: Prisma.TripWhereInput; payments: Prisma.HotelPaymentWhereInput } | null;
 
 const HOTEL_PROFILE = { services: SERVICE_SELECT, images: GALLERY_SELECT } as const;
 
@@ -173,10 +180,15 @@ export class HotelsService {
 
   /** One hotel's whole picture: its bookings, each room's occupants, and complaints from either side. */
   async hotelDetail(actor: HotelActor, id: string) {
+    // Only the stays of the trips of the employee's cities, and in their rooms only the travellers of bookings in reach
+    // (their branch's, or their cities' at «مدينته»; 2026-12-13). Rooms keep their full occupancy for the counts and cost.
+    const trips = tripWhere(await completeScopeUser(this.prisma, actor));
+    const reach = await this.bookingReach(actor, ['hotels.view', 'hotels.book']);
     const hotel = await this.prisma.hotel.findUnique({
       where: { id },
       include: {
         bookings: {
+          where: { trip: trips },
           orderBy: { checkIn: 'desc' },
           include: {
             trip: { select: { id: true, tripCode: true, origin: true, destination: true } },
@@ -187,7 +199,9 @@ export class HotelsService {
                 number: true,
                 type: true,
                 capacity: true,
+                _count: { select: { occupants: true } },
                 occupants: {
+                  where: { booking: reach },
                   select: {
                     id: true,
                     fullName: true,
@@ -211,6 +225,7 @@ export class HotelsService {
           },
         },
         complaints: {
+          where: { OR: [{ hotelBookingId: null }, { hotelBooking: { trip: trips } }] },
           orderBy: { createdAt: 'desc' },
           include: { hotelBooking: { select: { number: true, trip: { select: { tripCode: true } } } } },
         },
@@ -226,7 +241,7 @@ export class HotelsService {
       hotel: { ...details, ...(canSeeRates && { nightlyRate, privateNightlyRate, earlyCheckInRate }), rating: (await hotelRatingSummaries(this.prisma, [hotel.id])).get(hotel.id) ?? NO_RATINGS },
       roomBlocks,
       bookings: bookings.map((b) => {
-        const occupied = b.rooms.filter((r) => r.occupants.length > 0).length;
+        const occupied = b.rooms.filter((r) => r._count.occupants > 0).length;
         return {
           id: b.id,
           reference: hotelBookingReference(b.number),
@@ -264,7 +279,7 @@ export class HotelsService {
             privateNightlyRate: b.privateNightlyRate === null ? null : money(b.privateNightlyRate),
             earlyCheckInRate: b.earlyCheckInRate === null ? null : money(b.earlyCheckInRate),
             rateUnit: b.rateUnit,
-            cost: bookingCost({ ...b, rooms: b.rooms.map((r) => ({ type: r.type, _count: { occupants: r.occupants.length } })) }),
+            cost: bookingCost({ ...b, rooms: b.rooms.map((r) => ({ type: r.type, _count: { occupants: r._count.occupants } })) }),
           }),
         };
       }),
@@ -278,10 +293,12 @@ export class HotelsService {
   }
 
   /** Anyone on a trip booked at this hotel, with or without a room now, newest trips first. */
-  async complaintTravelers(hotelId: string, query?: string) {
+  async complaintTravelers(actor: HotelActor, hotelId: string, query?: string) {
+    // The travellers of bookings in reach of hotels.book: their branch's, or their cities' at «مدينته» (2026-12-13).
+    const reach = await this.bookingReach(actor, ['hotels.book']);
     const passengers = await this.prisma.bookingPassenger.findMany({
       where: {
-        booking: { status: { in: COMPLAINT_BOOKING_STATUSES }, trip: { hotelBookings: { some: { hotelId } } } },
+        booking: { AND: [reach], status: { in: COMPLAINT_BOOKING_STATUSES }, trip: { hotelBookings: { some: { hotelId } } } },
         ...(query && {
           OR: [
             { fullName: { contains: query, mode: 'insensitive' as const } },
@@ -354,6 +371,7 @@ export class HotelsService {
     const hotel = await this.prisma.hotel.count({ where: { id: hotelId } });
     if (hotel === 0) throw new NotFoundException('الفندق غير موجود');
 
+    if (dto.passengerId) await this.assertPassengersInReach(actor, [dto.passengerId]);
     const traveler = dto.passengerId ? await this.travelerOfHotel(hotelId, dto.passengerId) : { travelerName: dto.travelerName || null, roomNumber: dto.roomNumber || null };
     const author = await this.prisma.user.findUnique({ where: { id: actor.userId }, select: { name: true } });
     return this.saveComplaint({ hotelId, source: dto.source, subject: dto.subject, details: dto.details, ...traveler, createdById: actor.userId, createdByName: author?.name ?? null });
@@ -552,22 +570,31 @@ export class HotelsService {
    * the current month when not given): each confirmed stay's room bill by room type, the trips' extras and fines posted
    * to the hotel, and what was prepaid to it. The balance follows the trip account: bills + extras − prepaid.
    */
-  async statement(id: string, query: { month?: string; from?: string; to?: string } = {}) {
-    return this.accountStatement({ ...query, hotel: id, scope: 'all' });
+  async statement(id: string, query: { month?: string; from?: string; to?: string } = {}, actor?: ScopeUser) {
+    return this.accountStatement({ ...query, hotel: id, scope: 'all' }, actor);
+  }
+
+  /** See HotelReach. */
+  async hotelReachOf(actor?: ScopeUser | null): Promise<HotelReach> {
+    if (!actor || seesEveryCity(actor)) return null;
+    const branchIds = scopeBranchIds(scopeFor(actor, ['hotels.rates', 'hotels.accounts'])) ?? [];
+    const staff = branchIds.length ? await this.prisma.user.findMany({ where: { branchId: { in: branchIds }, role: { not: 'PASSENGER' } }, select: { id: true } }) : [];
+    return { trips: tripWhere(actor), payments: { createdById: { in: staff.map((user) => user.id) } } };
   }
 
   /**
    * The hotels' statement (كشف حساب الفنادق). With one hotel chosen it also lists the payments recorded against each
    * month the period touches, and that month's own due, paid and remaining, which a new payment is checked against.
    */
-  async accountStatement(query: StatementFilters = {}) {
-    const statement = await this.buildStatement(query);
+  async accountStatement(query: StatementFilters = {}, actor?: ScopeUser) {
+    const reach = await this.hotelReachOf(actor);
+    const statement = await this.buildStatement(query, reach);
     if (!statement.hotel) return { ...statement, monthly: [], payments: [] };
     const hotelId = statement.hotel.id;
     const months = monthsBetween(statement.from.slice(0, 7), statement.to.slice(0, 7));
     const [dues, payments] = await Promise.all([
-      Promise.all(months.map((month) => this.hotelMonthDue(hotelId, month))),
-      this.prisma.hotelPayment.findMany({ where: { hotelId, month: { in: months } }, orderBy: [{ paidAt: 'asc' }, { createdAt: 'asc' }] }),
+      Promise.all(months.map((month) => this.hotelMonthDue(hotelId, month, reach))),
+      this.prisma.hotelPayment.findMany({ where: { hotelId, month: { in: months }, ...reach?.payments }, orderBy: [{ paidAt: 'asc' }, { createdAt: 'asc' }] }),
     ]);
     const monthly = months.map((month, index) => {
       const paid = payments.filter((p) => p.month === month && !p.voidedAt).reduce((sum, p) => sum + halalas(p.amount), 0);
@@ -587,8 +614,8 @@ export class HotelsService {
    * What a hotel is owed for a check-in month, in halalas: the ended stays' room bills and extras less what the trip
    * accounts prepaid. Recorded payments come off this.
    */
-  private async hotelMonthDue(hotelId: string, month: string) {
-    const { summary } = await this.buildStatement({ hotel: hotelId, month, scope: 'ended' });
+  private async hotelMonthDue(hotelId: string, month: string, reach: HotelReach = null) {
+    const { summary } = await this.buildStatement({ hotel: hotelId, month, scope: 'ended' }, reach);
     return Math.round(summary.balance * 100);
   }
 
@@ -622,8 +649,9 @@ export class HotelsService {
     }, TX_OPTIONS);
   }
 
-  async voidHotelPayment(id: string, reason: string) {
-    const { count } = await this.prisma.hotelPayment.updateMany({ where: { id, voidedAt: null }, data: { voidedAt: new Date(), voidReason: reason } });
+  async voidHotelPayment(id: string, reason: string, actor?: ScopeUser) {
+    const reach = await this.hotelReachOf(actor);
+    const { count } = await this.prisma.hotelPayment.updateMany({ where: { id, voidedAt: null, ...reach?.payments }, data: { voidedAt: new Date(), voidReason: reason } });
     if (count === 0) throw new ConflictException('السداد غير موجود أو ملغى مسبقًا');
     return { success: true };
   }
@@ -632,7 +660,7 @@ export class HotelsService {
    * The statement itself: the occupied rooms of each stay checking in between from and to, by default only once its
    * trip has ended (trip completed or check-out day reached), narrowed by hotel, city and trip.
    */
-  private async buildStatement(query: StatementFilters = {}) {
+  private async buildStatement(query: StatementFilters = {}, reach: HotelReach = null) {
     const hotelId = query.hotel?.trim() || undefined;
     const city = query.city?.trim() || undefined;
     const tripFilter = query.trip?.trim() || undefined;
@@ -658,7 +686,7 @@ export class HotelsService {
 
     const today = riyadhDate(new Date());
     const periodStays = await this.prisma.hotelBooking.findMany({
-      where: { checkIn: { gte: toDate(from), lte: toDate(to) }, ...(hotelId && { hotelId }), ...(city && { hotel: { city } }) },
+      where: { checkIn: { gte: toDate(from), lte: toDate(to) }, ...(hotelId && { hotelId }), ...(city && { hotel: { city } }), ...(reach && { trip: reach.trips }) },
       orderBy: [{ checkIn: 'asc' }, { number: 'asc' }],
       select: { id: true, tripId: true, checkOut: true, trip: { select: { tripCode: true, tripStatus: true } } },
     });
@@ -801,11 +829,13 @@ export class HotelsService {
     };
   }
 
-  async overview(month?: string, from?: string, to?: string) {
+  async overview(month?: string, from?: string, to?: string, actor?: ScopeUser) {
     const [year, monthNumber] = (month ?? riyadhDate(new Date()).slice(0, 7)).split('-').map(Number);
     const days = from && to ? riyadhDaysRange(from, to) : null;
     const trips = await this.prisma.trip.findMany({
       where: {
+        // Only the trips the employee's cities own (2026-12-13).
+        ...(actor && tripWhere(actor)),
         departureTime: days ?? {
           gte: new Date(Date.UTC(year, monthNumber - 1, 1) - RIYADH_OFFSET_MS),
           lt: new Date(Date.UTC(year, monthNumber, 1) - RIYADH_OFFSET_MS),
@@ -913,6 +943,12 @@ export class HotelsService {
   }
 
   async tripRooming(actor: HotelActor, tripId: string) {
+    // The trip must be one of the employee's cities'; its passengers listed are the bookings in reach of hotels.view /
+    // hotels.book (their branch's, or their cities' at «مدينته»; 2026-12-13). Rooms keep their full occupancy counts.
+    const owner = await this.prisma.trip.findUnique({ where: { id: tripId }, select: { ownerCityId: true } });
+    if (!owner) throw new NotFoundException('Trip not found');
+    if (!canReachTrip(await completeScopeUser(this.prisma, actor), owner)) throw new ForbiddenException('هذه الرحلة خارج نطاق مدينتك');
+    const reach = await this.bookingReach(actor, ['hotels.view', 'hotels.book']);
     const trip = await this.prisma.trip.findUnique({
       where: { id: tripId },
       select: {
@@ -934,7 +970,7 @@ export class HotelsService {
           },
         },
         bookings: {
-          where: { status: { in: HOUSED_STATUSES } },
+          where: { status: { in: HOUSED_STATUSES }, AND: [reach] },
           select: {
             id: true,
             bookingReference: true,
@@ -1053,6 +1089,7 @@ export class HotelsService {
   }
 
   async createBooking(actor: HotelActor, dto: CreateHotelBookingDto) {
+    await this.assertTripInReach(actor, dto.tripId);
     const checkIn = toDate(dto.checkIn);
     const checkOut = toDate(dto.checkOut);
     if (checkOut <= checkIn) throw new BadRequestException('تاريخ الخروج يجب أن يكون بعد تاريخ الدخول');
@@ -1094,6 +1131,7 @@ export class HotelsService {
    * holding guests must be free of blocks and of other trips' guests on the new nights.
    */
   async updateBooking(actor: HotelActor, id: string, dto: UpdateHotelBookingDto) {
+    await this.assertHotelBookingInReach(actor, id);
     const canSetRates = actor.permissions.includes('hotels.rates');
     if (!canSetRates && (dto.nightlyRate !== undefined || dto.privateNightlyRate !== undefined || dto.earlyCheckInRate !== undefined || dto.earlyCheckIn !== undefined || dto.extraCost !== undefined)) {
       throw new ForbiddenException('تعديل الأسعار يحتاج صلاحية أسعار الفنادق');
@@ -1155,7 +1193,8 @@ export class HotelsService {
    * Marks a stay's first night as an early check-in (or clears it) from the hotel statement. Unlike the other edits this works
    * after the trip ended, since the hotel's bill often comes then; it stops once the trip's accounts are closed.
    */
-  async setEarlyCheckIn(id: string, earlyCheckIn: boolean) {
+  async setEarlyCheckIn(id: string, earlyCheckIn: boolean, actor?: HotelActor) {
+    await this.assertHotelBookingInReach(actor, id);
     return this.prisma.$transaction(async (tx) => {
       const booking = await tx.hotelBooking.findUnique({ where: { id }, select: { status: true, tripId: true } });
       if (!booking) throw new NotFoundException('حجز الفندق غير موجود');
@@ -1390,6 +1429,8 @@ export class HotelsService {
   }
 
   async assignRoom(actor: HotelActor, hotelBookingId: string, dto: AssignRoomDto, ip?: string) {
+    await this.assertHotelBookingInReach(actor, hotelBookingId);
+    await this.assertPassengersInReach(actor, dto.passengerIds);
     await this.prisma.$transaction((tx) => this.assignInTx(tx, actor.userId, hotelBookingId, dto, ip), TX_OPTIONS);
     return { success: true };
   }
@@ -1416,6 +1457,8 @@ export class HotelsService {
     if (release.some((id) => everyone.includes(id))) throw new BadRequestException('أحد المسافرين في غرفة وبانتظار التسكين معًا في الخطة');
     if (everyone.length + release.length === 0) throw new BadRequestException('لا يوجد تغيير في التسكين');
     if (everyone.length > MAX_PLANNED_PASSENGERS) throw new BadRequestException(`الحد الأقصى ${MAX_PLANNED_PASSENGERS} مسافرًا في المرة الواحدة`);
+    await this.assertHotelBookingInReach(actor, hotelBookingId);
+    await this.assertPassengersInReach(actor, [...everyone, ...release]);
 
     await this.prisma.$transaction(async (tx) => {
       const stay = await tx.hotelBooking.findUnique({ where: { id: hotelBookingId }, include: { trip: { select: { bookingType: true, tripStatus: true } } } });
@@ -1470,6 +1513,7 @@ export class HotelsService {
     if (repeated) throw new BadRequestException(`الرقم ${repeated} مكتوب لغرفتين، ولا يتكرر رقم في نفس الفندق والليلة`);
     const looksLikePlaceholder = numbers.find((number) => number.startsWith(ROOM_PLACEHOLDER));
     if (looksLikePlaceholder) throw new BadRequestException(`اكتب رقم الغرفة كما أعطاه الفندق، لا «${looksLikePlaceholder}»`);
+    await this.assertHotelBookingInReach(actor, hotelBookingId);
 
     const changed = await this.prisma.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT "id" FROM "HotelBooking" WHERE "id" = ${hotelBookingId} FOR UPDATE`;
@@ -1569,6 +1613,7 @@ export class HotelsService {
 
   /** Housing staff fill in what the booking left blank, so the passenger can be filtered and placed with the right people. */
   async updateRoomingProfile(actor: HotelActor, passengerId: string, dto: UpdateRoomingProfileDto, ip?: string) {
+    await this.assertPassengersInReach(actor, [passengerId]);
     const nationality = dto.nationality === undefined ? undefined : dto.nationality?.trim() || null;
     if (nationality && !NATIONALITIES.includes(nationality)) throw new BadRequestException('اختر الجنسية من القائمة');
     if (dto.gender === undefined && nationality === undefined) throw new BadRequestException('لا يوجد تغيير للحفظ');
@@ -1656,17 +1701,54 @@ export class HotelsService {
   }
 
   /**
+   * The bookings an employee reaches by `keys`: their branch's, or their cities' (branches and app sales) at «مدينته», plus a
+   * marketer's own (no branch, served by every branch); every booking for an admin or cities.all; none without a branch.
+   */
+  private async bookingReach(actor: HotelActor, keys: readonly string[]): Promise<Prisma.BookingWhereInput> {
+    const scope: PermissionScope = await loadScopeFor(this.prisma, actor, keys);
+    if (scope.kind === 'ALL') return {};
+    if (scope.kind === 'BRANCH' && !scope.branchId) return { id: { in: [] } };
+    return { OR: [bookingWhere(scope), { branchId: null, marketerId: { not: null } }] };
+  }
+
+  /** Housing writes work on the trips of the employee's cities only (Trip.ownerCityId; 2026-12-13). */
+  private async assertTripInReach(actor: HotelActor | null | undefined, tripId: string) {
+    if (!actor) return;
+    const trip = await this.prisma.trip.findUnique({ where: { id: tripId }, select: { ownerCityId: true } });
+    if (!trip) throw new NotFoundException('Trip not found');
+    if (!canReachTrip(await completeScopeUser(this.prisma, actor), trip)) throw new ForbiddenException('هذه الرحلة خارج نطاق مدينتك');
+  }
+
+  private async assertHotelBookingInReach(actor: HotelActor | null | undefined, hotelBookingId: string) {
+    if (!actor) return;
+    const stay = await this.prisma.hotelBooking.findUnique({ where: { id: hotelBookingId }, select: { tripId: true } });
+    if (!stay) throw new NotFoundException('حجز الفندق غير موجود');
+    await this.assertTripInReach(actor, stay.tripId);
+  }
+
+  /**
+   * Travellers placed, moved or edited must belong to bookings in reach of hotels.book / hotels.view (the employee's
+   * branch's, their cities' at «مدينته», a marketer's own), as the rooming list shows them.
+   */
+  private async assertPassengersInReach(actor: HotelActor | null | undefined, passengerIds: readonly string[]) {
+    const ids = [...new Set(passengerIds)];
+    if (!actor || ids.length === 0) return;
+    const reach = await this.bookingReach(actor, ['hotels.book', 'hotels.view']);
+    if (Object.keys(reach).length === 0) return;
+    const found = await this.prisma.bookingPassenger.count({ where: { id: { in: ids }, booking: reach } });
+    if (found !== ids.length) throw new ForbiddenException('أحد المسافرين من حجز خارج نطاق فرعك');
+  }
+
+  /**
    * Customer bookings that bought a stay (نقل + سكن) on a trip still open, with travellers not yet in a room: the cashier's
    * «تنتظر غرفة» list, across trips. Each is housed with assignBookingRoom.
    */
   async waitingRooms(actor: { userId: string; permissions: string[] }) {
-    // As in the bookings list: without bookings.all_branches an employee sees their branch's bookings (and their branch city's trips).
-    let scope: Prisma.BookingWhereInput = {};
-    if (!actor.permissions.includes('bookings.all_branches')) {
-      const mine = await loadCityScope(this.prisma, actor.userId);
-      if (!mine.branchId) return [];
-      scope = { AND: [{ OR: [{ branchId: mine.branchId }, ...cityBookingsWhere(mine)] }] };
-    }
+    // As in the bookings list (permission-scope.util): their branch's bookings, or their cities' when hotels.book /
+    // hotels.view is «مدينته»; every booking for an admin or cities.all.
+    const reach = await loadScopeFor(this.prisma, actor, ['hotels.book', 'hotels.view']);
+    if (reach.kind === 'BRANCH' && !reach.branchId) return [];
+    const scope: Prisma.BookingWhereInput = reach.kind === 'ALL' ? {} : { AND: [bookingWhere(reach)] };
     const rows = await this.prisma.booking.findMany({
       where: {
         ...scope,
@@ -1711,6 +1793,10 @@ export class HotelsService {
 
   /** Booking-table shortcut: works out the trip and passengers, and opens the hotel booking if needed. */
   async assignBookingRoom(actor: HotelActor, dto: AssignBookingRoomDto, ip?: string) {
+    const reach = await this.bookingReach(actor, ['hotels.book', 'hotels.view']);
+    if (Object.keys(reach).length > 0 && !(await this.prisma.booking.count({ where: { AND: [{ id: dto.bookingId }, reach] } }))) {
+      throw new ForbiddenException('هذا الحجز خارج نطاق فرعك');
+    }
     await this.prisma.$transaction(async (tx) => {
       const booking = await tx.booking.findUnique({
         where: { id: dto.bookingId },
@@ -1760,6 +1846,7 @@ export class HotelsService {
   }
 
   async unassign(actor: HotelActor, passengerId: string, ip?: string) {
+    await this.assertPassengersInReach(actor, [passengerId]);
     await this.prisma.$transaction(async (tx) => {
       const found = await tx.bookingPassenger.findUnique({ where: { id: passengerId }, select: { bookingId: true } });
       if (!found) throw new NotFoundException('المسافر غير موجود');
@@ -1797,6 +1884,7 @@ export class HotelsService {
   }
 
   async cancelBooking(actor: HotelActor, id: string, reason: string, ip?: string) {
+    await this.assertHotelBookingInReach(actor, id);
     await this.prisma.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT "id" FROM "HotelBooking" WHERE "id" = ${id} FOR UPDATE`;
       const hotelBooking = await tx.hotelBooking.findUnique({

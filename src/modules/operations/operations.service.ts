@@ -63,6 +63,8 @@ const minutesLabel = (minutes: number) => (minutes < 60 ? `${minutes} دقيقة
 const TRIP_SELECT = {
   ...TRIP_STATUS_SELECT,
   origin: true,
+  // The trip's owning city: an employee reaches the trips of their cities (permission-scope.util tripWhere).
+  ownerCityId: true,
   destination: true,
   estimatedArrivalAt: true,
   reverseOfTripId: true,
@@ -891,10 +893,11 @@ export class OperationsService {
       const group = [...groups.values()].find((entry) => entry.holderId === row.holderId);
       if (group) group.balance = Number(row._sum.amount ?? 0);
     }
-    // Holders with cash still in hand from earlier days appear too, so nothing is forgotten.
+    // Holders with cash still in hand from earlier days appear too, so nothing is forgotten — from their cities' trips only.
+    const earlierTrips = await this.reachableTripIds(actor, { method: 'CASH', handedAt: null, ...(holderIds.length ? { holderId: { notIn: holderIds } } : {}) });
     const others = await this.prisma.crewCollection.groupBy({
       by: ['holderId', 'holderName'],
-      where: { method: 'CASH', handedAt: null, ...(holderIds.length ? { holderId: { notIn: holderIds } } : {}) },
+      where: { method: 'CASH', handedAt: null, ...(holderIds.length ? { holderId: { notIn: holderIds } } : {}), ...(earlierTrips && { tripId: { in: earlierTrips } }) },
       _sum: { amount: true },
     });
     for (const row of others) {
@@ -916,8 +919,10 @@ export class OperationsService {
   }
 
   /** The holder's cash collections waiting to be handed in, for the handover dialog. */
-  async pendingCustody(holderId: string) {
-    const rows = await this.prisma.crewCollection.findMany({ where: { holderId, method: 'CASH', handedAt: null }, orderBy: { createdAt: 'asc' } });
+  async pendingCustody(holderId: string, actor?: OpsActor) {
+    // Only what was collected on the caller's cities' trips (2026-12-13).
+    const reach = actor ? await this.reachableTripIds(actor, { holderId, method: 'CASH', handedAt: null }) : null;
+    const rows = await this.prisma.crewCollection.findMany({ where: { holderId, method: 'CASH', handedAt: null, ...(reach && { tripId: { in: reach } }) }, orderBy: { createdAt: 'asc' } });
     const trips = await this.prisma.trip.findMany({ where: { id: { in: [...new Set(rows.map((row) => row.tripId))] } }, select: { id: true, tripCode: true } });
     const codes = new Map(trips.map((trip) => [trip.id, trip.tripCode]));
     return {
@@ -937,12 +942,14 @@ export class OperationsService {
     const cashActor = { ...actor, name };
     const own = await this.prisma.cashSession.findFirst({ where: { holderId: actor.userId, kind: 'CASHIER', status: 'OPEN' }, select: { branchId: true } });
     if (!own) throw new ConflictException('يستلم العهدة كاشير صندوقه مفتوح: افتح صندوقك من صفحة الصندوق أولًا');
+    // Only the cash collected on the caller's cities' trips is received (2026-12-13).
+    const reach = await this.reachableTripIds(actor, { holderId, method: 'CASH', handedAt: null });
     const result = await this.prisma.$transaction(
       async (tx) => {
         const drawer = await this.cash.openDrawer(tx, own.branchId, cashActor);
         const pending = await tx.$queryRaw<{ id: string }[]>`SELECT "id" FROM "CrewCollection" WHERE "holderId" = ${holderId} AND "method" = 'CASH' AND "handedAt" IS NULL FOR UPDATE`;
-        if (pending.length === 0) throw new ConflictException('لا توجد عهدة نقدية لدى هذا الموظف');
-        const rows = await tx.crewCollection.findMany({ where: { id: { in: pending.map((row) => row.id) } } });
+        const rows = await tx.crewCollection.findMany({ where: { id: { in: pending.map((row) => row.id) }, ...(reach && { tripId: { in: reach } }) } });
+        if (rows.length === 0) throw new ConflictException('لا توجد عهدة نقدية لدى هذا الموظف');
         for (const row of rows) await this.cash.addMovement(tx, cashActor, drawer.id, 'BOOKING_RECEIPT', Number(row.amount), { bookingId: row.bookingId });
         const now = new Date();
         await tx.crewCollection.updateMany({ where: { id: { in: rows.map((row) => row.id) } }, data: { handedAt: now, handedById: actor.userId, handedByName: name, handedSessionId: drawer.id } });
@@ -963,7 +970,20 @@ export class OperationsService {
     return null;
   }
 
-  private async assertTripInScope(actor: OpsActor, trip: Pick<OpsTripRow, 'origin' | 'destination'>) {
+  /**
+   * The trips (ids) of the crew collections matching where that the caller reaches: those owned by their cities. null: every
+   * trip (an admin, cities.all).
+   */
+  private async reachableTripIds(actor: OpsActor, where: Prisma.CrewCollectionWhereInput): Promise<string[] | null> {
+    const city = await servedCity(this.prisma, actor);
+    if (!city) return null;
+    const used = await this.prisma.crewCollection.findMany({ where, distinct: ['tripId'], select: { tripId: true } });
+    if (!used.length) return [];
+    const trips = await this.prisma.trip.findMany({ where: { id: { in: used.map((row) => row.tripId) }, ...cityTripWhere(city) }, select: { id: true } });
+    return trips.map((trip) => trip.id);
+  }
+
+  private async assertTripInScope(actor: OpsActor, trip: Pick<OpsTripRow, 'origin' | 'destination' | 'ownerCityId'>) {
     const city = await servedCity(this.prisma, actor);
     if (city && !tripInCity(trip, city)) throw new ForbiddenException('هذه الرحلة خارج نطاق مدينتك');
   }
@@ -1239,13 +1259,14 @@ export class OperationsService {
 
   async incidents(actor: OpsActor, date?: string) {
     const now = new Date();
-    const { trips } = await this.dayTrips(actor, date);
+    const [{ trips }, city] = await Promise.all([this.dayTrips(actor, date), servedCity(this.prisma, actor)]);
     const byId = new Map(trips.map((trip) => [trip.id, trip]));
     const ids = trips.map((trip) => trip.id);
     const [reports, complaints, alerts] = await Promise.all([
       this.prisma.tripReport.findMany({
         // The day's trips, and any report still open (an SOS never waits for a date filter).
-        where: { OR: [{ tripId: { in: ids } }, { status: { not: 'RESOLVED' } }] },
+        // Open reports only on the caller's cities' trips (2026-12-13).
+        where: { OR: [{ tripId: { in: ids } }, { status: { not: 'RESOLVED' }, ...(city && { trip: cityTripWhere(city) }) }] },
         orderBy: { createdAt: 'desc' },
         take: 200,
         select: {

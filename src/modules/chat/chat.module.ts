@@ -11,6 +11,8 @@ import { PrismaService } from '../../common/services/prisma.service';
 import { RealtimeService } from '../../common/services/realtime.service';
 import { paymentFigures } from '../../common/utils/payment.util';
 import { boardingOfBookings } from '../../common/utils/ticket-boarding.util';
+import { PermissionScope, ScopeUser, bookingWhere, scopeFor } from '../../common/utils/permission-scope.util';
+import { customerReachWhere, staffWhere } from '../../common/utils/customer-scope.util';
 
 const PAGE_SIZE = 50;
 const PREVIEW_LENGTH = 120;
@@ -104,7 +106,7 @@ class PresenceDto {
   @IsIn(['ios', 'android']) platform: string;
 }
 
-interface Staff {
+interface Staff extends ScopeUser {
   userId: string;
   name?: string | null;
 }
@@ -297,7 +299,32 @@ export class ChatService {
 
   // ---- The staff's side ----
 
+  /** «فرعه / مدينته» (chat.view / chat.reply): the reach of the employee's chat permissions. */
+  private scope(staff: ScopeUser): PermissionScope {
+    return scopeFor(staff, ['chat.view', 'chat.reply']);
+  }
+
+  /**
+   * Customers whose chats the employee reaches: those with a booking at their branch (their cities' branches when held
+   * «مدينته»), and those with no booking at all (they belong to no branch yet). Everyone for an admin or cities.all.
+   */
+  private customerReach(staff: ScopeUser): Prisma.UserWhereInput {
+    return customerReachWhere(this.scope(staff));
+  }
+
+  /** The threads in reach: the customer is in reach, or the thread is assigned to the employee themself. */
+  private reach(staff: Staff): Prisma.ConversationWhereInput {
+    if (this.scope(staff).kind === 'ALL') return {};
+    return { OR: [{ customer: this.customerReach(staff) }, { assignedToId: staff.userId }] };
+  }
+
+  /** Refuses a thread out of reach (as not found). */
+  private async assertReach(staff: Staff, id: string) {
+    if (!(await this.prisma.conversation.count({ where: { AND: [{ id }, this.reach(staff)] } }))) throw new NotFoundException('المحادثة غير موجودة');
+  }
+
   async conversations(staff: Staff, query: ConversationsQuery) {
+    const reach = this.reach(staff);
     const search = query.search?.trim();
     // Phones are stored as +966 5..., so a local 05... has to lose its leading zero to match.
     const phone = search && /^0\d+$/.test(search) ? search.slice(1) : search;
@@ -320,7 +347,7 @@ export class ChatService {
     };
     const [items, all, unread, mine, closed, online] = await Promise.all([
       this.prisma.conversation.findMany({
-        where: { ...FILTERS[query.filter ?? 'all'], ...matching },
+        where: { AND: [FILTERS[query.filter ?? 'all'], matching, reach] },
         orderBy: { lastMessageAt: 'desc' },
         take: query.limit ?? 50,
         select: {
@@ -335,11 +362,11 @@ export class ChatService {
           customer: { select: { id: true, name: true, phone: true, messageLanguage: true, nationality: true, blockedAt: true, appPresence: { select: { lastSeenAt: true } } } },
         },
       }),
-      this.prisma.conversation.count({ where: FILTERS.all }),
-      this.prisma.conversation.count({ where: FILTERS.unread }),
-      this.prisma.conversation.count({ where: FILTERS.mine }),
-      this.prisma.conversation.count({ where: FILTERS.closed }),
-      this.prisma.appPresence.count({ where: { lastSeenAt: { gte: this.onlineSince() } } }),
+      this.prisma.conversation.count({ where: { AND: [FILTERS.all, reach] } }),
+      this.prisma.conversation.count({ where: { AND: [FILTERS.unread, reach] } }),
+      this.prisma.conversation.count({ where: { AND: [FILTERS.mine, reach] } }),
+      this.prisma.conversation.count({ where: { AND: [FILTERS.closed, reach] } }),
+      this.prisma.appPresence.count({ where: { lastSeenAt: { gte: this.onlineSince() }, user: this.customerReach(staff) } }),
     ]);
     const since = this.onlineSince();
     return {
@@ -352,13 +379,13 @@ export class ChatService {
   }
 
   /** Small enough for the sidebar to ask for often. */
-  async unreadCount() {
-    return { unread: await this.prisma.conversation.count({ where: { status: 'OPEN', staffUnread: { gt: 0 } } }) };
+  async unreadCount(staff: Staff) {
+    return { unread: await this.prisma.conversation.count({ where: { AND: [{ status: 'OPEN', staffUnread: { gt: 0 } }, this.reach(staff)] } }) };
   }
 
-  async conversation(id: string, query: MineQuery) {
-    const conversation = await this.prisma.conversation.findUnique({
-      where: { id },
+  async conversation(staff: Staff, id: string, query: MineQuery) {
+    const conversation = await this.prisma.conversation.findFirst({
+      where: { AND: [{ id }, this.reach(staff)] },
       select: {
         id: true,
         status: true,
@@ -372,12 +399,13 @@ export class ChatService {
     const [page, customer] = await Promise.all([
       this.messagesOf(id, query, STAFF_MESSAGE_SELECT),
       // Polls only want new messages, so the customer's card is read once when the thread opens.
-      query.after ? null : this.customerCard(conversation.customerId),
+      query.after ? null : this.customerCard(conversation.customerId, staff),
     ]);
     return { ...conversation, ...page, customer };
   }
 
-  async customerCard(customerId: string) {
+  async customerCard(customerId: string, staff?: Staff) {
+    const bookingReach = staff && this.scope(staff).kind !== 'ALL' ? bookingWhere(this.scope(staff)) : {};
     const customer = await this.prisma.user.findUnique({
       where: { id: customerId },
       select: {
@@ -391,12 +419,12 @@ export class ChatService {
         blockedAt: true,
         createdAt: true,
         appPresence: { select: { screen: true, tripId: true, bookingId: true, lastSeenAt: true, sessionStartedAt: true } },
-        _count: { select: { bookings: true } },
+        _count: { select: { bookings: { where: bookingReach } } },
       },
     });
     if (!customer) throw new NotFoundException('العميل غير موجود');
     const bookings = await this.prisma.booking.findMany({
-      where: { userId: customerId },
+      where: { userId: customerId, ...bookingReach },
       orderBy: { createdAt: 'desc' },
       take: 5,
       select: {
@@ -420,8 +448,8 @@ export class ChatService {
   }
 
   async sendAsStaff(staff: Staff, id: string, dto: StaffMessageDto) {
-    const conversation = await this.prisma.conversation.findUnique({
-      where: { id },
+    const conversation = await this.prisma.conversation.findFirst({
+      where: { AND: [{ id }, this.reach(staff)] },
       select: { id: true, assignedToId: true, customerId: true, customer: { select: { blockedAt: true } } },
     });
     if (!conversation) throw new NotFoundException('المحادثة غير موجودة');
@@ -492,7 +520,8 @@ export class ChatService {
     return coupons.filter((coupon) => coupon.maxUses === null || coupon.usedCount < coupon.maxUses);
   }
 
-  async markRead(id: string) {
+  async markRead(staff: Staff, id: string) {
+    await this.assertReach(staff, id);
     const updated = await this.prisma.conversation.updateMany({ where: { id }, data: { staffUnread: 0 } });
     if (updated.count === 0) throw new NotFoundException('المحادثة غير موجودة');
     this.realtime.chatUpdated(id);
@@ -500,7 +529,7 @@ export class ChatService {
   }
 
   async update(staff: Staff, id: string, dto: UpdateConversationDto) {
-    const exists = await this.prisma.conversation.count({ where: { id } });
+    const exists = await this.prisma.conversation.count({ where: { AND: [{ id }, this.reach(staff)] } });
     if (exists === 0) throw new NotFoundException('المحادثة غير موجودة');
     const updated = await this.prisma.conversation.update({
       where: { id },
@@ -516,13 +545,14 @@ export class ChatService {
   }
 
   /** Employees who may answer customers, for the assignee filter and the transfer picker. */
-  async chatStaff() {
+  async chatStaff(asker?: Staff) {
     const staff = await this.prisma.user.findMany({
       where: {
         role: { not: 'PASSENGER' },
         blockedAt: null,
         NOT: { driverProfile: { is: { isActive: false } } },
         ...holdsPermissionWhere(['chat.reply']),
+        ...(asker && staffWhere(this.scope(asker))),
       },
       orderBy: { name: 'asc' },
       select: { id: true, name: true, phone: true, role: true, extraPermissions: true, revokedPermissions: true, rank: { select: { name: true, permissions: true, canSupervise: true, canDrive: true, job: { select: { permissions: true } } } }, extraRanks: EXTRA_RANKS_SELECT },
@@ -535,7 +565,8 @@ export class ChatService {
   async assign(staff: Staff, id: string, dto: AssignConversationDto) {
     const conversation = await this.prisma.conversation.findUnique({ where: { id }, select: { assignedToId: true, customer: { select: { name: true, phone: true } } } });
     if (!conversation) throw new NotFoundException('المحادثة غير موجودة');
-    const assignee = (await this.chatStaff()).find((user) => user.id === dto.assigneeId);
+    await this.assertReach(staff, id);
+    const assignee = (await this.chatStaff(staff)).find((user) => user.id === dto.assigneeId);
     if (!assignee) throw new BadRequestException('هذا الموظف لا يملك صلاحية الرد على العملاء');
     if (conversation.assignedToId === assignee.id) throw new ConflictException('المحادثة مسندة إلى هذا الموظف بالفعل');
     const updated = await this.prisma.conversation.update({
@@ -556,9 +587,10 @@ export class ChatService {
     return updated;
   }
 
-  async start(dto: StartConversationDto) {
+  async start(staff: Staff, dto: StartConversationDto) {
     const customer = await this.prisma.user.findUnique({ where: { id: dto.customerId }, select: { role: true } });
     if (!customer || customer.role !== 'PASSENGER') throw new NotFoundException('العميل غير موجود');
+    if (!(await this.prisma.user.count({ where: { id: dto.customerId, ...this.customerReach(staff) } }))) throw new ForbiddenException('هذا العميل خارج نطاق فرعك');
     return this.prisma.conversation.upsert({
       where: { customerId: dto.customerId },
       create: { customerId: dto.customerId },
@@ -659,12 +691,13 @@ export class ChatService {
     return trip ? `${label} — ${trip.tripCode}: ${trip.origin} ← ${trip.destination}` : label;
   }
 
-  async live() {
+  async live(staff: Staff) {
+    const people = this.customerReach(staff);
     const since = this.onlineSince();
     const abandonSince = new Date(Date.now() - ABANDON_WINDOW_MS);
     const [rows, online, browsing, inPayment, leftPayment] = await Promise.all([
       this.prisma.appPresence.findMany({
-        where: { lastSeenAt: { gte: since } },
+        where: { lastSeenAt: { gte: since }, user: people },
         orderBy: [{ sessionStartedAt: 'asc' }],
         take: 200,
         select: {
@@ -676,11 +709,11 @@ export class ChatService {
           user: { select: { id: true, name: true, phone: true, nationality: true, messageLanguage: true, conversation: { select: { id: true, staffUnread: true } } } },
         },
       }),
-      this.prisma.appPresence.count({ where: { lastSeenAt: { gte: since } } }),
-      this.prisma.appPresence.count({ where: { lastSeenAt: { gte: since }, screen: { in: BROWSING_SCREENS } } }),
-      this.prisma.appPresence.count({ where: { lastSeenAt: { gte: since }, screen: PAYMENT_ROUTE } }),
+      this.prisma.appPresence.count({ where: { lastSeenAt: { gte: since }, user: people } }),
+      this.prisma.appPresence.count({ where: { lastSeenAt: { gte: since }, screen: { in: BROWSING_SCREENS }, user: people } }),
+      this.prisma.appPresence.count({ where: { lastSeenAt: { gte: since }, screen: PAYMENT_ROUTE, user: people } }),
       this.prisma.appPresence.findMany({
-        where: { paymentSeenAt: { gte: abandonSince }, NOT: { screen: PAYMENT_ROUTE, lastSeenAt: { gte: since } } },
+        where: { paymentSeenAt: { gte: abandonSince }, NOT: { screen: PAYMENT_ROUTE, lastSeenAt: { gte: since } }, user: people },
         select: { userId: true, paymentSeenAt: true },
       }),
     ]);
@@ -764,8 +797,8 @@ class ChatController {
   @Get('unread')
   @RequirePermission('chat.view')
   @ApiOperation({ summary: 'How many open threads wait for an answer' })
-  unread() {
-    return this.chat.unreadCount();
+  unread(@Req() req) {
+    return this.chat.unreadCount(req.user);
   }
 
   @Get('coupons')
@@ -778,29 +811,29 @@ class ChatController {
   @Get('staff')
   @RequirePermission('chat.view')
   @ApiOperation({ summary: 'Employees who can answer customers, for filtering and transferring threads' })
-  staff() {
-    return this.chat.chatStaff();
+  staff(@Req() req) {
+    return this.chat.chatStaff(req.user);
   }
 
   @Get('live')
   @RequirePermission('chat.view')
   @ApiOperation({ summary: 'Signed-in customers with the app open right now' })
-  live() {
-    return this.chat.live();
+  live(@Req() req) {
+    return this.chat.live(req.user);
   }
 
   @Post('conversations/start')
   @RequirePermission('chat.reply')
   @ApiOperation({ summary: "Open a customer's thread, creating it when they have none" })
-  start(@Body() dto: StartConversationDto) {
-    return this.chat.start(dto);
+  start(@Req() req, @Body() dto: StartConversationDto) {
+    return this.chat.start(req.user, dto);
   }
 
   @Get('conversations/:id')
   @RequirePermission('chat.view')
   @ApiOperation({ summary: "One thread's messages and the customer's details" })
-  conversation(@Param('id') id: string, @Query() query: MineQuery) {
-    return this.chat.conversation(id, query);
+  conversation(@Req() req, @Param('id') id: string, @Query() query: MineQuery) {
+    return this.chat.conversation(req.user, id, query);
   }
 
   @Post('conversations/:id/messages')
@@ -815,8 +848,8 @@ class ChatController {
   @SkipAudit()
   @RequirePermission('chat.view')
   @ApiOperation({ summary: 'An employee opened the thread' })
-  markRead(@Param('id') id: string) {
-    return this.chat.markRead(id);
+  markRead(@Req() req, @Param('id') id: string) {
+    return this.chat.markRead(req.user, id);
   }
 
   @Post('conversations/:id/assign')

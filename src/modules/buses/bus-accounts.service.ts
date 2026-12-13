@@ -7,6 +7,14 @@ import { toHalalas, toSar } from '../bookings/bookings.service';
 import { fillContractRent, outboundShare, returnShare, routeKey, syncTripRent } from '../../common/utils/contract-rent.util';
 import { CreateBusOfficeDto, CreateOfficePaymentDto, UpdateBusOfficeDto, UpdateTripCostDto } from './buses.dto';
 import { TripAccountsService } from '../invoices/trip-accounts.service';
+import { ScopeUser, scopeBranchIds, scopeFor, seesEveryCity, tripWhere } from '../../common/utils/permission-scope.util';
+
+/**
+ * What of an office's account an employee reaches (2026-12-13): the trips their cities own and the payments recorded by
+ * staff of the branches buses.rates / buses.accounts reach (their own, their cities' when held «مدينته»). The opening
+ * balance is company-wide and only counted for whoever sees everything. null: everything (an admin, cities.all, internal).
+ */
+type OfficeReach = { trips: Prisma.TripWhereInput; payments: Prisma.BusOfficePaymentWhereInput } | null;
 
 const TX_OPTIONS = { maxWait: 10_000, timeout: 30_000 };
 
@@ -49,9 +57,10 @@ const OFFICE_DEDUCTIONS = {
   select: { amount: true, notes: true, supplierName: true, category: { select: { name: true } } },
 };
 
-const fetchTrips = async (db: Prisma.TransactionClient, officeId: string, departureTime?: { gte: Date; lt: Date }) => {
+const fetchTrips = async (db: Prisma.TransactionClient, officeId: string, departureTime?: { gte: Date; lt: Date }, scope: Prisma.TripWhereInput = {}) => {
   const trips = await db.trip.findMany({
     where: {
+      ...scope,
       bus: { officeId },
       ...(departureTime && { departureTime }),
       ...finishedTrip(),
@@ -148,7 +157,16 @@ export class BusAccountsService {
    * against a month, so a period lists the payments of every month it touches, and `monthly` gives each of those
    * months' own due, paid and remaining, which is what a new payment is checked against.
    */
-  async statement(id: string, query: { month?: string; from?: string; to?: string } = {}) {
+  /** See OfficeReach. */
+  async reachOf(actor?: ScopeUser | null): Promise<OfficeReach> {
+    if (!actor || seesEveryCity(actor)) return null;
+    const branchIds = scopeBranchIds(scopeFor(actor, ['buses.rates', 'buses.accounts'])) ?? [];
+    const staff = branchIds.length ? await this.prisma.user.findMany({ where: { branchId: { in: branchIds }, role: { not: 'PASSENGER' } }, select: { id: true } }) : [];
+    return { trips: tripWhere(actor), payments: { createdById: { in: staff.map((user) => user.id) } } };
+  }
+
+  async statement(id: string, query: { month?: string; from?: string; to?: string } = {}, actor?: ScopeUser) {
+    const reach = await this.reachOf(actor);
     const office = await this.prisma.busOffice.findUnique({ where: { id }, include: { rates: { orderBy: { origin: 'asc' } } } });
     if (!office) throw new NotFoundException('مكتب الباصات غير موجود');
     // A trip whose bus was assigned before its route had a price shows its rent here without anyone retyping it.
@@ -171,10 +189,10 @@ export class BusAccountsService {
     const months = monthsBetween(from.slice(0, 7), to.slice(0, 7));
     const month = months[months.length - 1];
     const [monthTrips, payments, buses, account] = await Promise.all([
-      fetchTrips(this.prisma, id, { gte: riyadhMonthRange(months[0]).gte, lt: riyadhMonthRange(month).lt }),
-      this.prisma.busOfficePayment.findMany({ where: { officeId: id, month: { in: months } }, orderBy: { paidAt: 'asc' } }),
+      fetchTrips(this.prisma, id, { gte: riyadhMonthRange(months[0]).gte, lt: riyadhMonthRange(month).lt }, reach?.trips),
+      this.prisma.busOfficePayment.findMany({ where: { officeId: id, month: { in: months }, ...reach?.payments }, orderBy: { paidAt: 'asc' } }),
       this.prisma.bus.findMany({ where: { officeId: id }, select: { id: true, plateNumber: true }, orderBy: { plateNumber: 'asc' } }),
-      this.runningAccount(this.prisma, id, office.openingBalance),
+      this.runningAccount(this.prisma, id, office.openingBalance, reach),
     ]);
     const trips = monthTrips.filter((trip) => trip.departureTime >= period.gte && trip.departureTime < period.lt);
     // A month's paid and remaining are its own payments; one paid on the running account is listed with the month it was paid in.
@@ -255,23 +273,24 @@ export class BusAccountsService {
    * An office's running account, in riyals: its opening balance, plus what every finished trip of its buses is owed (the same
    * lines as the statement), less every payment not voided, month-linked or on account. Positive: the company owes the office.
    */
-  async runningAccount(db: Prisma.TransactionClient, officeId: string, openingBalance: Prisma.Decimal) {
+  async runningAccount(db: Prisma.TransactionClient, officeId: string, openingBalance: Prisma.Decimal, reach: OfficeReach = null) {
     const [trips, paid] = await Promise.all([
-      fetchTrips(db, officeId),
-      db.busOfficePayment.aggregate({ where: { officeId, voidedAt: null }, _sum: { amount: true } }),
+      fetchTrips(db, officeId, undefined, reach?.trips),
+      db.busOfficePayment.aggregate({ where: { officeId, voidedAt: null, ...reach?.payments }, _sum: { amount: true } }),
     ]);
-    const opening = toHalalas(openingBalance);
+    // The opening balance is the whole company's: counted only for whoever sees everything.
+    const opening = reach ? 0 : toHalalas(openingBalance);
     const due = trips.reduce((sum, trip) => sum + dueOf(trip.legs).due, 0);
     const payments = toHalalas(paid._sum.amount ?? 0);
     return { openingBalance: toSar(opening), due: toSar(due), paid: toSar(payments), balance: toSar(opening + due - payments), trips: trips.length };
   }
 
   /** The running balance alone (for the vouchers form's «الرصيد قبل السند»). */
-  async officeBalance(officeId: string) {
+  async officeBalance(officeId: string, actor?: ScopeUser) {
     const office = await this.prisma.busOffice.findUnique({ where: { id: officeId }, select: { openingBalance: true } });
     if (!office) return null;
     await fillContractRent(this.prisma, { bus: { officeId } });
-    return (await this.runningAccount(this.prisma, officeId, office.openingBalance)).balance;
+    return (await this.runningAccount(this.prisma, officeId, office.openingBalance, await this.reachOf(actor))).balance;
   }
 
   /**
@@ -386,8 +405,9 @@ export class BusAccountsService {
     }, TX_OPTIONS);
   }
 
-  async voidPayment(id: string, reason: string) {
-    const payment = await this.prisma.busOfficePayment.findUnique({ where: { id } });
+  async voidPayment(id: string, reason: string, actor?: ScopeUser) {
+    const reach = await this.reachOf(actor);
+    const payment = await this.prisma.busOfficePayment.findFirst({ where: { id, ...reach?.payments } });
     if (!payment) throw new NotFoundException('السداد غير موجود');
     if (payment.voidedAt) throw new ConflictException('هذا السداد ملغى مسبقًا');
     await this.prisma.busOfficePayment.update({ where: { id }, data: { voidedAt: new Date(), voidReason: reason } });

@@ -1,3 +1,4 @@
+import { PermissionScope, bookingInScope } from '../../common/utils/permission-scope.util';
 import {
   BadRequestException,
   ConflictException,
@@ -1323,7 +1324,11 @@ export class BookingsService {
     return new Map(housed.map((p) => [p.id, (p.hotelRoom?.occupants ?? []).filter((o) => o.id !== p.id).map((o) => o.fullName)]));
   }
 
-  async getBookingById(userId: string, bookingId: string, canViewAll: boolean, canViewBranch = false) {
+  /**
+   * The customer's own booking, or a booking in the staff member's reach: canViewAll for every booking, or their bookings
+   * scope (permission-scope.util: own branch, or their cities' at «مدينته»).
+   */
+  async getBookingById(userId: string, bookingId: string, canViewAll: boolean, canViewBranch: boolean | PermissionScope = false) {
     const booking = await this.prisma.booking.findUnique({
       where: { id: bookingId },
       include: { ...BOOKING_INCLUDE, user: SAFE_USER_SELECT },
@@ -1331,7 +1336,11 @@ export class BookingsService {
 
     if (!booking) throw new NotFoundException('Booking not found');
 
-    if (!canViewAll && booking.userId !== userId) {
+    if (!canViewAll && booking.userId !== userId && typeof canViewBranch === 'object') {
+      const owner = booking.branchId ? null : await this.prisma.trip.findUnique({ where: { id: booking.tripId }, select: { ownerCityId: true } });
+      const reached = { branchId: booking.branchId, sellingCityId: booking.sellingCityId, trip: owner, source: booking.source, marketerId: booking.marketerId };
+      if (!bookingInScope(canViewBranch, reached)) throw new ForbiddenException('Access denied to this booking');
+    } else if (!canViewAll && booking.userId !== userId) {
       const me = canViewBranch ? await this.prisma.user.findUnique({ where: { id: userId }, select: { branchId: true } }) : null;
       if (!me?.branchId || me.branchId !== booking.branchId) throw new ForbiddenException('Access denied to this booking');
     }

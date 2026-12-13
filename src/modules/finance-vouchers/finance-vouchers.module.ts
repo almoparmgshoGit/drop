@@ -47,8 +47,8 @@ export class FinanceVouchersController {
   @RequirePermission('vouchers.create')
   @Throttle({ default: { limit: 60, ttl: 60_000 } })
   @ApiOperation({ summary: 'Passenger accounts by name or phone, for a receipt from a customer' })
-  customers(@Query() query: SearchQuery) {
-    return this.vouchers.searchCustomers(query.q);
+  customers(@Req() req, @Query() query: SearchQuery) {
+    return this.vouchers.searchCustomers(query.q, req.user);
   }
 
   @Get('next-code')
@@ -61,8 +61,8 @@ export class FinanceVouchersController {
   @Get('balance')
   @RequirePermission('vouchers.create')
   @ApiOperation({ summary: "The party's balance before a new voucher" })
-  balance(@Query() query: BalanceQuery) {
-    return this.vouchers.balance(query);
+  balance(@Req() req, @Query() query: BalanceQuery) {
+    return this.vouchers.balance(query, req.user);
   }
 
   @Get('printable')
@@ -235,8 +235,8 @@ export class SuppliersController {
   @Get()
   @RequirePermission('suppliers.manage', 'vouchers.view', 'vouchers.create')
   @ApiOperation({ summary: 'General suppliers with what they are still owed' })
-  list(@Query() query: SearchQuery) {
-    return this.companies.listSuppliers(query.q);
+  list(@Req() req, @Query() query: SearchQuery) {
+    return this.companies.listSuppliers(query.q, req.user);
   }
 
   @Post()

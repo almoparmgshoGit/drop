@@ -8,6 +8,7 @@ import { formatRiyadhTime } from '../utils/time.util';
 import { markPassedLegs, minutesAfterDeparture, orderRouteLegs } from '../utils/trip-route.util';
 import { approvedWhatsAppTemplates, NotificationsService, tripValues } from './notifications.service';
 import { PrismaService } from './prisma.service';
+import { ScopeUser, tripWhere } from '../utils/permission-scope.util';
 import { RoutingService } from './routing.service';
 import { WhatsAppService } from './whatsapp.service';
 
@@ -361,10 +362,11 @@ export class StationAlertsService {
   }
 
   /** Trips someone would be watching: on the road, or about to be. */
-  async activeTrips() {
+  /** Their cities' trips only (Trip.ownerCityId, 2026-12-13); every trip for an admin, cities.all or an internal caller. */
+  async activeTrips(actor?: ScopeUser) {
     const now = Date.now();
     const trips = await this.prisma.trip.findMany({
-      where: { tripStatus: 'PUBLISHED', departureTime: { lte: new Date(now + 3 * 24 * HOUR_MS) }, arrivalTime: { gte: new Date(now - WATCH_AFTER_ARRIVAL_MS) } },
+      where: { ...(actor && tripWhere(actor)), tripStatus: 'PUBLISHED', departureTime: { lte: new Date(now + 3 * 24 * HOUR_MS) }, arrivalTime: { gte: new Date(now - WATCH_AFTER_ARRIVAL_MS) } },
       orderBy: { departureTime: 'asc' },
       take: 100,
       select: { id: true, tripCode: true, origin: true, destination: true, departureTime: true, liveStatus: true, location: { select: { recordedAt: true } } },

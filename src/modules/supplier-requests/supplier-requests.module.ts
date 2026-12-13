@@ -37,8 +37,8 @@ export class SupplierRequestsController {
   @RequirePermission('supplier_requests.manage')
   @Throttle({ default: { limit: 60, ttl: 60_000 } })
   @ApiOperation({ summary: "Lines made from the system's trips: a period's buses, or a trip's rooms at a hotel" })
-  tripLines(@Query() query: TripLinesQuery) {
-    return this.requests.tripLines(query);
+  tripLines(@Req() req, @Query() query: TripLinesQuery) {
+    return this.requests.tripLines(query, req.user);
   }
 
   @Get(':id')

@@ -4,7 +4,7 @@ import { PrismaService } from '../../common/services/prisma.service';
 import { AppSettingsService } from '../../common/services/app-settings.service';
 import { NotificationsService } from '../../common/services/notifications.service';
 import { RealtimeService } from '../../common/services/realtime.service';
-import { cityTripWhere, servedCity } from '../../common/utils/branch-city.util';
+import { cityTripWhere, servedCity, tripInCity } from '../../common/utils/branch-city.util';
 import { inTravelOrder } from '../../common/utils/trip-route.util';
 import { ACTION_PERMISSION, TRIP_STATUS_SELECT, TripStatusAction, TripStatusTrip, tripStatusActions, tripStatusView } from '../../common/utils/trip-status.util';
 import { TripsService } from '../trips/trips.service';
@@ -54,6 +54,20 @@ export class TripStatusService {
     return trip;
   }
 
+  /**
+   * One trip is reached by the employees of the city that owns it (2026-12-13), and by its own crew whatever their city.
+   */
+  private async assertReach(actor: Actor, id: string) {
+    const city = await servedCity(this.prisma, actor);
+    if (!city) return;
+    const trip = await this.prisma.trip.findUnique({
+      where: { id },
+      select: { ownerCityId: true, drivers: { where: { userId: actor.userId }, select: { id: true } }, supervisors: { where: { userId: actor.userId }, select: { id: true } } },
+    });
+    if (!trip || trip.drivers.length || trip.supervisors.length) return;
+    if (!tripInCity(trip, city)) throw new ForbiddenException('هذه الرحلة تخص مدينة أخرى');
+  }
+
   private describe(trip: TripStatusTrip, actor: Actor, trackingGraceHours: number) {
     return {
       id: trip.id,
@@ -69,6 +83,7 @@ export class TripStatusService {
 
   /** The trip's status, what can be done next, its gathering points (for "the bus is at") and what was done before. */
   async get(actor: Actor, id: string) {
+    await this.assertReach(actor, id);
     const trip = await this.read(id);
     const [details, points, history, trackingGraceHours] = await Promise.all([
       this.prisma.trip.findUniqueOrThrow({
@@ -105,7 +120,7 @@ export class TripStatusService {
   /** The trips staff follow from the app: those under way or leaving within the day, the coming week, or the past week. */
   async list(actor: Actor, scope: 'live' | 'upcoming' | 'recent' = 'live') {
     const now = new Date();
-    const city = await servedCity(this.prisma, { userId: actor.userId, permissions: actor.permissions });
+    const city = await servedCity(this.prisma, actor);
     const window: Prisma.TripWhereInput =
       scope === 'upcoming'
         ? { departureTime: { gt: new Date(now.getTime() + DAY_MS), lt: new Date(now.getTime() + 7 * DAY_MS) }, tripStatus: { in: ['DRAFT', 'PUBLISHED'] } }
@@ -140,6 +155,7 @@ export class TripStatusService {
     const permission = ACTION_PERMISSION[input.action];
     if (!permission) throw new BadRequestException('إجراء غير معروف');
     if (!actor.permissions.includes(permission)) throw new ForbiddenException('لا تملك صلاحية هذا الإجراء');
+    await this.assertReach(actor, id);
     const trip = await this.read(id);
     const trackingGraceHours = await this.appSettings.number('trackingClosesAfterHours');
     // Refused here with a clear reason, rather than deep in the code that owns the action.

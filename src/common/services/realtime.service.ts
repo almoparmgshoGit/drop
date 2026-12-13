@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import type { Server } from 'socket.io';
 import { PrismaService } from './prisma.service';
+import type { PermissionScope } from '../utils/permission-scope.util';
 
 export const userRoom = (userId: string) => `user:${userId}`;
 /** One per access token, so signing out ends that device's connection and no other. */
@@ -15,6 +16,30 @@ export const REPORTS_STAFF_ROOM = 'staff:reports';
 export const REPORTS_PERMISSIONS = ['reports.view', 'reports.manage'] as const;
 /** Support staff hear that a customer complaint ticket changed, so the lists and the open ticket refresh at once. */
 export const COMPLAINTS_STAFF_ROOM = 'staff:complaints';
+
+/**
+ * «فرعه / مدينته» (2026-12-13): support and tracking events reach only the staff whose scope covers the item. Each staff
+ * socket joins the rooms of its reach in an area: "<area>:all" (an admin, cities.all), "<area>:branch:<id>" for each branch
+ * in reach, and "<area>:city:<id>" for each city at «مدينته» (bookings with no branch: sold in, or on a trip of, the city).
+ * Tracking follows the trips of the employee's cities ("tracking:city:<id>").
+ */
+export type ScopedArea = 'chat' | 'complaints' | 'tracking';
+export const areaAllRoom = (area: ScopedArea) => `${area}:all`;
+export const areaBranchRoom = (area: ScopedArea, branchId: string) => `${area}:branch:${branchId}`;
+export const areaCityRoom = (area: ScopedArea, cityId: string) => `${area}:city:${cityId}`;
+/** The rooms a staff socket joins in an area for the reach of its permissions there. */
+export function areaRoomsFor(area: ScopedArea, scope: PermissionScope): string[] {
+  if (scope.kind === 'ALL') return [areaAllRoom(area)];
+  if (scope.kind === 'CITY') return [...scope.branchIds.map((id) => areaBranchRoom(area, id)), ...scope.cityIds.map((id) => areaCityRoom(area, id))];
+  return scope.branchId ? [areaBranchRoom(area, scope.branchId)] : [];
+}
+type ScopedBooking = { branchId: string | null; sellingCityId: string | null; trip: { ownerCityId: string | null } | null };
+const bookingRooms = (area: ScopedArea, booking: ScopedBooking): string[] =>
+  booking.branchId
+    ? [areaBranchRoom(area, booking.branchId)]
+    : [booking.sellingCityId, booking.trip?.ownerCityId].filter((id): id is string => !!id).map((id) => areaCityRoom(area, id));
+const BOOKING_ROOM_SELECT = { branchId: true, sellingCityId: true, trip: { select: { ownerCityId: true } } } as const;
+const TRIP_CITY_TTL_MS = 5 * 60_000;
 
 export const REALTIME_EVENTS = {
   NOTIFICATION: 'notification:new',
@@ -116,6 +141,9 @@ export class RealtimeService {
   private pendingOwners = new Map<string, Set<string>>();
   private pendingBookings = new Map<string, Set<string>>();
   private flushTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Scoped emits wait for a lookup; chained so two messages of one thread never arrive out of order. */
+  private scopedChain: Promise<void> = Promise.resolve();
+  private tripCities = new Map<string, { cityId: string | null; at: number }>();
 
   constructor(private prisma: PrismaService) {
     prisma.onDataChanged((model, ownerIds, bookingIds) => this.dataChanged(model, ownerIds, bookingIds));
@@ -192,11 +220,64 @@ export class RealtimeService {
     // Customers are told that support answered, not which employee did.
     const { staffId: _staffId, staffName: _staffName, ...forCustomer } = message;
     this.server?.to(userRoom(customerId)).emit(REALTIME_EVENTS.CHAT_MESSAGE, { message: forCustomer, clientId });
-    this.server?.to(CHAT_STAFF_ROOM).emit(REALTIME_EVENTS.CHAT_MESSAGE, { conversationId, message, clientId });
+    this.scoped(() => this.customerRooms('chat', customerId), (rooms) => this.server?.to(rooms).emit(REALTIME_EVENTS.CHAT_MESSAGE, { conversationId, message, clientId }));
   }
 
   chatUpdated(conversationId: string) {
-    this.server?.to(CHAT_STAFF_ROOM).emit(REALTIME_EVENTS.CHAT_UPDATED, { conversationId });
+    this.scoped(
+      async () => {
+        const conversation = await this.prisma.conversation.findUnique({ where: { id: conversationId }, select: { customerId: true } });
+        return conversation ? this.customerRooms('chat', conversation.customerId) : [areaAllRoom('chat')];
+      },
+      (rooms) => this.server?.to(rooms).emit(REALTIME_EVENTS.CHAT_UPDATED, { conversationId }),
+    );
+  }
+
+  /**
+   * Emits to the staff rooms that reach an item, once they are known. On a failed lookup only the «all» room hears it
+   * (a missed nudge: the lists poll over HTTP anyway).
+   */
+  private scoped(rooms: () => Promise<string[]>, emit: (rooms: string[]) => void) {
+    if (!this.server) return;
+    this.scopedChain = this.scopedChain
+      .then(async () => {
+        let target: string[];
+        try {
+          target = await rooms();
+        } catch {
+          target = [];
+        }
+        // socket.io sends to every socket when given no room at all, so an item nobody reaches is not sent.
+        if (target.length > 0) emit([...new Set(target)]);
+      })
+      .catch(() => undefined);
+  }
+
+  /**
+   * The staff rooms that reach a customer: the «all» room, and the rooms of their bookings' branches / cities. A customer
+   * with no booking belongs to no branch, so every desk of the area hears them (CHAT_STAFF_ROOM / COMPLAINTS_STAFF_ROOM).
+   */
+  private async customerRooms(area: 'chat' | 'complaints', customerId: string | null | undefined): Promise<string[]> {
+    if (!customerId) return [areaAllRoom(area)];
+    const bookings = await this.prisma.booking.findMany({ where: { userId: customerId }, select: BOOKING_ROOM_SELECT });
+    if (bookings.length === 0) return [area === 'chat' ? CHAT_STAFF_ROOM : COMPLAINTS_STAFF_ROOM];
+    return [areaAllRoom(area), ...bookings.flatMap((booking) => bookingRooms(area, booking))];
+  }
+
+  /** The trip's owning city, cached for a few minutes (live locations arrive every few seconds). */
+  private async tripCity(tripId: string): Promise<string | null> {
+    const cached = this.tripCities.get(tripId);
+    if (cached && Date.now() - cached.at < TRIP_CITY_TTL_MS) return cached.cityId;
+    const trip = await this.prisma.trip.findUnique({ where: { id: tripId }, select: { ownerCityId: true } });
+    if (this.tripCities.size > 5000) this.tripCities.clear();
+    this.tripCities.set(tripId, { cityId: trip?.ownerCityId ?? null, at: Date.now() });
+    return trip?.ownerCityId ?? null;
+  }
+
+  /** The live map's staff: those who see every trip, and those of the trip's owning city. */
+  private async trackingRooms(tripId: string): Promise<string[]> {
+    const cityId = await this.tripCity(tripId);
+    return [TRACKING_STAFF_ROOM, ...(cityId ? [areaCityRoom('tracking', cityId)] : [])];
   }
 
   /**
@@ -220,14 +301,14 @@ export class RealtimeService {
   /** A null location means the crew stopped sharing and the last position must leave the map. */
   tripLocation(tripId: string, location: LiveLocation | null) {
     this.server?.to(tripRoom(tripId)).emit(REALTIME_EVENTS.TRIP_LOCATION, { tripId, location });
-    this.server?.to(TRACKING_STAFF_ROOM).emit(REALTIME_EVENTS.TRACKING_LOCATION, { tripId, location });
+    this.scoped(() => this.trackingRooms(tripId), (rooms) => this.server?.to(rooms).emit(REALTIME_EVENTS.TRACKING_LOCATION, { tripId, location }));
   }
 
   tripChanged(tripId: string) {
     this.prisma.afterCommit(() => {
       this.server?.to(tripRoom(tripId)).emit(REALTIME_EVENTS.TRIP_CHANGED, { tripId });
       // Carries no content: the map reads the trip's new status over HTTP, behind its permission check.
-      this.server?.to(TRACKING_STAFF_ROOM).emit(REALTIME_EVENTS.TRACKING_CHANGED, { tripId });
+      this.scoped(() => this.trackingRooms(tripId), (rooms) => this.server?.to(rooms).emit(REALTIME_EVENTS.TRACKING_CHANGED, { tripId }));
     });
   }
 
@@ -246,7 +327,15 @@ export class RealtimeService {
   /** Staff lists reread over HTTP; the customer's app is told only about its own ticket. */
   complaintChanged(complaintId: string, customerId?: string | null) {
     this.prisma.afterCommit(() => {
-      this.server?.to(COMPLAINTS_STAFF_ROOM).emit(REALTIME_EVENTS.COMPLAINT_CHANGED, { complaintId });
+      this.scoped(
+        async () => {
+          const ticket = await this.prisma.customerComplaint.findUnique({ where: { id: complaintId }, select: { userId: true, booking: { select: BOOKING_ROOM_SELECT } } });
+          if (!ticket) return [areaAllRoom('complaints')];
+          if (ticket.booking) return [areaAllRoom('complaints'), ...bookingRooms('complaints', ticket.booking)];
+          return this.customerRooms('complaints', ticket.userId);
+        },
+        (rooms) => this.server?.to(rooms).emit(REALTIME_EVENTS.COMPLAINT_CHANGED, { complaintId }),
+      );
       if (customerId) this.server?.to(userRoom(customerId)).emit(REALTIME_EVENTS.COMPLAINT_CHANGED, { complaintId });
     });
   }

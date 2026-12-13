@@ -3,7 +3,7 @@ import { PassportStrategy } from '@nestjs/passport';
 import { ExtractJwt, Strategy } from 'passport-jwt';
 import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '../../common/services/prisma.service';
-import { PERMISSION_USER_SELECT, Program, permissionsOf, programOfRequest } from '../../common/permissions';
+import { PERMISSION_USER_SELECT, Program, cityPermissionsOf, permissionsOf, programOfRequest } from '../../common/permissions';
 import { RedisService } from '../../common/services/redis.service';
 import { CITIES_ALL, loadCityAccess } from '../../common/utils/city-scope.util';
 
@@ -52,7 +52,15 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
     if (payload.jti && (await this.redis.get(revokedTokenKey(payload.jti)))) throw new UnauthorizedException('Token has been revoked');
     const user = await this.prisma.user.findUnique({
       where: { id: payload.sub },
-      select: { id: true, name: true, phone: true, blockedAt: true, branchId: true, ...PERMISSION_USER_SELECT },
+      select: {
+        id: true,
+        name: true,
+        phone: true,
+        blockedAt: true,
+        branchId: true,
+        branch: { select: { cityId: true, seesOnlineBookings: true } },
+        ...PERMISSION_USER_SELECT,
+      },
     });
     // Checked on every request, so a block ends a session that is already open.
     if (!user || user.blockedAt) throw new UnauthorizedException();
@@ -63,9 +71,15 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
       program: program ?? null,
       permissions: permissionsOf(user, program),
       allPermissions,
+      // «مدينته»: the permissions of this program held at city level (plain keys); the rest work on their own branch only.
+      cityPermissions: cityPermissionsOf(user, program),
+      allCityPermissions: cityPermissionsOf(user),
       name: user.name,
       phone: user.phone,
       branchId: user.branchId,
+      // The owner's per-branch switch: the branch also sees the app / website bookings of its city's trips (permission-scope.util).
+      branchSeesOnline: !!user.branch?.seesOnlineBookings,
+      branchCityId: user.branch?.cityId ?? null,
       // «المدن»: the cities the employee's money, branches and trips are held to, and every branch of those cities.
       // null: every city (an admin or a holder of cities.all). An empty list reaches no city.
       ...(await this.cityAccessOf(user.id, user.role, allPermissions)),

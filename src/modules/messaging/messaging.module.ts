@@ -123,8 +123,8 @@ export class WhatsAppAdminController {
   @Get('deliveries')
   @RequirePermission('notifications.log')
   @ApiOperation({ summary: 'WhatsApp send log, newest first, with masked phone numbers' })
-  log(@Query() query: DeliveryLogQuery) {
-    return this.admin.log(query);
+  log(@Req() req, @Query() query: DeliveryLogQuery) {
+    return this.admin.log(query, req.user);
   }
 
   @Put('templates/:event/channels')
@@ -152,22 +152,22 @@ export class CampaignsController {
 
   @Get('options')
   @ApiOperation({ summary: 'What the audience filters can choose from' })
-  options() {
-    return this.campaigns.options();
+  options(@Req() req) {
+    return this.campaigns.options(req.user);
   }
 
   @Post('audience')
   @HttpCode(200)
   @Throttle({ default: { limit: 60, ttl: 60_000 } })
   @ApiOperation({ summary: 'How many customers match these filters. Only a number leaves here, never who they are' })
-  audience(@Body() dto: AudienceQueryDto) {
-    return this.campaigns.audience(dto.filters, dto.couponId);
+  audience(@Req() req, @Body() dto: AudienceQueryDto) {
+    return this.campaigns.audience(dto.filters, dto.couponId, req.user);
   }
 
   @Get()
   @ApiOperation({ summary: 'Recent messages to groups of customers' })
-  list() {
-    return this.campaigns.list();
+  list(@Req() req) {
+    return this.campaigns.list(req.user);
   }
 
   @Post()
@@ -178,27 +178,27 @@ export class CampaignsController {
 
   @Get(':id')
   @ApiOperation({ summary: 'One message with its filters' })
-  get(@Param('id') id: string) {
-    return this.campaigns.get(id);
+  get(@Req() req, @Param('id') id: string) {
+    return this.campaigns.get(id, req.user);
   }
 
   @Get(':id/report')
   @ApiOperation({ summary: 'One message with how many each targeting choice reaches, and how far it got per channel' })
-  report(@Param('id') id: string) {
-    return this.campaigns.report(id);
+  report(@Req() req, @Param('id') id: string) {
+    return this.campaigns.report(id, req.user);
   }
 
   @Put(':id')
   @ApiOperation({ summary: 'Change a draft or a scheduled message, which returns it to a draft' })
-  update(@Param('id') id: string, @Body() dto: CampaignDto) {
-    return this.campaigns.update(id, dto);
+  update(@Req() req, @Param('id') id: string, @Body() dto: CampaignDto) {
+    return this.campaigns.update(id, dto, req.user);
   }
 
   @Delete(':id')
   @RequirePermission('notifications.delete')
   @ApiOperation({ summary: 'Delete a draft' })
-  remove(@Param('id') id: string) {
-    return this.campaigns.remove(id);
+  remove(@Req() req, @Param('id') id: string) {
+    return this.campaigns.remove(id, req.user);
   }
 
   @Post(':id/send')
@@ -212,8 +212,8 @@ export class CampaignsController {
   @Post(':id/cancel')
   @HttpCode(200)
   @ApiOperation({ summary: 'Cancel a scheduled message' })
-  cancel(@Param('id') id: string) {
-    return this.campaigns.cancel(id);
+  cancel(@Req() req, @Param('id') id: string) {
+    return this.campaigns.cancel(id, req.user);
   }
 }
 
@@ -226,8 +226,8 @@ export class StationAlertsController {
   @Get('trips')
   @RequirePermission('notifications.stations')
   @ApiOperation({ summary: 'Trips on the road or about to leave' })
-  trips() {
-    return this.stations.activeTrips();
+  trips(@Req() req) {
+    return this.stations.activeTrips(req.user);
   }
 
   @Get('trips/:tripId')

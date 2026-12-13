@@ -322,7 +322,7 @@ export class ReportsService {
     ]);
     if (ids === undefined) return { ...query, cityId: undefined };
     // A city's app sales go with it when the report covers whole cities (the one named, or the employee's cities).
-    const citywide = !limit.all && (actor?.permissions ?? []).some((key) => key === FINANCE_ALL_BRANCHES || key === 'owner.confirm');
+    const citywide = !limit.all && limit.scope === 'CITY';
     const limitCityIds = query.branchId ? [] : query.cityId ? [query.cityId] : citywide && !limit.all ? limit.cityIds : [];
     return { ...query, branchId: undefined, cityId: undefined, limitBranchIds: ids, limitCityIds };
   }

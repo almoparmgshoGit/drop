@@ -43,22 +43,22 @@ export class MarketerCustodyController {
   @Get()
   @RequirePermission('marketers.custody')
   @ApiOperation({ summary: 'Every marketer holding custody, with the totals' })
-  overview() {
-    return this.custody.overview();
+  overview(@Req() req) {
+    return this.custody.overview(req.user);
   }
 
   @Get('transfers/pending')
   @RequirePermission('marketers.custody')
   @ApiOperation({ summary: 'Bank transfers waiting for confirmation' })
-  pending() {
-    return this.custody.pendingTransfers();
+  pending(@Req() req) {
+    return this.custody.pendingTransfers(req.user);
   }
 
   @Get('marketers/:marketerId')
   @RequirePermission('marketers.custody')
   @ApiOperation({ summary: "One marketer's custody" })
-  ofMarketer(@Param('marketerId') marketerId: string) {
-    return this.custody.ofMarketer(marketerId);
+  ofMarketer(@Req() req, @Param('marketerId') marketerId: string) {
+    return this.custody.ofMarketer(marketerId, req.user);
   }
 
   @Post('marketers/:marketerId/cash')

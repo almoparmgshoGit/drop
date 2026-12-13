@@ -393,8 +393,7 @@ export class SettlementService {
     if (!cityId && actor) {
       // The cities' own transfers show to whoever sees every branch of them.
       const limit = await branchLimitOf(this.prisma, actor, FINANCE_ALL_BRANCHES);
-      const held = actor.permissions ?? [];
-      if (!limit.all && (held.includes(FINANCE_ALL_BRANCHES) || held.includes('owner.confirm'))) cityIds = limit.cityIds;
+      if (!limit.all && limit.scope === 'CITY') cityIds = limit.cityIds;
     }
     const name = cityId ? ((await this.prisma.city.findUnique({ where: { id: cityId }, select: { name: true } }))?.name ?? undefined) : undefined;
     return { keys: visibleColumnKeys(branchIds), branchIds: branchIds ?? [], cityIds, name: name && `فروع ${name}` };

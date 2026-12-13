@@ -11,8 +11,8 @@ import { halalas, paymentFigures } from '../../common/utils/payment.util';
 import { recordIntercityDue } from '../../common/utils/intercity.util';
 import { startOfRiyadhMonth } from '../../common/utils/time.util';
 import { bookingTypeLabel } from '../../common/utils/booking-kinds.util';
-import { cityBookingsWhere, loadCityScope } from '../../common/utils/branch-city.util';
-import { FINANCE_ALL_BRANCHES, ScopedActor, branchLimitOf, scopedBranchIds } from '../../common/utils/branch-scope.util';
+import { bookingWhere, loadScopeFor } from '../../common/utils/permission-scope.util';
+import { ScopedActor, scopedBranchIds } from '../../common/utils/branch-scope.util';
 import { CashActor, CashService } from '../cash/cash.service';
 import { CancellationsQuery, CancellationTab, ExecuteRefundDto, MoveRefundToWalletDto, PAGE_SIZE } from './payments.dto';
 
@@ -84,26 +84,23 @@ export class CancellationsService {
   ) {}
 
   /**
-   * The requests an employee may handle, by the bookings page's rule: every one with finance.all_branches or
-   * bookings.all_branches; otherwise their branch's bookings, a marketer's own (no branch, every branch serves them) and
-   * the bookings on their cities' trips. An employee of the head office (no branch) handles the bookings with no branch,
-   * the app's among them. No actor (an internal caller): no limit.
+   * The requests an employee may handle, by the bookings page's rule (permission-scope.util): their branch's bookings and
+   * a marketer's own (no branch, every branch serves them); their cities' (branches and app sales) when a cancellation
+   * permission is «مدينته»; every one for an admin or cities.all. No actor (an internal caller): no limit.
+   * Behaviour change (2026-12-13): finance/bookings.all_branches and the bookings of their cities' trips no longer widen it.
    */
   private async reach(actor?: ScopedActor | null, cityId?: string): Promise<Prisma.BookingWhereInput> {
-    const keys = [FINANCE_ALL_BRANCHES, 'bookings.all_branches'];
+    const keys = ['cancellations.review', 'cancellations.approve', 'refunds.execute'];
     // One city (checked against the employee's cities): the bookings its branches or its app sold.
     const city: Prisma.BookingWhereInput[] = [];
     if (cityId) {
       const ids = (await scopedBranchIds(this.prisma, actor, { cityId }, keys)) ?? [];
       city.push({ OR: [{ branchId: { in: ids } }, { branchId: null, sellingCityId: cityId }] });
     }
-    const limit = await branchLimitOf(this.prisma, actor, keys);
-    if (limit.all || !actor) return city.length ? { AND: city } : {};
-    const scope = await loadCityScope(this.prisma, actor.userId);
+    const scope = await loadScopeFor(this.prisma, actor, keys);
+    if (scope.kind === 'ALL' || !actor) return city.length ? { AND: city } : {};
     const marketers: Prisma.BookingWhereInput = { branchId: null, marketerId: { not: null } };
-    // Every branch of the employee's cities with an «all branches» permission, otherwise their own.
-    const branches: Prisma.BookingWhereInput = limit.branchIds.length ? { branchId: { in: limit.branchIds } } : { branchId: limit.branchId };
-    return { AND: [{ OR: [branches, marketers, ...cityBookingsWhere(scope)] }, ...city] };
+    return { AND: [{ OR: [bookingWhere(scope), marketers] }, ...city] };
   }
 
   /** One booking's request, refused when it lies outside the employee's reach (a missing booking stays not found). */

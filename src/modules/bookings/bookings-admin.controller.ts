@@ -37,7 +37,7 @@ export class BookingsAdminController {
   @RequirePermission('bookings.compensate')
   @ApiOperation({ summary: 'Whether a stopped ticket can be compensated, and for how much' })
   async compensationQuote(@Req() req, @Param('id') id: string) {
-    await this.admin.assertVisible(req.user, id);
+    await this.admin.assertVisible(req.user, id, ['bookings.compensate']);
     return this.compensation.quote(id);
   }
 
@@ -45,7 +45,7 @@ export class BookingsAdminController {
   @RequirePermission('bookings.compensate')
   @ApiOperation({ summary: 'Credit the wallet for a stopped ticket, once per booking' })
   async compensate(@Req() req, @Param('id') id: string, @Body() dto: CompensateTicketDto) {
-    await this.admin.assertVisible(req.user, id);
+    await this.admin.assertVisible(req.user, id, ['bookings.compensate']);
     return this.compensation.compensate(req.user, id, dto, req.ip);
   }
 
@@ -87,9 +87,9 @@ export class BookingsAdminController {
   @RequirePermission('bookings.view', 'collections.collect')
   @ApiOperation({ summary: 'Full booking details with its history' })
   async details(@Req() req, @Param('id') id: string) {
-    // Any cashier collects any branch's booking (client note 4), so they may read it; changing it keeps the branch limit.
-    // The assignee of its collection reads it too (assertReadable); every route that changes it keeps assertVisible.
-    if (!req.user.permissions?.includes('collections.collect')) await this.admin.assertReadable(req.user, id);
+    // In reach of bookings.view or collections.collect (their branch, or their cities at «مدينته»), or assigned to them for
+    // collection (assertReadable). 2026-12-13: collections.collect no longer opens every branch's booking.
+    await this.admin.assertReadable(req.user, id, ['bookings.view', 'bookings.list', 'collections.collect']);
     return this.admin.details(id);
   }
 
@@ -105,7 +105,7 @@ export class BookingsAdminController {
   @RequirePermission('bookings.edit')
   @ApiOperation({ summary: 'Correct a passenger name or phone' })
   async updatePassenger(@Req() req, @Param('id') id: string, @Param('passengerId') passengerId: string, @Body() dto: UpdatePassengerDto) {
-    await this.admin.assertVisible(req.user, id);
+    await this.admin.assertVisible(req.user, id, ['bookings.edit']);
     return this.admin.updatePassenger(req.user.userId, id, passengerId, dto, req.ip);
   }
 
@@ -113,7 +113,7 @@ export class BookingsAdminController {
   @RequirePermission('bookings.edit')
   @ApiOperation({ summary: 'Move a passenger to a free seat and reissue the ticket' })
   async changeSeat(@Req() req, @Param('id') id: string, @Param('passengerId') passengerId: string, @Body() dto: ChangeSeatDto) {
-    await this.admin.assertVisible(req.user, id);
+    await this.admin.assertVisible(req.user, id, ['bookings.edit']);
     return this.admin.changeSeat(req.user.userId, id, passengerId, dto, req.ip);
   }
 
@@ -121,7 +121,7 @@ export class BookingsAdminController {
   @RequirePermission('bookings.edit')
   @ApiOperation({ summary: 'Change the boarding point of a booking' })
   async changeBoardingPoint(@Req() req, @Param('id') id: string, @Body() dto: ChangeBoardingPointDto) {
-    await this.admin.assertVisible(req.user, id);
+    await this.admin.assertVisible(req.user, id, ['bookings.edit']);
     return this.admin.changeBoardingPoint(req.user.userId, id, dto, req.ip);
   }
 
@@ -129,7 +129,7 @@ export class BookingsAdminController {
   @RequirePermission('bookings.edit')
   @ApiOperation({ summary: 'Mark a passenger boarded from the panel' })
   async board(@Req() req, @Param('id') id: string, @Param('passengerId') passengerId: string, @Body() dto: BoardingOverrideDto) {
-    await this.admin.assertVisible(req.user, id);
+    await this.admin.assertVisible(req.user, id, ['bookings.edit']);
     return this.admin.board(req.user.userId, id, passengerId, dto, req.ip);
   }
 
@@ -137,7 +137,7 @@ export class BookingsAdminController {
   @RequirePermission('bookings.unboard')
   @ApiOperation({ summary: 'Undo a boarding record (Admin only)' })
   async unboard(@Req() req, @Param('id') id: string, @Param('passengerId') passengerId: string, @Body() dto: BoardingOverrideDto) {
-    await this.admin.assertVisible(req.user, id);
+    await this.admin.assertVisible(req.user, id, ['bookings.unboard']);
     return this.admin.unboard(req.user.userId, id, passengerId, dto, req.ip);
   }
 
@@ -145,7 +145,7 @@ export class BookingsAdminController {
   @RequirePermission('bookings.edit')
   @ApiOperation({ summary: 'Add an internal note to the booking history' })
   async addNote(@Req() req, @Param('id') id: string, @Body() dto: AddNoteDto) {
-    await this.admin.assertVisible(req.user, id);
+    await this.admin.assertVisible(req.user, id, ['bookings.edit']);
     return this.admin.addNote(req.user.userId, id, dto.text, req.ip);
   }
 }

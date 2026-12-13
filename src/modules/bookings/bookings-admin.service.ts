@@ -18,7 +18,10 @@ import { CustomerLookup, parseCustomerLookup } from '../../common/utils/identity
 import { CustomerLookupService, LOOKUP_RESULT_LIMIT } from '../../common/services/customer-lookup.service';
 import { signTicketToken } from '../../common/utils/ticket-token.util';
 import { AdminBookingsQuery, BoardingOverrideDto, ChangeBoardingPointDto, ChangeSeatDto, QUICK_SEARCH_FIELDS, QuickSearchField, UpdatePassengerDto } from './bookings.dto';
-import { cityBookingsWhere, loadCityScope, tripInCity } from '../../common/utils/branch-city.util';
+import { bookingInScope, bookingWhere, canReachBranchIn, loadScopeFor } from '../../common/utils/permission-scope.util';
+
+/** The booking permissions whose «مدينته» reaches every branch of the employee's cities. */
+const BOOKING_SCOPE_KEYS = ['bookings.view', 'bookings.list'];
 import { riyadhDayRange, startOfRiyadhMonth } from '../../common/utils/time.util';
 import { compareSeats, NO_SEAT_LABEL, seatLabel } from '../../common/utils/seat-label.util';
 import { assertIdsFreeOnTrips } from '../../common/utils/passenger-ids.util';
@@ -120,16 +123,24 @@ export class BookingsAdminService {
     };
   }
 
-  /** Limits a query to the employee's branch. The branch is read from the database, so moving someone applies immediately. */
-  /** A branch with a city also serves its city's trips: their bookings from the app and other branches show there too. */
+  /**
+   * Limits a query to the bookings the employee reaches (permission-scope.util): their own branch, or every branch of
+   * their cities and their cities' app bookings when bookings.view / bookings.list is «مدينته»; everything for an admin or
+   * cities.all. Read from the database when the request does not carry it, so moving someone applies immediately.
+   * Behaviour change (2026-12-13): bookings.all_branches and the bookings of their city's trips no longer widen it.
+   */
   private async branchScope(actor: BookingsActor, requested?: string): Promise<Prisma.BookingWhereInput> {
-    if (actor.permissions.includes('bookings.all_branches')) return requested ? { branchId: requested } : {};
-    const scope = await loadCityScope(this.prisma, actor.userId);
-    if (!scope.branchId || (requested && requested !== scope.branchId)) throw new ForbiddenException('لا يمكنك عرض حجوزات خارج فرعك');
+    const scope = await loadScopeFor(this.prisma, actor, BOOKING_SCOPE_KEYS);
+    if (scope.kind === 'ALL') return requested ? { branchId: requested } : {};
+    if (scope.kind === 'BRANCH' && !scope.branchId) throw new ForbiddenException('لا يمكنك عرض حجوزات خارج فرعك');
+    if (requested) {
+      if (!canReachBranchIn(scope, requested)) throw new ForbiddenException('لا يمكنك عرض حجوزات خارج فرعك');
+      return { AND: [{ branchId: requested }] };
+    }
     // Under AND, so it never replaces an OR the search itself builds.
     // A marketer's own booking belongs to no branch, so every branch sees it (to collect it and serve the customer).
     const marketers: Prisma.BookingWhereInput = { branchId: null, marketerId: { not: null } };
-    return { AND: [{ OR: [{ branchId: scope.branchId }, marketers, ...cityBookingsWhere(scope)] }] };
+    return { AND: [{ OR: [bookingWhere(scope), marketers] }] };
   }
 
   /** The branch limit for «المسندة لي»'s summary counts; without a branch, just the bookings assigned to the actor. */
@@ -151,23 +162,26 @@ export class BookingsAdminService {
    * Read-only access to a booking's details: the branch rule of assertVisible, and also whoever the booking's collection is
    * assigned to (إسناد التحصيل), from any branch. Never used on a route that changes the booking.
    */
-  async assertReadable(actor: BookingsActor, bookingId: string) {
+  async assertReadable(actor: BookingsActor, bookingId: string, keys: readonly string[] = BOOKING_SCOPE_KEYS) {
     const assigned = await this.prisma.booking.findFirst({ where: { id: bookingId, collectionAssigneeId: actor.userId }, select: { id: true } });
     if (assigned) return;
-    await this.assertVisible(actor, bookingId);
+    await this.assertVisible(actor, bookingId, keys);
   }
 
-  /** A booking of another branch reads as missing or refused the same way everywhere on these routes. */
-  async assertVisible(actor: BookingsActor, bookingId: string) {
-    if (actor.permissions.includes('bookings.all_branches')) return;
+  /**
+   * A booking of another branch reads as missing or refused the same way everywhere on these routes. `keys` are the
+   * route's own permissions (bookings.edit, bookings.cancel, …): one of them «مدينته» reaches the employee's cities.
+   */
+  async assertVisible(actor: BookingsActor, bookingId: string, keys: readonly string[] = BOOKING_SCOPE_KEYS) {
     const [booking, scope] = await Promise.all([
-      this.prisma.booking.findUnique({ where: { id: bookingId }, select: { branchId: true, marketerId: true, trip: { select: { origin: true, destination: true, departureAreas: { select: { city: true } }, destinationStops: { select: { city: true } } } } } }),
-      loadCityScope(this.prisma, actor.userId),
+      this.prisma.booking.findUnique({ where: { id: bookingId }, select: { branchId: true, marketerId: true, source: true, sellingCityId: true, trip: { select: { ownerCityId: true } } } }),
+      loadScopeFor(this.prisma, actor, keys),
     ]);
     if (!booking) throw new NotFoundException('Booking not found');
-    const inMyCity = scope.all || (scope.cities.length > 0 && tripInCity(booking.trip, scope.cities));
+    if (scope.kind === 'ALL') return;
     const marketersOwn = !booking.branchId && !!booking.marketerId;
-    if (!scope.branchId || (booking.branchId !== scope.branchId && !inMyCity && !marketersOwn)) throw new ForbiddenException('هذا الحجز خارج نطاق فرعك');
+    if (scope.kind === 'BRANCH' && !scope.branchId) throw new ForbiddenException('هذا الحجز خارج نطاق فرعك');
+    if (!bookingInScope(scope, booking) && !marketersOwn) throw new ForbiddenException('هذا الحجز خارج نطاق فرعك');
   }
 
   private buildWhere(query: AdminBookingsQuery, actorId?: string): Prisma.BookingWhereInput {

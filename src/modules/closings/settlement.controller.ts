@@ -274,28 +274,28 @@ export class BranchStatementController {
   ) {}
 
   @Get('branches')
-  @RequirePermission('closings.view', 'performance.view', 'owner.confirm', 'cash.all_branches')
+  @RequirePermission('closings.view', 'performance.view', 'owner.confirm')
   @ApiOperation({ summary: 'The branches the user may open a statement for' })
   branches(@Req() req, @Query() query: CityFilterQuery) {
     return this.statements.branches(req.user, query.cityId);
   }
 
   @Get('drawer')
-  @RequirePermission('closings.view', 'performance.view', 'owner.confirm', 'cash.all_branches')
+  @RequirePermission('closings.view', 'performance.view', 'owner.confirm')
   @ApiOperation({ summary: "The branch's drawers as they stand: the latest main box, the cashiers' boxes and the open custodies" })
   drawer(@Req() req, @Query() query: BranchDrawerQuery) {
     return this.details.drawer(req.user, query.branchId);
   }
 
   @Get('detail')
-  @RequirePermission('closings.view', 'performance.view', 'owner.confirm', 'cash.all_branches')
+  @RequirePermission('closings.view', 'performance.view', 'owner.confirm')
   @ApiOperation({ summary: 'One row of the statement with all its details and the records around it' })
   detail(@Req() req, @Query() query: BranchDetailQuery) {
     return this.details.detail(req.user, query.kind, query.id);
   }
 
   @Get()
-  @RequirePermission('closings.view', 'performance.view', 'owner.confirm', 'cash.all_branches')
+  @RequirePermission('closings.view', 'performance.view', 'owner.confirm')
   @Throttle({ default: { limit: 30, ttl: 60_000 } })
   @ApiOperation({ summary: "A branch's account statement for a period: cash in and out, remittances, expenses, trips' profit and net" })
   statement(@Req() req, @Query() query: BranchStatementQuery) {

@@ -124,8 +124,8 @@ export class CashController {
   @Get('custody-options')
   @RequirePermission('custody.issue')
   @ApiOperation({ summary: 'Eligible recipients and trips for the issue form' })
-  custodyOptions(@Query('branchId') branchId?: string) {
-    return this.cash.custodyOptions(typeof branchId === 'string' && branchId ? branchId : undefined);
+  custodyOptions(@Req() req, @Query('branchId') branchId?: string) {
+    return this.cash.custodyOptions(typeof branchId === 'string' && branchId ? branchId : undefined, req.user);
   }
 
   @Post('branches/:branchId/custodies')

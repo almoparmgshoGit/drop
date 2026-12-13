@@ -1,6 +1,6 @@
 import { ForbiddenException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
-import { loadCityAccess } from './city-scope.util';
+import { PermissionScope, completeScopeUser, expandScopeKeys, scopeFor } from './permission-scope.util';
 
 type Db = Prisma.TransactionClient | { user: Prisma.TransactionClient['user']; branch: Prisma.TransactionClient['branch'] };
 
@@ -16,12 +16,18 @@ export type ScopedActor = {
   cityIds?: string[] | null;
   /** Every branch of those cities (null: every branch). */
   cityBranchIds?: string[] | null;
+  role?: string | null;
+  /** The employee's own branch; read from the database when not passed. */
+  branchId?: string | null;
+  /** Plain keys held at city level («مدينته») in the request's program; read from the database when not passed. */
+  cityPermissions?: string[];
+  program?: string | null;
 };
 
 /**
- * «التقارير والحسابات المالية لكل الفروع»: reports, closings, the monthly settlement and branch performance, general and
- * fixed expenses, payments and cancellations, client companies and supplier letters. Without it an employee sees their
- * own branch only (an employee with no branch: the head office's own records).
+ * The old «التقارير والحسابات المالية لكل الفروع» key, removed from the catalogue (2026-12-13). Still accepted by the
+ * wrappers below as a name for the finance keys (SCOPE_KEYS.finance): their branch, or their cities where one of those
+ * keys is held «مدينته». Nobody holds the key itself any more.
  */
 export const FINANCE_ALL_BRANCHES = 'finance.all_branches';
 
@@ -32,39 +38,38 @@ export const FINANCE_ALL_BRANCHES = 'finance.all_branches';
 export const NO_BRANCH = '__no_branch__';
 
 /**
- * Where an employee is held for data guarded by allPermission (any one of them opens every branch):
- * - { all: true }: every branch of every city.
- * - { all: false, branchIds, cityIds, branchId }: the branches they reach. With an «all branches» permission but no
- *   cities.all: every branch of their cities; otherwise their own branch only. branchId is their own branch (null: the
- *   head office), kept for callers that read only it: they stay on the own branch until moved to branchIds.
+ * Where an employee is held for data guarded by allPermission — now a thin wrapper over scopeFor (permission-scope.util):
+ * - { all: true }: an admin or a holder of cities.all.
+ * - { all: false, scope: 'CITY', branchIds, cityIds, branchId }: one of the keys is held at city level («مدينته»): every
+ *   branch of their cities. branchId is their own branch (or one of their cities' branches) for callers that read only it.
+ * - { all: false, scope: 'BRANCH', branchId, branchIds: [branchId] }: their own branch only. An employee with no branch
+ *   reaches no branch data (branchId NO_BRANCH, branchIds []).
+ * allPermission names the permissions whose scope decides; an old «all branches» key (finance.all_branches, …) stands for
+ * the keys it used to widen (SCOPE_KEYS). Behaviour change (2026-12-13): holding an old widener key, owner.confirm or a
+ * User.cityScope no longer widens anything, and a staff member with no branch no longer reaches the head office's records
+ * (branchId null) unless they reach every city.
  */
-export type BranchLimit = { all: true; branchId?: undefined; branchIds?: undefined; cityIds?: undefined } | { all: false; branchId: string | null; branchIds: string[]; cityIds: string[] };
-
-/** The cities of an actor: from the request when it carries them, otherwise from the database. */
-async function citiesOf(db: Db, actor: ScopedActor): Promise<{ all: true; cityIds?: undefined; branchIds?: undefined } | { all: false; cityIds: string[]; branchIds: string[] }> {
-  if (actor.cityIds === null && actor.cityBranchIds === null) return { all: true };
-  if (Array.isArray(actor.cityIds) && Array.isArray(actor.cityBranchIds)) return { all: false, cityIds: actor.cityIds, branchIds: actor.cityBranchIds };
-  const access = await loadCityAccess(db, actor.userId, actor.allPermissions ?? actor.permissions);
-  return access.all ? { all: true } : { all: false, cityIds: access.cityIds, branchIds: access.branchIds };
-}
+export type BranchLimit =
+  | { all: true; branchId?: undefined; branchIds?: undefined; cityIds?: undefined; scope?: undefined }
+  | { all: false; branchId: string | null; branchIds: string[]; cityIds: string[]; scope: 'CITY' | 'BRANCH' };
 
 export async function branchLimitOf(db: Db, actor: ScopedActor | null | undefined, allPermission: string | string[] = FINANCE_ALL_BRANCHES): Promise<BranchLimit> {
   // Internal callers (jobs, other services) pass no actor: no limit, as before.
   if (!actor) return { all: true };
-  const keys = Array.isArray(allPermission) ? allPermission : [allPermission];
-  const held = actor.permissions ?? [];
-  const me = await db.user.findUnique({ where: { id: actor.userId }, select: { branchId: true, role: true } });
-  if (me?.role === 'ADMIN') return { all: true };
-  const own = me?.branchId ?? null;
-  const cities = await citiesOf(db, actor);
-  if (keys.some((key) => held.includes(key)) || held.includes('owner.confirm')) {
-    if (cities.all) return { all: true };
-    // Every branch of their cities; old callers that read branchId stay on one branch of the city, never the head office.
-    const inCity = own && cities.branchIds.includes(own) ? own : (cities.branchIds[0] ?? NO_BRANCH);
-    return { all: false, branchId: inCity, branchIds: cities.branchIds, cityIds: cities.cityIds };
-  }
-  return { all: false, branchId: own, branchIds: own ? [own] : [], cityIds: cities.all ? [] : cities.cityIds };
+  const me = await completeScopeUser(db, actor);
+  return branchLimitFromScope(scopeFor(me, expandScopeKeys(allPermission)), me.branchId);
 }
+
+/** The BranchLimit shape of a PermissionScope, for code still written against branchLimitOf. */
+export function branchLimitFromScope(scope: PermissionScope, ownBranchId?: string | null): BranchLimit {
+  if (scope.kind === 'ALL') return { all: true };
+  if (scope.kind === 'CITY') {
+    const own = ownBranchId && scope.branchIds.includes(ownBranchId) ? ownBranchId : (scope.branchIds[0] ?? NO_BRANCH);
+    return { all: false, scope: 'CITY', branchId: own, branchIds: scope.branchIds, cityIds: scope.cityIds };
+  }
+  return { all: false, scope: 'BRANCH', branchId: scope.branchId ?? NO_BRANCH, branchIds: scope.branchId ? [scope.branchId] : [], cityIds: scope.cityIds };
+}
+
 
 /** The Prisma filter on a branchId column for a limit: none for every branch, otherwise the branches in reach. */
 export function branchFilter(limit: BranchLimit): { branchId?: { in: string[] } | string | null } {

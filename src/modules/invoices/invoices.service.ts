@@ -15,7 +15,7 @@ import { ZatcaService } from '../zatca/zatca.service';
 import { InvoicesQuery, TaxReportQuery } from './invoices.dto';
 import { compareSeats, seatLabel } from '../../common/utils/seat-label.util';
 import { ridesBack } from '../../common/utils/linked-seats.util';
-import { branchLimitOf, FINANCE_ALL_BRANCHES, ScopedActor, scopedBranchIds } from '../../common/utils/branch-scope.util';
+import { branchLimitOf, ScopedActor, scopedBranchIds } from '../../common/utils/branch-scope.util';
 import { APP_COLUMN, columnOf, HQ_COLUMN, MARKETERS_COLUMN, SHARED_COLUMN, shareOut } from './trip-accounts.service';
 
 const PAGE_SIZE = 50;
@@ -81,7 +81,7 @@ export class InvoicesService {
 
   async list(actor: CashActor, query: InvoicesQuery) {
     const month = query.month ?? riyadhMonth(new Date());
-    const scope = await this.collections.branchScope(actor);
+    const scope = await this.collections.branchScope(actor, undefined, ['invoices.view']);
     const days = query.from && query.to ? riyadhDaysRange(query.from, query.to) : null;
     const inMonth: Prisma.InvoiceWhereInput = { issuedAt: days ?? riyadhMonthRange(month), booking: scope };
     const where: Prisma.InvoiceWhereInput = {
@@ -210,8 +210,9 @@ export class InvoicesService {
       if (!seller.powers.print) throw new ForbiddenException('طباعة الفواتير والتذاكر غير مفعّلة لحسابك، تواصل مع الإدارة');
       return this.buildPrintable(bookingId);
     }
-    // Whoever collects may print the receipt of any branch's booking they collected (client note 4).
-    await this.collections.assertBookingCollectible(actor, bookingId);
+    // A booking in reach of invoices.view or collections.collect (their branch, or their cities at «مدينته»), or one whose
+    // collection is assigned to them. 2026-12-13: collections.collect no longer opens every branch's invoices.
+    await this.collections.assertBookingCollectible(actor, bookingId, ['invoices.view', 'collections.collect']);
     return this.buildPrintable(bookingId);
   }
 
@@ -234,7 +235,7 @@ export class InvoicesService {
   /** Credit notes issued in the period, each against its original invoice, with why and by whom. */
   async creditNotes(actor: CashActor, query: InvoicesQuery) {
     const month = query.month ?? riyadhMonth(new Date());
-    const scope = await this.collections.branchScope(actor);
+    const scope = await this.collections.branchScope(actor, undefined, ['invoices.view']);
     const days = query.from && query.to ? riyadhDaysRange(query.from, query.to) : null;
     const where: Prisma.CreditNoteWhereInput = {
       issuedAt: days ?? riyadhMonthRange(month),
@@ -299,7 +300,7 @@ export class InvoicesService {
       },
     });
     if (!note) throw new NotFoundException('إشعار الدائن غير موجود');
-    await this.collections.assertBookingVisible(actor, note.bookingId);
+    await this.collections.assertBookingVisible(actor, note.bookingId, ['invoices.view']);
 
     const { invoice } = note;
     const settings = await this.ledger.invoiceSettings(this.prisma);
@@ -343,7 +344,7 @@ export class InvoicesService {
   /** Debit notes issued in the period, each against its original invoice: what bookings grew by after their invoices were issued. */
   async debitNotes(actor: CashActor, query: InvoicesQuery) {
     const month = query.month ?? riyadhMonth(new Date());
-    const scope = await this.collections.branchScope(actor);
+    const scope = await this.collections.branchScope(actor, undefined, ['invoices.view']);
     const days = query.from && query.to ? riyadhDaysRange(query.from, query.to) : null;
     const where: Prisma.DebitNoteWhereInput = {
       issuedAt: days ?? riyadhMonthRange(month),
@@ -407,7 +408,7 @@ export class InvoicesService {
       },
     });
     if (!note) throw new NotFoundException('إشعار المدين غير موجود');
-    await this.collections.assertBookingVisible(actor, note.bookingId);
+    await this.collections.assertBookingVisible(actor, note.bookingId, ['invoices.view']);
 
     const { invoice } = note;
     const settings = await this.ledger.invoiceSettings(this.prisma);
@@ -666,10 +667,24 @@ export class InvoicesService {
     return { time: booking.trip.reverseDepartureAt ?? booking.trip.arrivalTime, tripCode: null };
   }
 
-  /** The return covers the whole company, whichever branch or trip the screen is showing. */
-  async taxReport(query: TaxReportQuery) {
+  /**
+   * The return: the whole company's only for an admin or cities.all. Anyone else (2026-12-13, «فرعه / مدينته» by tax.view)
+   * gets the sum of the branch columns in their reach (taxByBranch's split): their branch, or their cities' branches.
+   */
+  async taxReport(actor: ScopedActor, query: TaxReportQuery) {
     const months = query.quarter ? quarterMonths(query.quarter) : [query.month ?? riyadhMonth(new Date())];
-    const figures = await Promise.all(months.map((month) => this.monthTax(month)));
+    const limit = await branchLimitOf(this.prisma, actor, ['tax.view']);
+    const zero = (): TaxFigures => ({ salesCount: 0, sales: 0, outputVat: 0, debits: 0, debitsVat: 0, credits: 0, creditsVat: 0, inputVat: 0 });
+    const figures = limit.all
+      ? await Promise.all(months.map((month) => this.monthTax(month)))
+      : await Promise.all(months.map(async (month) => {
+          const sum = zero();
+          for (const [key, row] of await this.monthTaxByColumn(month)) {
+            if (!limit.branchIds.includes(key)) continue;
+            (Object.keys(sum) as (keyof TaxFigures)[]).forEach((field) => { sum[field] += row[field]; });
+          }
+          return sum;
+        }));
     const totals = figures.reduce<TaxFigures>(
       (sum, row) => ({
         salesCount: sum.salesCount + row.salesCount,
@@ -691,7 +706,7 @@ export class InvoicesService {
    * Sales, debit and credit notes go to the column of the booking behind them (its branch, the app, the marketers or the
    * head office), the way the branch statements attribute sales. Trip purchases (trip account lines, bus rent, hotels) are
    * shared by each column's share of the journey's sales, as trip costs are at closing; custody expenses go to the custody's
-   * branch. The columns add up to the company's return exactly. Without finance.all_branches: their own branch only.
+   * branch. The columns add up to the company's return exactly. By tax.view: their own branch, their cities' at «مدينته».
    */
   async taxByBranch(actor: ScopedActor, query: TaxReportQuery) {
     const months = query.quarter ? quarterMonths(query.quarter) : [query.month ?? riyadhMonth(new Date())];
@@ -710,9 +725,9 @@ export class InvoicesService {
     // Every active branch is listed, even with nothing to report, so a missing branch is never mistaken for a forgotten one.
     for (const branch of branches) if (branch.isActive && !columns.has(branch.id)) columns.set(branch.id, empty());
 
-    const limit = await branchLimitOf(this.prisma, actor, FINANCE_ALL_BRANCHES);
+    const limit = await branchLimitOf(this.prisma, actor, ['tax.view']);
     // One city (checked against the employee's cities): its branches' columns only.
-    const cityBranches = query.cityId ? await scopedBranchIds(this.prisma, actor, { cityId: query.cityId }, FINANCE_ALL_BRANCHES) : undefined;
+    const cityBranches = query.cityId ? await scopedBranchIds(this.prisma, actor, { cityId: query.cityId }, ['tax.view']) : undefined;
     const NOT_BRANCH = [APP_COLUMN, HQ_COLUMN, SHARED_COLUMN, MARKETERS_COLUMN];
     const inReach = (key: string) =>
       limit.all || (limit.branchIds.length ? limit.branchIds.includes(key) : limit.branchId ? key === limit.branchId : NOT_BRANCH.includes(key));
