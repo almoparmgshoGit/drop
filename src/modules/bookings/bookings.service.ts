@@ -1084,6 +1084,8 @@ export class BookingsService {
                 groupReference: group,
                 userId,
                 tripId: leg.trip.id,
+                // Sold in the app, not by a branch: the trip's own city sells it, so no city owes another for it.
+                sellingCityId: leg.trip.ownerCityId,
                 status: 'CONFIRMED',
                 category,
                 roomChoice: quote.housing[legIndex]?.choice ?? null,

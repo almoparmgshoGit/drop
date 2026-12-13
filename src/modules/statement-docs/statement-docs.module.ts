@@ -36,7 +36,9 @@ export const STATEMENT_BLOCKS: Record<StatementDocKind, readonly string[]> = {
 const COLOR = /^(#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?|transparent)$/;
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
 const trimmed = () => Transform(({ value }) => (typeof value === 'string' ? value.trim() : value));
-const clean = (raw: unknown, kind: StatementDocKind) => cleanLetterElements(raw, { blocks: STATEMENT_BLOCKS[kind], fields: STATEMENT_FIELDS, noun: 'الكشف' });
+/** The lists a free table's row may repeat over (STATEMENT_TABLE_LISTS in durob-admin/lib/statementDesign.ts). */
+const STATEMENT_TABLE_LISTS: Record<StatementDocKind, readonly string[]> = { HOTEL: ['lines', 'extras', 'payments', 'byType'], BUS: ['lines', 'rates', 'payments'] };
+const clean = (raw: unknown, kind: StatementDocKind) => cleanLetterElements(raw, { blocks: STATEMENT_BLOCKS[kind], fields: STATEMENT_FIELDS, noun: 'الكشف', lists: STATEMENT_TABLE_LISTS[kind] });
 
 class CreateStatementTemplateDto {
   @trimmed() @IsString() @Length(2, 80) name: string;

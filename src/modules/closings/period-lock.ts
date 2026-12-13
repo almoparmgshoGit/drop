@@ -37,3 +37,18 @@ export async function tripClosing(db: Db, tripId: string): Promise<{ label: stri
     select: { label: true },
   });
 }
+
+/**
+ * A city's month the owner approved in its closing («تصفية المدن») is locked: no transfer, city-box entry or expense dated
+ * in it may be added, received or voided until that closing is voided. day: a Date, or a YYYY-MM-DD / YYYY-MM string.
+ * A null city (head office records) is never locked by a city closing.
+ */
+export async function assertCityMonthOpen(db: Db, cityId: string | null | undefined, day: Date | string = new Date()) {
+  if (!cityId) return;
+  const month = typeof day === 'string' ? day.slice(0, 7) : new Date(day.getTime() + 3 * 60 * 60 * 1000).toISOString().slice(0, 7);
+  const closing = await db.cityClosing.findFirst({
+    where: { cityId, month, voidedAt: null, ownerApprovedAt: { not: null } },
+    select: { number: true, city: { select: { name: true } } },
+  });
+  if (closing) throw new ConflictException(`شهر ${month} مُقفل بتصفية ${closing.city.name} المعتمدة من المالك (رقم ${closing.number})، سجّل التصحيح في الشهر التالي`);
+}

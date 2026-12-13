@@ -1,6 +1,6 @@
-import { ClosingKind, ClosingPeriod, CollectionMethod, GeneralExpenseCategory } from '@prisma/client';
+import { CashBoxLevel, ClosingKind, ClosingPeriod, CollectionMethod, ExpenseItemKind, ExpenseStatus, GeneralExpenseCategory } from '@prisma/client';
 import { Transform, Type } from 'class-transformer';
-import { IsBoolean, IsEnum, IsInt, IsNumber, IsOptional, IsString, Length, Matches, Max, MaxLength, Min } from 'class-validator';
+import { IsBoolean, IsEnum, IsIn, IsInt, IsNumber, IsObject, IsOptional, IsString, Length, Matches, Max, MaxLength, Min, ValidateIf } from 'class-validator';
 
 const trimmed = () => Transform(({ value }) => (typeof value === 'string' ? value.trim() : value));
 // A form with files sends every field as text.
@@ -53,6 +53,12 @@ export class ClosingQuery {
   @IsOptional()
   @Matches(DATE, { message: 'التاريخ غير صحيح' })
   to?: string;
+
+  /** One city: its branches only (checked against the caller's cities). */
+  @IsOptional()
+  @IsString()
+  @Length(1, 60)
+  cityId?: string;
 }
 
 export class ApproveClosingDto extends ClosingQuery {
@@ -80,6 +86,12 @@ export class ClosingsListQuery {
   @IsInt()
   @Min(1)
   page?: number;
+
+  /** One city's branches only (validated against the caller's cities). */
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  cityId?: string;
 }
 
 export class GeneralExpensesQuery {
@@ -107,6 +119,31 @@ export class GeneralExpensesQuery {
   @Length(1, 60)
   tripId?: string;
 
+  /** One city: its branches' expenses and its city box's. */
+  @IsOptional()
+  @IsString()
+  @Length(1, 60)
+  cityId?: string;
+
+  /** The box they were paid from (CashBox id), or the level of the box. */
+  @IsOptional()
+  @IsString()
+  @Length(1, 60)
+  boxId?: string;
+
+  @IsOptional()
+  @IsEnum(CashBoxLevel)
+  boxLevel?: CashBoxLevel;
+
+  @IsOptional()
+  @IsEnum(ExpenseStatus)
+  status?: ExpenseStatus;
+
+  @IsOptional()
+  @IsString()
+  @Length(1, 60)
+  itemId?: string;
+
   @IsOptional()
   @Type(() => Number)
   @IsInt()
@@ -115,8 +152,38 @@ export class GeneralExpensesQuery {
 }
 
 export class CreateGeneralExpenseDto {
+  /** Taken from the item when one is chosen; required otherwise. */
+  @IsOptional()
+  @blankToUndefined()
   @IsEnum(GeneralExpenseCategory, { message: 'بند المصروف غير صحيح' })
-  category: GeneralExpenseCategory;
+  category?: GeneralExpenseCategory;
+
+  /** The item from the chart of expense items (بنود المصاريف): it decides the box that pays it. */
+  @IsOptional()
+  @blankToUndefined()
+  @IsString()
+  @Length(1, 60)
+  itemId?: string;
+
+  /** The box to pay from when no item is chosen (an item's own box wins). Without either: as before. */
+  @IsOptional()
+  @blankToUndefined()
+  @IsEnum(CashBoxLevel, { message: 'الصندوق غير صحيح' })
+  boxLevel?: CashBoxLevel;
+
+  /** The city whose box pays a city expense (defaults to the branch's city, or the caller's only city). */
+  @IsOptional()
+  @blankToUndefined()
+  @IsString()
+  @Length(1, 60)
+  cityId?: string;
+
+  /** Who spent the money, when not the one recording it (an employee). */
+  @IsOptional()
+  @blankToUndefined()
+  @IsString()
+  @Length(1, 60)
+  spentById?: string;
 
   @IsOptional()
   @blankToUndefined()
@@ -175,4 +242,130 @@ export class VoidGeneralExpenseDto {
   @IsString()
   @Length(3, 300, { message: 'اكتب سبب الإلغاء' })
   reason: string;
+}
+
+export class RejectGeneralExpenseDto {
+  @trimmed()
+  @IsString()
+  @Length(3, 300, { message: 'اكتب سبب الرفض' })
+  reason: string;
+}
+
+export class PendingExpensesQuery {
+  @IsOptional()
+  @IsString()
+  @Length(1, 60)
+  cityId?: string;
+}
+
+const queryBoolean = () => Transform(({ value }) => (value === 'true' || value === true ? true : value === 'false' || value === false ? false : value));
+
+export class ExpenseItemsQuery {
+  @IsOptional()
+  @IsEnum(CashBoxLevel)
+  box?: CashBoxLevel;
+
+  @IsOptional()
+  @IsEnum(ExpenseItemKind)
+  kind?: ExpenseItemKind;
+
+  @IsOptional()
+  @queryBoolean()
+  @IsBoolean()
+  active?: boolean;
+}
+
+export class CreateExpenseItemDto {
+  @trimmed()
+  @IsString()
+  @Length(2, 80, { message: 'اكتب اسم البند' })
+  name: string;
+
+  /** TRIP (رحلة): tied to a trip; GENERAL (عام): never from the cashier box. */
+  @IsOptional()
+  @IsEnum(ExpenseItemKind, { message: 'نوع البند غير صحيح' })
+  kind?: ExpenseItemKind;
+
+  /** The one box that pays it. */
+  @IsOptional()
+  @IsEnum(CashBoxLevel, { message: 'الصندوق غير صحيح' })
+  box?: CashBoxLevel;
+
+  /** The settlement line it counts in (rent, utilities, other…). */
+  @IsOptional()
+  @IsEnum(GeneralExpenseCategory, { message: 'التصنيف غير صحيح' })
+  category?: GeneralExpenseCategory;
+
+  @IsOptional()
+  @IsBoolean()
+  isActive?: boolean;
+
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(100_000)
+  sortOrder?: number;
+}
+
+export class UpdateExpenseItemDto {
+  @IsOptional()
+  @trimmed()
+  @IsString()
+  @Length(2, 80, { message: 'اكتب اسم البند' })
+  name?: string;
+
+  @IsOptional()
+  @IsEnum(ExpenseItemKind, { message: 'نوع البند غير صحيح' })
+  kind?: ExpenseItemKind;
+
+  @IsOptional()
+  @IsEnum(CashBoxLevel, { message: 'الصندوق غير صحيح' })
+  box?: CashBoxLevel;
+
+  @IsOptional()
+  @IsEnum(GeneralExpenseCategory, { message: 'التصنيف غير صحيح' })
+  category?: GeneralExpenseCategory;
+
+  @IsOptional()
+  @IsBoolean()
+  isActive?: boolean;
+
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(100_000)
+  sortOrder?: number;
+}
+
+export class CashBoxSettingsQuery {
+  @IsOptional()
+  @IsString()
+  @Length(1, 60)
+  cityId?: string;
+
+  @IsOptional()
+  @IsString()
+  @Length(1, 60)
+  branchId?: string;
+}
+
+export class SaveCashBoxSettingsDto {
+  /** GLOBAL: every city; CITY: a city and all its branches; BRANCH: one branch's overrides. */
+  @IsIn(['GLOBAL', 'CITY', 'BRANCH'], { message: 'نطاق الإعدادات غير صحيح' })
+  scope: 'GLOBAL' | 'CITY' | 'BRANCH';
+
+  @IsOptional()
+  @IsString()
+  @Length(1, 60)
+  cityId?: string;
+
+  @IsOptional()
+  @IsString()
+  @Length(1, 60)
+  branchId?: string;
+
+  /** The policy keys (ExpensePolicyService); null clears a city's or a branch's overrides. */
+  @ValidateIf((dto: SaveCashBoxSettingsDto) => dto.policy !== null)
+  @IsObject({ message: 'إعدادات الصناديق غير صحيحة' })
+  policy: Record<string, unknown> | null;
 }

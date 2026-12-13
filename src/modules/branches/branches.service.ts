@@ -2,7 +2,7 @@ import { BadRequestException, ConflictException, ForbiddenException, Injectable,
 import { Prisma } from '@prisma/client';
 import { NotificationsService } from '../../common/services/notifications.service';
 import { PrismaService } from '../../common/services/prisma.service';
-import { permissionsOf } from '../../common/permissions';
+import { EXTRA_RANKS_SELECT, holdsEvery, permissionsOf } from '../../common/permissions';
 import { halalas, netBookingFigures } from '../../common/utils/payment.util';
 import { addDays, riyadhDate, riyadhMonth, riyadhMonthRange, startOfRiyadhDay } from '../../common/utils/time.util';
 import { CashActor, CashService } from '../cash/cash.service';
@@ -10,6 +10,9 @@ import { SaveBranchDto, UpdateBranchDto } from '../cash/cash.dto';
 import { UsersService } from '../users/users.service';
 import { POINT_AREA_SELECT, bookingRoute } from '../../common/utils/booking-route.util';
 import { CreateBranchEmployeeDto, UpdateAccessDto } from './branches.dto';
+import { RedisService } from '../../common/services/redis.service';
+import { loadCityAccess } from '../../common/utils/city-scope.util';
+import { forgetCityAccess } from '../auth/jwt.strategy';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const sar = (value: number) => Math.round(value) / 100;
@@ -25,6 +28,7 @@ const EMPLOYEE_SELECT = {
   revokedPermissions: true,
   createdAt: true,
   rank: { select: { id: true, name: true, permissions: true, canSupervise: true, canDrive: true, job: { select: { id: true, name: true, permissions: true } } } },
+  extraRanks: EXTRA_RANKS_SELECT,
 } satisfies Prisma.UserSelect;
 
 type EmployeeRow = Prisma.UserGetPayload<{ select: typeof EMPLOYEE_SELECT }>;
@@ -35,6 +39,9 @@ const toEmployee = (employee: EmployeeRow, managerId: string | null) => ({
   permissionCount: permissionsOf(employee).length,
 });
 
+/** The request's user: with its cities (null: every city), as the sign-in puts them on it. */
+type BranchActor = CashActor & { allPermissions?: string[]; cityIds?: string[] | null; cityBranchIds?: string[] | null };
+
 @Injectable()
 export class BranchesService {
   constructor(
@@ -42,9 +49,25 @@ export class BranchesService {
     private cash: CashService,
     private users: UsersService,
     private notifications: NotificationsService,
+    private redis: RedisService,
   ) {}
 
   private seesEveryBranch = (actor: CashActor) => actor.permissions.includes('branches.all') || actor.permissions.includes('branches.manage');
+
+  /** The branches of the actor's cities, or null for every city (cities.all). Read from the database when not on the actor. */
+  private async cityBranches(actor: BranchActor): Promise<string[] | null> {
+    if (actor.cityBranchIds === null) return null;
+    if (Array.isArray(actor.cityBranchIds)) return actor.cityBranchIds;
+    const access = await loadCityAccess(this.prisma, actor.userId, actor.allPermissions ?? actor.permissions);
+    return access.all ? null : access.branchIds;
+  }
+
+  /** Refuses a branch of another city to someone held to their cities. null (no branch) passes. */
+  private async assertInCities(actor: BranchActor, branchId: string | null | undefined, message = 'هذا الفرع خارج نطاق مدينتك') {
+    if (!branchId) return;
+    const branches = await this.cityBranches(actor);
+    if (branches && !branches.includes(branchId)) throw new ForbiddenException(message);
+  }
 
   private async ownBranchId(actor: CashActor) {
     const me = await this.prisma.user.findUnique({ where: { id: actor.userId }, select: { branchId: true } });
@@ -52,13 +75,13 @@ export class BranchesService {
   }
 
   private async assertVisible(actor: CashActor, branchId: string) {
-    if (this.seesEveryBranch(actor)) return;
+    if (this.seesEveryBranch(actor)) return this.assertInCities(actor, branchId);
     if ((await this.ownBranchId(actor)) !== branchId) throw new ForbiddenException('هذا الفرع خارج نطاق صلاحيتك');
   }
 
-  /** Company-wide employee managers can staff any branch; a branch manager only their own. */
+  /** Company-wide employee managers can staff any branch of their cities; a branch manager only their own. */
   private async assertCanStaff(actor: CashActor, branchId: string) {
-    if (actor.permissions.includes('branches.manage') || actor.permissions.includes('employees.manage')) return;
+    if (actor.permissions.includes('branches.manage') || actor.permissions.includes('employees.manage')) return this.assertInCities(actor, branchId);
     if (!actor.permissions.includes('branches.staff') || (await this.ownBranchId(actor)) !== branchId) {
       throw new ForbiddenException('هذا الفرع خارج نطاق صلاحيتك');
     }
@@ -126,10 +149,12 @@ export class BranchesService {
   async list(actor: CashActor) {
     const own = this.seesEveryBranch(actor) ? null : await this.ownBranchId(actor);
     if (!this.seesEveryBranch(actor) && !own) return [];
+    // Every branch: of the caller's cities, unless they reach every city.
+    const inCities = own ? null : await this.cityBranches(actor);
     const branches = await this.prisma.branch.findMany({
-      where: own ? { id: own } : {},
+      where: own ? { id: own } : inCities ? { id: { in: inCities } } : {},
       orderBy: [{ isActive: 'desc' }, { name: 'asc' }],
-      include: { manager: { select: { id: true, name: true } }, _count: { select: { users: true } } },
+      include: { manager: { select: { id: true, name: true } }, cityRef: { select: { id: true, name: true, code: true } }, _count: { select: { users: true } } },
     });
     if (branches.length === 0) return [];
     const ids = branches.map((branch) => branch.id);
@@ -149,6 +174,7 @@ export class BranchesService {
       where: { id },
       include: {
         manager: { select: { id: true, name: true, phone: true } },
+        cityRef: { select: { id: true, name: true, code: true } },
         users: { select: EMPLOYEE_SELECT, orderBy: { name: 'asc' } },
       },
     });
@@ -224,12 +250,18 @@ export class BranchesService {
     };
   }
 
-  create(dto: SaveBranchDto) {
-    return this.cash.createBranch(dto);
+  /** The branch's city and box are kept by the cash service; the employees' cached cities are read again after. */
+  async create(actor: CashActor, dto: SaveBranchDto) {
+    const branch = await this.cash.createBranch(dto, actor);
+    await forgetCityAccess(this.redis);
+    return branch;
   }
 
-  update(id: string, dto: UpdateBranchDto) {
-    return this.cash.updateBranch(id, dto);
+  async update(actor: CashActor, id: string, dto: UpdateBranchDto) {
+    await this.assertInCities(actor, id);
+    const branch = await this.cash.updateBranch(id, dto, actor);
+    await forgetCityAccess(this.redis);
+    return branch;
   }
 
   /** Staff who can join this branch. Someone working in another branch is only offered to company-wide managers, who can move them. */
@@ -238,10 +270,13 @@ export class BranchesService {
     const companyWide = actor.permissions.includes('branches.manage') || actor.permissions.includes('employees.manage');
     const term = search?.trim();
     const phone = term && /^0\d+$/.test(term) ? term.slice(1) : term;
+    // Someone held to their cities moves employees between their own cities' branches only.
+    const inCities = companyWide ? await this.cityBranches(actor) : null;
+    const others = inCities ? { branchId: { in: inCities.filter((id) => id !== branchId) } } : { branchId: { not: branchId } };
     const staff = await this.prisma.user.findMany({
       where: {
         role: { in: ['STAFF', 'DRIVER'] },
-        OR: companyWide ? [{ branchId: null }, { branchId: { not: branchId } }] : [{ branchId: null }],
+        OR: companyWide ? [{ branchId: null }, others] : [{ branchId: null }],
         ...(term && { AND: [{ OR: [{ name: { contains: term, mode: 'insensitive' as const } }, { phone: { contains: phone } }, { email: { contains: term, mode: 'insensitive' as const } }] }] }),
       },
       select: { ...EMPLOYEE_SELECT, branch: { select: { name: true } } },
@@ -250,14 +285,14 @@ export class BranchesService {
     });
     // A manager is not offered anyone they could not manage anyway.
     return staff
-      .filter((employee) => permissionsOf(employee).every((permission) => actor.permissions.includes(permission)))
+      .filter((employee) => holdsEvery(actor, permissionsOf(employee)))
       .map(({ branch, ...employee }) => ({ id: employee.id, name: employee.name, phone: employee.phone, rank: employee.rank?.name ?? null, job: employee.rank?.job.name ?? null, branchName: branch?.name ?? null }));
   }
 
   private async managedTarget(actor: CashActor, userId: string) {
     const target = await this.prisma.user.findUnique({ where: { id: userId }, select: EMPLOYEE_SELECT });
     if (!target || target.role === 'PASSENGER') throw new NotFoundException('الموظف غير موجود');
-    if (!permissionsOf(target).every((permission) => actor.permissions.includes(permission))) {
+    if (!holdsEvery(actor, permissionsOf(target))) {
       throw new ForbiddenException('لا يمكنك إدارة موظف تتجاوز صلاحياته صلاحياتك');
     }
     return target;
@@ -269,7 +304,8 @@ export class BranchesService {
     if (target.branchId === branchId) throw new ConflictException('هذا الموظف في الفرع بالفعل');
     const companyWide = actor.permissions.includes('branches.manage') || actor.permissions.includes('employees.manage');
     if (target.branchId && !companyWide) throw new ForbiddenException('هذا الموظف يعمل في فرع آخر، يطلب نقله من الإدارة');
-    return this.prisma.$transaction(async (tx) => {
+    await this.assertInCities(actor, target.branchId, 'هذا الموظف يعمل في فرع مدينة أخرى، يطلب نقله من الإدارة العامة');
+    const result = await this.prisma.$transaction(async (tx) => {
       const branch = await tx.branch.findUnique({ where: { id: branchId } });
       if (!branch?.isActive) throw new BadRequestException('الفرع غير موجود أو موقوف');
       // Whoever managed their previous branch stops doing so when they move.
@@ -278,6 +314,9 @@ export class BranchesService {
       await this.notifications.toUser(tx, 'BRANCH_ASSIGNED', userId, { branchName: branch.name });
       return { success: true };
     });
+    // Another branch may be in another city.
+    await forgetCityAccess(this.redis);
+    return result;
   }
 
   async removeEmployee(actor: CashActor, branchId: string, userId: string) {
@@ -285,21 +324,27 @@ export class BranchesService {
     if (userId === actor.userId) throw new BadRequestException('لا يمكنك إخراج نفسك من الفرع');
     const target = await this.managedTarget(actor, userId);
     if (target.branchId !== branchId) throw new NotFoundException('هذا الموظف ليس في هذا الفرع');
-    return this.prisma.$transaction(async (tx) => {
+    const result = await this.prisma.$transaction(async (tx) => {
       await tx.branch.updateMany({ where: { managerId: userId }, data: { managerId: null } });
       await tx.user.update({ where: { id: userId }, data: { branchId: null } });
       return { success: true };
     });
+    await forgetCityAccess(this.redis);
+    return result;
   }
 
   async setManager(actor: CashActor, branchId: string, userId: string | null) {
     const branch = await this.prisma.branch.findUnique({ where: { id: branchId } });
     if (!branch) throw new NotFoundException('الفرع غير موجود');
+    await this.assertInCities(actor, branchId);
+    let moves = false;
     if (userId) {
       if (!branch.isActive) throw new ConflictException('هذا الفرع موقوف');
-      await this.managedTarget(actor, userId);
+      const target = await this.managedTarget(actor, userId);
+      await this.assertInCities(actor, target.branchId, 'هذا الموظف يعمل في فرع مدينة أخرى، يطلب نقله من الإدارة العامة');
+      moves = target.branchId !== branchId;
     }
-    return this.prisma.$transaction(async (tx) => {
+    const updated = await this.prisma.$transaction(async (tx) => {
       if (userId) {
         // One person, one branch: appointing them moves them here, and their old branch loses its manager.
         await tx.branch.updateMany({ where: { managerId: userId, id: { not: branchId } }, data: { managerId: null } });
@@ -308,6 +353,9 @@ export class BranchesService {
       }
       return tx.branch.update({ where: { id: branchId }, data: { managerId: userId } });
     });
+    // Another branch may be in another city.
+    if (moves) await forgetCityAccess(this.redis);
+    return updated;
   }
 
   async createEmployee(actor: CashActor, branchId: string, dto: CreateBranchEmployeeDto) {

@@ -19,22 +19,22 @@ export class CashController {
   @Get('branches')
   @RequirePermission('cash.view', 'collections.view', 'branches.manage', 'employees.manage')
   @ApiOperation({ summary: 'Branches whose drawer the caller can open; all=true lists every branch for managers' })
-  listBranches(@Req() req, @Query('all') all?: string) {
-    return this.cash.listBranches(req.user, all === 'true');
+  listBranches(@Req() req, @Query('all') all?: string, @Query('cityId') cityId?: string) {
+    return this.cash.listBranches(req.user, all === 'true', typeof cityId === 'string' && cityId ? cityId : undefined);
   }
 
   @Post('branches')
   @RequirePermission('branches.manage')
-  @ApiOperation({ summary: 'Add a branch' })
-  createBranch(@Body() dto: SaveBranchDto) {
-    return this.cash.createBranch(dto);
+  @ApiOperation({ summary: 'Add a branch in a city; it gets its box «صندوق <name>»' })
+  createBranch(@Req() req, @Body() dto: SaveBranchDto) {
+    return this.cash.createBranch(dto, req.user);
   }
 
   @Patch('branches/:id')
   @RequirePermission('branches.manage')
-  @ApiOperation({ summary: 'Rename or deactivate a branch' })
-  updateBranch(@Param('id') id: string, @Body() dto: UpdateBranchDto) {
-    return this.cash.updateBranch(id, dto);
+  @ApiOperation({ summary: 'Rename, recode, move to another city or deactivate a branch' })
+  updateBranch(@Req() req, @Param('id') id: string, @Body() dto: UpdateBranchDto) {
+    return this.cash.updateBranch(id, dto, req.user);
   }
 
   @Get('branches/:branchId/overview')

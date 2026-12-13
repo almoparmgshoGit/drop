@@ -16,7 +16,7 @@ import * as argon2 from 'argon2';
 import * as crypto from 'crypto';
 import { OAuth2Client, TokenPayload } from 'google-auth-library';
 import { PrismaService } from '../../common/services/prisma.service';
-import { permissionsOf } from '../../common/permissions';
+import { EXTRA_RANKS_SELECT, permissionsOf } from '../../common/permissions';
 import { RedisService } from '../../common/services/redis.service';
 import { AppSettingsService } from '../../common/services/app-settings.service';
 import { normalizeSaudiPhone } from '../../common/utils/phone.util';
@@ -25,6 +25,7 @@ import { RealtimeService } from '../../common/services/realtime.service';
 import { WhatsAppError, WhatsAppService } from '../../common/services/whatsapp.service';
 import { NotificationsService } from '../../common/services/notifications.service';
 import { revokedTokenKey } from './jwt.strategy';
+import { ALL_CITIES, CITIES_ALL, cityWhereForBranch, loadCityAccess } from '../../common/utils/city-scope.util';
 
 // Verifying against this when the account doesn't exist keeps response timing identical to a wrong password.
 const DUMMY_PASSWORD_HASH = argon2.hash(crypto.randomBytes(32).toString('hex'));
@@ -57,7 +58,7 @@ export interface PanelLoginOptions {
   deviceToken?: string;
 }
 
-type BranchAccount = { id: string; role: string; branchId: string | null; extraPermissions: string[]; revokedPermissions: string[]; canSupervise?: boolean; canDrive?: boolean; rank: { permissions: string[]; canSupervise?: boolean; canDrive?: boolean; job?: { permissions: string[] } | null } | null };
+type BranchAccount = { id: string; role: string; branchId: string | null; extraPermissions: string[]; revokedPermissions: string[]; canSupervise?: boolean; canDrive?: boolean; rank: { permissions: string[]; canSupervise?: boolean; canDrive?: boolean; job?: { permissions: string[] } | null } | null; extraRanks?: { rank: { permissions: string[]; canSupervise?: boolean; canDrive?: boolean; job?: { permissions: string[] } | null } | null }[] };
 
 /** A refreshed session moves the last-login time only when it is older than this, so frequent refreshes do not each write to the account. */
 const LAST_LOGIN_REFRESH_INTERVAL_MS = 5 * 60 * 1000;
@@ -86,13 +87,14 @@ const AUTH_USER_SELECT = {
   walletBalance: true,
   walletTransportBalance: true,
   branchId: true,
-  branch: { select: { id: true, name: true, city: true } },
+  branch: { select: { id: true, name: true, city: true, cityId: true } },
   extraPermissions: true,
   revokedPermissions: true,
   canSupervise: true,
   canDrive: true,
   cityScope: true,
   rank: { select: { id: true, name: true, permissions: true, canSupervise: true, canDrive: true, job: { select: { tripRole: true, permissions: true } } } },
+  extraRanks: { select: { rank: { select: { id: true, name: true, permissions: true, canSupervise: true, canDrive: true, job: { select: { tripRole: true, permissions: true } } } } } },
 } as const;
 
 @Injectable()
@@ -360,15 +362,21 @@ export class AuthService {
   async sessionBranches(userId: string) {
     const user = await this.prisma.user.findUniqueOrThrow({
       where: { id: userId },
-      select: { id: true, role: true, branchId: true, extraPermissions: true, revokedPermissions: true, canSupervise: true, canDrive: true, rank: { select: { permissions: true, canSupervise: true, canDrive: true, job: { select: { permissions: true } } } } },
+      select: { id: true, role: true, branchId: true, extraPermissions: true, revokedPermissions: true, canSupervise: true, canDrive: true, rank: { select: { permissions: true, canSupervise: true, canDrive: true, job: { select: { permissions: true } } } }, extraRanks: EXTRA_RANKS_SELECT },
     });
     const allBranches = this.worksInEveryBranch(user);
+    // All-branch access stays inside the employee's cities unless they hold cities.all.
+    const cities = allBranches ? await loadCityAccess(this.prisma, user.id, permissionsOf(user)) : ALL_CITIES;
     const branches = await this.prisma.branch.findMany({
-      where: { isActive: true, ...(!allBranches && { id: user.branchId ?? '' }) },
-      select: { id: true, name: true, city: true },
+      where: { isActive: true, ...(!allBranches && { id: user.branchId ?? '' }), ...cityWhereForBranch(cities) },
+      select: { id: true, name: true, city: true, cityId: true, cityRef: { select: { name: true, code: true } } },
       orderBy: { name: 'asc' },
     });
-    return { canSwitch: allBranches, branches };
+    return {
+      canSwitch: allBranches,
+      allCities: cities.all,
+      branches: branches.map(({ cityRef, ...branch }) => ({ ...branch, cityName: cityRef.name, cityCode: cityRef.code })),
+    };
   }
 
   /**
@@ -405,7 +413,7 @@ export class AuthService {
     const user = await this.verifyStaffPassword(rawIdentifier, password, ip);
     const full = await this.prisma.user.findUniqueOrThrow({
       where: { id: user.id },
-      select: { id: true, phone: true, role: true, branchId: true, passwordHash: true, extraPermissions: true, revokedPermissions: true, canSupervise: true, canDrive: true, rank: { select: { permissions: true, canSupervise: true, canDrive: true, job: { select: { permissions: true } } } } },
+      select: { id: true, phone: true, role: true, branchId: true, passwordHash: true, extraPermissions: true, revokedPermissions: true, canSupervise: true, canDrive: true, rank: { select: { permissions: true, canSupervise: true, canDrive: true, job: { select: { permissions: true } } } }, extraRanks: EXTRA_RANKS_SELECT },
     });
     const branch = await this.accountBranch(full);
 
@@ -616,14 +624,33 @@ export class AuthService {
   }
 
   async getMe(userId: string) {
-    const { rank, extraPermissions, revokedPermissions, ...user } = await this.prisma.user.findUniqueOrThrow({ where: { id: userId }, select: AUTH_USER_SELECT });
+    const { rank, extraRanks, extraPermissions, revokedPermissions, ...user } = await this.prisma.user.findUniqueOrThrow({ where: { id: userId }, select: AUTH_USER_SELECT });
+    const ranks = [rank, ...extraRanks.map((held) => held.rank)].filter(Boolean);
+    const permissions = permissionsOf({ role: user.role, rank, extraRanks, extraPermissions, revokedPermissions, canSupervise: user.canSupervise, canDrive: user.canDrive });
+    // «المدن»: the cities the employee works in (every city for cities.all), with their role in each (مدير / أمين صندوق).
+    const allCities = user.role === 'ADMIN' || permissions.includes(CITIES_ALL);
+    const access = user.role === 'PASSENGER' ? null : allCities ? ALL_CITIES : await loadCityAccess(this.prisma, userId, permissions);
+    const [cities, roles] = access
+      ? await Promise.all([
+          this.prisma.city.findMany({
+            where: access.all ? {} : { id: { in: access.cityIds } },
+            select: { id: true, name: true, code: true, kind: true, status: true },
+            orderBy: { name: 'asc' },
+          }),
+          this.prisma.cityStaff.findMany({ where: { userId }, select: { cityId: true, role: true } }),
+        ])
+      : [[], []];
     return {
       ...user,
       rank: rank && { id: rank.id, name: rank.name },
-      permissions: permissionsOf({ role: user.role, rank, extraPermissions, revokedPermissions, canSupervise: user.canSupervise, canDrive: user.canDrive }),
+      // Every rank the employee holds; the first is the primary one (rank above).
+      ranks: ranks.map((held, index) => ({ id: held.id, name: held.name, primary: index === 0 && !!rank })),
+      permissions,
+      allCities,
+      cities: cities.map((city) => ({ ...city, role: roles.find((row) => row.cityId === city.id)?.role ?? null })),
       // What the crew app shows: a driver who also supervises gets the supervisor's tools, by their job or by their mark.
-      supervises: user.canSupervise || !!rank?.canSupervise || rank?.job.tripRole === 'SUPERVISOR',
-      drives: user.canDrive || !!rank?.canDrive || rank?.job.tripRole === 'DRIVER',
+      supervises: user.canSupervise || ranks.some((held) => held.canSupervise || held.job.tripRole === 'SUPERVISOR'),
+      drives: user.canDrive || ranks.some((held) => held.canDrive || held.job.tripRole === 'DRIVER'),
     };
   }
 

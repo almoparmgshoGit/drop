@@ -1,5 +1,5 @@
 import { Type } from 'class-transformer';
-import { IsIn, IsInt, IsOptional, IsString, Length, Matches, Min, ValidateIf } from 'class-validator';
+import { IsIn, IsInt, IsOptional, IsString, Length, Matches, MaxLength, Min, ValidateIf } from 'class-validator';
 
 const MONTH = /^\d{4}-(0[1-9]|1[0-2])$/;
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
@@ -50,4 +50,10 @@ export class TaxReportQuery {
   @IsOptional()
   @Matches(/^\d{4}-Q[1-4]$/, { message: 'الربع غير صحيح' })
   quarter?: string;
+
+  /** One city's branches only (checked against the employee's cities). */
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  cityId?: string;
 }

@@ -14,6 +14,8 @@ import { EXPENSE_CATEGORY_LABELS } from '../closings/general-expenses.service';
 import { AccountView, CreateCategoryDto, CreateEntryDto, TripAccountsQuery, UpdateCategoryDto, UpdateTaxFlagsDto } from './trip-accounts.dto';
 import { cityTripWhere, servedCity } from '../../common/utils/branch-city.util';
 import { branchLimitOf, FINANCE_ALL_BRANCHES, ScopedActor } from '../../common/utils/branch-scope.util';
+import { assertCityMonthOpen } from '../closings/period-lock';
+import { loadCityAccess, scopedCityIds } from '../../common/utils/city-scope.util';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const BY_TRIP_LIMIT = 100;
@@ -87,8 +89,8 @@ const ACCOUNT_SELECT = {
       expenses: { where: { voidedAt: null }, select: { amount: true, category: { select: { group: true } } } },
     },
   },
-  /** Expenses recorded on the expenses page or by a posted payment voucher with this trip named: the trip's own costs. */
-  generalExpenses: { where: { voidedAt: null }, select: { amount: true } },
+  /** Expenses recorded on the expenses page or by a posted payment voucher with this trip named: the trip's own costs (approved ones only). */
+  generalExpenses: { where: { voidedAt: null, status: 'APPROVED' }, select: { amount: true } },
   /** Income the crew recorded on the bus (extra luggage and the like): revenue from the moment it is recorded, cash or card. */
   incomes: { where: { voidedAt: null }, select: { amount: true } },
 } satisfies Prisma.TripSelect;
@@ -199,7 +201,7 @@ export const columnOf = (booking: { source: string; branchId: string | null; mar
   booking.source === 'APP' ? APP_COLUMN : booking.branchId ?? (booking.marketerId ? MARKETERS_COLUMN : HQ_COLUMN);
 
 /** Shares `total` by `weights`, rounding so the parts add up to it exactly (the largest weight takes the halalas left over). */
-function shareOut(total: number, weights: Map<string, number>) {
+export function shareOut(total: number, weights: Map<string, number>) {
   const sum = [...weights.values()].reduce((a, b) => a + b, 0);
   const parts = new Map<string, number>();
   if (sum <= 0) return parts;
@@ -222,7 +224,7 @@ export const RUNNING_EXPENSES_SELECT = {
   custodies: {
     select: { status: true, spentAmount: true, expenses: { where: { voidedAt: null }, select: { amount: true, category: { select: { group: true } } } } },
   },
-  generalExpenses: { where: { voidedAt: null }, select: { amount: true } },
+  generalExpenses: { where: { voidedAt: null, status: 'APPROVED' }, select: { amount: true } },
 } satisfies Prisma.TripSelect;
 
 /**
@@ -380,7 +382,7 @@ const ON_ACCOUNTS_PAGE: Prisma.TripWhereInput = {
     { tripStatus: { in: ['PUBLISHED', 'COMPLETED'] } },
     { tripStatus: 'CANCELLED', accountEntries: { some: { voidedAt: null } } },
     { tripStatus: 'CANCELLED', custodies: { some: { status: 'SETTLED' } } },
-    { tripStatus: 'CANCELLED', generalExpenses: { some: { voidedAt: null } } },
+    { tripStatus: 'CANCELLED', generalExpenses: { some: { voidedAt: null, status: 'APPROVED' } } },
     { tripStatus: 'CANCELLED', reverseTrip: { tripStatus: { in: ['PUBLISHED', 'COMPLETED'] } } },
   ],
 };
@@ -439,9 +441,11 @@ export class TripAccountsService {
     return branchId ? this.cash.generalExpenseDrawer(tx, actor, branchId) : null;
   }
 
-  async list(query: TripAccountsQuery, actor?: { userId: string }) {
+  async list(query: TripAccountsQuery, actor?: ScopedActor) {
     // «نطاق المدن»: an employee sees the accounts of their cities' trips only.
     const cities = actor?.userId ? await servedCity(this.prisma, actor) : null;
+    // The trips their cities own (or the one city asked for, checked).
+    const owners = await this.ownerCities(actor, query.cityId);
     // A trip whose bus has a price for its route shows that rent here without anyone entering it on the account.
     await fillContractRent(this.prisma, { busId: { not: null } });
     const view = query.view ?? 'trip';
@@ -460,6 +464,7 @@ export class TripAccountsService {
           : []),
         ON_ACCOUNTS_PAGE,
         ...(cities ? [cityTripWhere(cities)] : []),
+        ...(owners ? [{ ownerCityId: { in: owners } }] : []),
       ],
     };
 
@@ -530,15 +535,16 @@ export class TripAccountsService {
    * Profit on money actually received, for the trips list: what paid bookings brought in (after refunds), plus other income,
    * less the trip's costs as they stand. Unlike the accounts page's net, an unpaid seat adds nothing here yet.
    */
-  async currentProfits(actor?: ScopedActor) {
+  async currentProfits(actor?: ScopedActor, cityId?: string) {
     const cities = actor?.userId ? await servedCity(this.prisma, actor) : null;
-    // Without finance.all_branches the collectors column shows their own branch's money only.
+    const owners = await this.ownerCities(actor, cityId);
+    // Without finance.all_branches the collectors column shows the money of the branches in reach only.
     const money = await branchLimitOf(this.prisma, actor, FINANCE_ALL_BRANCHES);
     const trips = await this.prisma.trip.findMany({
       where: {
         reverseOfTripId: null,
         OR: [{ tripStatus: { in: ['PUBLISHED', 'COMPLETED'] } }, { reverseTrip: { tripStatus: { in: ['PUBLISHED', 'COMPLETED'] } } }],
-        ...(cities && { AND: [cityTripWhere(cities)] }),
+        AND: [...(cities ? [cityTripWhere(cities)] : []), ...(owners ? [{ ownerCityId: { in: owners } }] : [])],
       },
       select: JOURNEY_SELECT,
     });
@@ -547,7 +553,10 @@ export class TripAccountsService {
       // remaining: what its bookings still owe (المتبقي للتحصيل), for the trips list's optional column.
       return { collected: sar(figures.collected), remaining: sar(figures.remaining), expenses: sar(figures.expenses), profit: sar(paid - figures.expenses) };
     };
-    const collectors = await this.collectorsByTrip(trips.flatMap((trip) => legsOf(trip).map((leg) => leg.id)), money.all ? undefined : money.branchId);
+    const collectors = await this.collectorsByTrip(
+      trips.flatMap((trip) => legsOf(trip).map((leg) => leg.id)),
+      money.all ? undefined : money.branchIds.length ? money.branchIds : money.branchId,
+    );
     // The journey's profit sits on its way there; the way back shows its own share and which journey it belongs to.
     return Object.fromEntries(
       trips.flatMap((trip) => {
@@ -572,7 +581,7 @@ export class TripAccountsService {
    * Who took each trip's money at a branch: every employee with the branch they took it at, by payment method,
    * and how much of it was for bookings made at another branch. Money paid in the app is a line of its own.
    */
-  private async collectorsByTrip(tripIds: string[], onlyBranch?: string | null) {
+  private async collectorsByTrip(tripIds: string[], onlyBranch?: string | string[] | null) {
     const result = new Map<string, Collector[]>();
     if (tripIds.length === 0) return result;
     // onlyBranch (an employee held to one branch): the money taken at that branch only; the app's online money belongs to
@@ -580,7 +589,7 @@ export class TripAccountsService {
     const own = onlyBranch !== undefined;
     const [collections, online] = await Promise.all([
       this.prisma.bookingCollection.findMany({
-        where: { booking: { tripId: { in: tripIds } }, ...(own && { branchId: onlyBranch }) },
+        where: { booking: { tripId: { in: tripIds } }, ...(own && { branchId: Array.isArray(onlyBranch) ? { in: onlyBranch } : onlyBranch }) },
         select: {
           amount: true,
           method: true,
@@ -628,6 +637,9 @@ export class TripAccountsService {
    * one of the employee's cities. A missing trip stays not found. No actor (an internal caller): no limit.
    */
   async assertTripReach(actor: ScopedActor | null | undefined, tripId: string) {
+    // A trip another city owns: its accounts are that city's (selling it is not managing its money).
+    const owners = await this.ownerCities(actor);
+    if (owners && (await this.prisma.trip.count({ where: { id: tripId, ownerCityId: { notIn: owners } } }))) throw new ForbiddenException('حساب هذه الرحلة يخص مدينة أخرى');
     const cities = actor?.userId ? await servedCity(this.prisma, actor) : null;
     if (!cities) return;
     const reach = await this.prisma.trip.count({
@@ -635,6 +647,21 @@ export class TripAccountsService {
     });
     if (reach) return;
     if (await this.prisma.trip.count({ where: { id: tripId } })) throw new ForbiddenException('حساب هذه الرحلة خارج نطاق مدنك');
+  }
+
+  /**
+   * The cities whose trips' accounts an employee reaches (Trip.ownerCityId): the one asked for once checked, or their own
+   * cities. undefined: every city (cities.all, or an internal caller).
+   */
+  private async ownerCities(actor: ScopedActor | null | undefined, requested?: string | null): Promise<string[] | undefined> {
+    if (!actor?.userId) return requested ? [requested] : undefined;
+    const access =
+      actor.cityIds === null
+        ? { all: true as const }
+        : Array.isArray(actor.cityIds)
+          ? { all: false as const, cityIds: actor.cityIds, branchIds: actor.cityBranchIds ?? [] }
+          : await loadCityAccess(this.prisma, actor.userId, actor.allPermissions ?? actor.permissions);
+    return scopedCityIds(access, requested);
   }
 
   /** The same, for a line of an account. */
@@ -682,7 +709,7 @@ export class TripAccountsService {
       this.ledger.vatRate(this.prisma),
       // Recorded on the expenses page (or by a posted payment voucher) with this trip named: the trip's own costs, inside its «أخرى» and its profit.
       this.prisma.generalExpense.findMany({
-        where: { tripId: id, voidedAt: null, ...(!money.all && { branchId: money.branchId }) },
+        where: { tripId: id, voidedAt: null, status: 'APPROVED', ...(!money.all && { branchId: money.branchIds.length ? { in: money.branchIds } : money.branchId }) },
         orderBy: [{ spentOn: 'desc' }, { number: 'desc' }],
         select: { id: true, number: true, category: true, description: true, supplierName: true, amount: true, spentOn: true, branch: { select: { name: true } } },
       }),
@@ -785,7 +812,7 @@ export class TripAccountsService {
     if (repeated) return repeated;
 
     const [trip, category, vatRate] = await Promise.all([
-      this.prisma.trip.findUnique({ where: { id: tripId }, select: { tripStatus: true } }),
+      this.prisma.trip.findUnique({ where: { id: tripId }, select: { tripStatus: true, ownerCityId: true } }),
       this.prisma.accountCategory.findUnique({ where: { id: dto.categoryId } }),
       this.ledger.vatRate(this.prisma),
     ]);
@@ -801,6 +828,8 @@ export class TripAccountsService {
     const day = riyadhDayRange(dto.spentOn);
     if (!day) throw new BadRequestException('التاريخ غير صحيح');
     if (day.start > new Date()) throw new BadRequestException('لا يمكن تسجيل مصروف بتاريخ لاحق');
+    // A month the owner locked in the trip's city closing takes no new entry.
+    await assertCityMonthOpen(this.prisma, trip.ownerCityId, dto.spentOn);
 
     // Only an expense with a tax invoice behind it reduces the VAT owed. A line inside the rent or a hotel bill is covered by that bill's own invoice.
     const taxInvoice = dto.hasTaxInvoice && category.group !== 'INCOME' && !insideBill({ chargedTo, settlement }, true);
@@ -859,9 +888,10 @@ export class TripAccountsService {
   }
 
   async voidEntry(actor: CashActor, id: string, reason: string) {
-    const entry = await this.prisma.tripAccountEntry.findUnique({ where: { id }, select: { tripId: true, amount: true } });
+    const entry = await this.prisma.tripAccountEntry.findUnique({ where: { id }, select: { tripId: true, amount: true, spentOn: true, trip: { select: { ownerCityId: true } } } });
     if (!entry) throw new NotFoundException('هذا القيد غير موجود');
     await this.assertAccountOpen(entry.tripId);
+    await assertCityMonthOpen(this.prisma, entry.trip.ownerCityId, entry.spentOn);
     return this.prisma.$transaction(async (tx) => {
       const voided = await tx.tripAccountEntry.updateMany({
         where: { id, voidedAt: null },
@@ -1027,7 +1057,11 @@ export class TripAccountsService {
     // Without finance.all_branches: their own branch's column only (the head office: the columns that are no branch).
     const money = await branchLimitOf(this.prisma, actor, FINANCE_ALL_BRANCHES);
     const NOT_BRANCH = [APP_COLUMN, HQ_COLUMN, SHARED_COLUMN, MARKETERS_COLUMN];
-    const rows = money.all ? all : all.filter((row) => (money.branchId ? row.columnKey === money.branchId : NOT_BRANCH.includes(row.columnKey)));
+    const rows = money.all
+      ? all
+      : all.filter((row) =>
+          money.branchIds.length ? money.branchIds.includes(row.columnKey) : money.branchId ? row.columnKey === money.branchId : NOT_BRANCH.includes(row.columnKey),
+        );
     const totals = new Map<string, { columnKey: string; columnName: string; revenue: number; costs: number; net: number }>();
     for (const row of rows) {
       const total = totals.get(row.columnKey) ?? { columnKey: row.columnKey, columnName: row.columnName, revenue: 0, costs: 0, net: 0 };

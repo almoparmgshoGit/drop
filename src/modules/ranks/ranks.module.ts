@@ -1,10 +1,10 @@
 import { BadRequestException, Body, ConflictException, Controller, Delete, ForbiddenException, Get, Injectable, Logger, Module, NotFoundException, OnModuleDestroy, OnModuleInit, Param, Post, Put, Req } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { ArrayUnique, IsArray, IsBoolean, IsEnum, IsIn, IsNotEmpty, IsNumber, IsOptional, IsString, Length, Max, MaxLength, Min } from 'class-validator';
-import { JobTripRole, Role } from '@prisma/client';
+import { JobTripRole, Prisma, Role } from '@prisma/client';
 import { PrismaService } from '../../common/services/prisma.service';
 import { RequirePermission } from '../../common/decorators/auth.decorators';
-import { ALL_PERMISSIONS, DRIVER_JOB_ID, MARKETER_JOB_ID, PERMISSION_APPS, PERMISSION_GROUPS_BY_APP, SUPERVISOR_JOB_ID, permissionsOf, setCrewJobPermissions } from '../../common/permissions';
+import { ALL_SCOPED_PERMISSIONS, DRIVER_JOB_ID, MARKETER_JOB_ID, PERMISSION_GROUPS_BY_APP, PROGRAM_LABELS, SUPERVISOR_JOB_ID, holdsEvery, permissionsOf, setCrewJobPermissions } from '../../common/permissions';
 
 class CreateRankDto {
   @IsString()
@@ -22,7 +22,7 @@ class CreateRankDto {
 
   @IsArray()
   @ArrayUnique()
-  @IsIn(ALL_PERMISSIONS, { each: true })
+  @IsIn(ALL_SCOPED_PERMISSIONS, { each: true })
   permissions: string[];
 
   /** Holders can be put on trips as supervisors / drivers, whatever their job. */
@@ -61,7 +61,7 @@ class UpdateRankDto {
   @IsOptional()
   @IsArray()
   @ArrayUnique()
-  @IsIn(ALL_PERMISSIONS, { each: true })
+  @IsIn(ALL_SCOPED_PERMISSIONS, { each: true })
   permissions?: string[];
 
   @IsOptional()
@@ -97,7 +97,7 @@ class CreateJobTypeDto {
   @IsOptional()
   @IsArray()
   @ArrayUnique()
-  @IsIn(ALL_PERMISSIONS, { each: true })
+  @IsIn(ALL_SCOPED_PERMISSIONS, { each: true })
   permissions?: string[];
 }
 
@@ -119,12 +119,13 @@ class UpdateJobTypeDto {
   @IsOptional()
   @IsArray()
   @ArrayUnique()
-  @IsIn(ALL_PERMISSIONS, { each: true })
+  @IsIn(ALL_SCOPED_PERMISSIONS, { each: true })
   permissions?: string[];
 }
 
 interface RankActor {
   permissions: string[];
+  allPermissions?: string[];
 }
 
 /** The account type behind a job: only drivers differ, every other job is a staff account. */
@@ -165,15 +166,35 @@ class RanksService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  list() {
-    return this.prisma.rank.findMany({
+  /** _count.users: employees holding the rank as their primary rank; _count.extraHolders: as an additional rank; holders: both. */
+  async list() {
+    const ranks = await this.prisma.rank.findMany({
       orderBy: [{ isSystem: 'desc' }, { createdAt: 'asc' }],
-      include: { job: { select: { id: true, name: true, tripRole: true, permissions: true } }, _count: { select: { users: true } } },
+      include: { job: { select: { id: true, name: true, tripRole: true, permissions: true } }, _count: { select: { users: true, extraHolders: true } } },
     });
+    return ranks.map((rank) => ({ ...rank, holders: rank._count.users + rank._count.extraHolders }));
+  }
+
+  /**
+   * Employees holding the rank (as their primary rank or an additional one) who would stop working trips in this role
+   * once the rank no longer gives it: not marked on their account, and no other rank of theirs (or its job) gives it.
+   */
+  private losingRole(rankId: string, role: 'SUPERVISOR' | 'DRIVER'): Prisma.UserWhereInput {
+    const mark = role === 'SUPERVISOR' ? { canSupervise: true } : { canDrive: true };
+    return {
+      OR: [{ rankId }, { extraRanks: { some: { rankId } } }],
+      ...(role === 'SUPERVISOR' ? { canSupervise: false } : { canDrive: false }),
+      NOT: [
+        { rank: { job: { tripRole: role } } },
+        { rank: { id: { not: rankId }, ...mark } },
+        { extraRanks: { some: { rankId, rank: { job: { tripRole: role } } } } },
+        { extraRanks: { some: { rankId: { not: rankId }, rank: { OR: [mark, { job: { tripRole: role } }] } } } },
+      ],
+    };
   }
 
   private assertWithinOwnAccess(actor: RankActor, permissions: string[]) {
-    if (!permissions.every((permission) => actor.permissions.includes(permission))) {
+    if (!holdsEvery(actor, permissions)) {
       throw new ForbiddenException('لا يمكنك إدارة رتبة تتجاوز صلاحياتك');
     }
   }
@@ -210,7 +231,7 @@ class RanksService implements OnModuleInit, OnModuleDestroy {
    */
   private async assertRoleRemovable(rankId: string, role: 'SUPERVISOR' | 'DRIVER') {
     const upcoming = { tripStatus: { in: ['DRAFT', 'PUBLISHED'] as ('DRAFT' | 'PUBLISHED')[] }, arrivalTime: { gte: new Date() } };
-    const holder = { rankId, ...(role === 'SUPERVISOR' ? { canSupervise: false } : { canDrive: false }), NOT: { rank: { job: { tripRole: role } } } };
+    const holder = this.losingRole(rankId, role);
     const open =
       role === 'SUPERVISOR'
         ? await this.prisma.tripSupervisor.findFirst({ where: { user: holder, trip: upcoming }, select: { trip: { select: { tripCode: true } }, user: { select: { name: true } } } })
@@ -242,7 +263,7 @@ class RanksService implements OnModuleInit, OnModuleDestroy {
       // Moving a rank to another job can change the account type of everyone holding it.
       if (role) await tx.user.updateMany({ where: { rankId: id }, data: { role } });
       // Holders who no longer drive by any means stop holding a bus.
-      if (stopsDriving) await tx.bus.updateMany({ where: { fixedDriver: { rankId: id, canDrive: false, NOT: { rank: { job: { tripRole: 'DRIVER' } } } } }, data: { fixedDriverId: null } });
+      if (stopsDriving) await tx.bus.updateMany({ where: { fixedDriver: this.losingRole(id, 'DRIVER') }, data: { fixedDriverId: null } });
       // A draft payroll priced trips at the old allowance.
       if (dto.tripAllowance !== undefined) await tx.payrollRun.updateMany({ where: { status: 'DRAFT' }, data: { stale: true } });
       return tx.rank.update({
@@ -254,8 +275,9 @@ class RanksService implements OnModuleInit, OnModuleDestroy {
 
   async remove(actor: RankActor, id: string) {
     await this.editable(actor, id);
-    const users = await this.prisma.user.count({ where: { rankId: id } });
+    const [users, extraHolders] = await Promise.all([this.prisma.user.count({ where: { rankId: id } }), this.prisma.userRank.count({ where: { rankId: id } })]);
     if (users > 0) throw new ConflictException('انقل موظفي هذه الرتبة إلى رتبة أخرى قبل حذفها');
+    if (extraHolders > 0) throw new ConflictException(`هذه الرتبة رتبة إضافية لـ ${extraHolders} من الموظفين، أزلها من حساباتهم قبل حذفها`);
     await this.prisma.rank.delete({ where: { id } });
     return { success: true };
   }
@@ -277,8 +299,9 @@ class RanksService implements OnModuleInit, OnModuleDestroy {
   }
 
   async createJob(actor: RankActor, dto: CreateJobTypeDto) {
-    if (dto.permissions) this.assertWithinOwnAccess(actor, dto.permissions);
-    return this.prisma.jobType.create({ data: { ...dto, name: dto.name.trim() } });
+    // Permissions are set on the job's ranks, program by program; a new job holds none of its own.
+    const { permissions: _ignored, ...fields } = dto;
+    return this.prisma.jobType.create({ data: { ...fields, name: dto.name.trim() } });
   }
 
   private async editableJob(id: string) {
@@ -290,6 +313,12 @@ class RanksService implements OnModuleInit, OnModuleDestroy {
 
   async updateJob(actor: RankActor, id: string, dto: UpdateJobTypeDto) {
     const job = await this.editableJob(id);
+    // Only the supervisor's and the driver's jobs hold permissions (what employees marked as one take); every other
+    // job's are set on its ranks.
+    if (dto.permissions && id !== SUPERVISOR_JOB_ID && id !== DRIVER_JOB_ID) {
+      if (dto.permissions.length) throw new BadRequestException('صلاحيات هذه الوظيفة تُحدَّد من رتبها في صفحة الرتب');
+      delete dto.permissions;
+    }
     if (dto.permissions) {
       // Neither what is given nor what is taken away may go beyond the editor's own permissions.
       const changed = [...dto.permissions.filter((p) => !job.permissions.includes(p)), ...job.permissions.filter((p) => !dto.permissions!.includes(p))];
@@ -341,7 +370,7 @@ class RanksController {
   @RequirePermission('employees.view', 'branches.staff')
   @ApiOperation({ summary: 'The programs permissions are grouped under on the jobs screen' })
   permissionApps() {
-    return PERMISSION_APPS;
+    return PROGRAM_LABELS;
   }
 
   @Post()

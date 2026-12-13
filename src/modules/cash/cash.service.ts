@@ -4,10 +4,14 @@ import { BookingEventsService } from '../../common/services/booking-events.servi
 import { InvoiceLedgerService } from '../../common/services/invoice-ledger.service';
 import { formatSar, NotificationsService } from '../../common/services/notifications.service';
 import { PrismaService } from '../../common/services/prisma.service';
+import { RedisService } from '../../common/services/redis.service';
+import { forgetCityAccess } from '../auth/jwt.strategy';
 import { halalas, paymentFigures } from '../../common/utils/payment.util';
 import { startOfRiyadhMonth } from '../../common/utils/time.util';
 import { toHalalas, toSar } from '../bookings/bookings.service';
-import { permissionsOf } from '../../common/permissions';
+import { EXTRA_RANKS_SELECT, permissionsOf } from '../../common/permissions';
+import { assertBranchInCity, assertCity, cityWhereForBranch } from '../../common/utils/city-scope.util';
+import { actorCityAccess, branchBoxName, cityBoxOf, ensureBranchBox, ensureCashierBox } from './cash-box.util';
 import { CloseSessionDto, HandOverDto, IssueCustodyDto, ReceiveHandoverDto, OpenCashierBoxDto, OpenSessionDto, SaveBranchDto, SettleCustodyDto, UpdateBranchDto } from './cash.dto';
 
 type Db = Prisma.TransactionClient;
@@ -17,6 +21,10 @@ export interface CashActor {
   role: string;
   name?: string | null;
   permissions: string[];
+  /** Set by the JWT strategy: what they hold in any program, and their cities (null = every city). */
+  allPermissions?: string[];
+  cityIds?: string[] | null;
+  cityBranchIds?: string[] | null;
 }
 
 export interface UploadedInvoice {
@@ -81,7 +89,7 @@ export const cleanFileName = (name: string) => {
 
 /** A cashier's box is for whoever registers bookings at the branch. */
 const CASHIER_PERMISSION = 'bookings.create';
-const HOLDER_FIELDS = { id: true, name: true, role: true, extraPermissions: true, revokedPermissions: true, canSupervise: true, canDrive: true, rank: { select: { permissions: true, canSupervise: true, canDrive: true, job: { select: { permissions: true } } } } } satisfies Prisma.UserSelect;
+const HOLDER_FIELDS = { id: true, name: true, role: true, extraPermissions: true, revokedPermissions: true, canSupervise: true, canDrive: true, rank: { select: { permissions: true, canSupervise: true, canDrive: true, job: { select: { permissions: true } } } }, extraRanks: EXTRA_RANKS_SELECT } satisfies Prisma.UserSelect;
 
 type Balance = Awaited<ReturnType<CashService['balanceOf']>>;
 const linesOf = (balance: Balance) => ({
@@ -101,6 +109,8 @@ const linesOf = (balance: Balance) => ({
   vouchersIn: toSar(balance.vouchersIn),
   vouchersOut: toSar(balance.vouchersOut),
   tripIncome: toSar(balance.tripIncome),
+  cityFunding: toSar(balance.cityFunding),
+  cityTransfers: toSar(balance.cityTransfers),
   expected: toSar(balance.expected),
 });
 
@@ -124,6 +134,7 @@ const CUSTODY_ROW = {
   settledByName: true,
   settledAt: true,
   trip: { select: { tripCode: true } },
+  issuedSession: { select: { kind: true, holderName: true } },
   attachments: { select: { id: true, fileName: true, mimeType: true, size: true }, orderBy: { createdAt: 'asc' } },
   expenses: {
     orderBy: [{ spentOn: 'desc' }, { createdAt: 'desc' }],
@@ -152,27 +163,56 @@ export class CashService {
     private notifications: NotificationsService,
     private events: BookingEventsService,
     private invoices: InvoiceLedgerService,
+    private redis: RedisService,
   ) {}
 
   // ---------------------------------------------------------------- branches
 
   /** Drawers the caller can open, unless a branch or employee manager asks for every branch to administer. */
-  async listBranches(actor: CashActor, forAdministration = false) {
+  async listBranches(actor: CashActor, forAdministration = false, cityId?: string) {
     const administers = forAdministration && ['branches.manage', 'employees.manage'].some((p) => actor.permissions.includes(p));
+    const include = { cityRef: { select: { id: true, name: true, code: true, kind: true } } } satisfies Prisma.BranchInclude;
     if (administers || actor.permissions.includes('cash.all_branches')) {
-      return this.prisma.branch.findMany({ orderBy: [{ isActive: 'desc' }, { name: 'asc' }] });
+      // «كل الفروع» reaches every branch of the employee's own cities, unless they hold every city.
+      const limit = await actorCityAccess(this.prisma, actor);
+      if (cityId) assertCity(limit, cityId);
+      return this.prisma.branch.findMany({ where: { ...cityWhereForBranch(limit), ...(cityId && { cityId }) }, include, orderBy: [{ isActive: 'desc' }, { name: 'asc' }] });
     }
-    const me = await this.prisma.user.findUnique({ where: { id: actor.userId }, select: { branch: true } });
-    return me?.branch ? [me.branch] : [];
+    const me = await this.prisma.user.findUnique({ where: { id: actor.userId }, select: { branch: { include } } });
+    return me?.branch && (!cityId || me.branch.cityId === cityId) ? [me.branch] : [];
   }
 
-  createBranch(dto: SaveBranchDto) {
-    return this.prisma.branch.create({ data: dto });
+  /** A new branch belongs to a city (the caller's own when they hold only one and send none), and gets its box «صندوق <name>». */
+  async createBranch(dto: SaveBranchDto, actor?: CashActor) {
+    const { cityId: requested, ...data } = dto;
+    const created = await this.prisma.$transaction(async (tx) => {
+      const limit = actor ? await actorCityAccess(tx, actor) : null;
+      const cityId = requested ?? (limit && !limit.all && limit.cityIds.length ? limit.cityIds[0] : undefined);
+      let cityName: string | undefined;
+      if (cityId) {
+        if (limit) assertCity(limit, cityId);
+        const city = await tx.city.findUnique({ where: { id: cityId }, select: { name: true, status: true } });
+        if (!city) throw new NotFoundException('المدينة غير موجودة');
+        if (city.status !== 'ACTIVE') throw new ConflictException('هذه المدينة موقوفة');
+        cityName = city.name;
+      }
+      // The free-text city stays the operational scope (trips by city name), kept in step with the city it belongs to.
+      const branch = await tx.branch.create({ data: { ...data, ...(cityId && { cityId, city: cityName }) } });
+      await ensureBranchBox(tx, branch);
+      return branch;
+    }, TX_OPTIONS);
+    // Every city's branch list changed: the cached city access of every user is stale.
+    await forgetCityAccess(this.redis);
+    return created;
   }
 
-  async updateBranch(id: string, dto: UpdateBranchDto) {
-    return this.prisma.$transaction(async (tx) => {
-      await this.lockBranch(tx, id);
+  async updateBranch(id: string, dto: UpdateBranchDto, actor?: CashActor) {
+    const { cityId, ...data } = dto;
+    let moved = false;
+    const result = await this.prisma.$transaction(async (tx) => {
+      const branch = await this.lockBranch(tx, id);
+      const limit = actor ? await actorCityAccess(tx, actor) : null;
+      if (limit) assertCity(limit, branch.cityId);
       if (dto.isActive === false) {
         const [openSessions, openCustodies] = await Promise.all([
           tx.cashSession.count({ where: { branchId: id, status: 'OPEN' } }),
@@ -181,8 +221,30 @@ export class CashService {
         if (openSessions) throw new ConflictException('أقفل صندوق الفرع قبل إيقافه');
         if (openCustodies) throw new ConflictException('سوِّ عهد الفرع المفتوحة قبل إيقافه');
       }
-      return tx.branch.update({ where: { id }, data: dto });
+      let move: { cityId: string; city: string } | undefined;
+      if (cityId && cityId !== branch.cityId) {
+        if (limit) assertCity(limit, cityId);
+        const city = await tx.city.findUnique({ where: { id: cityId }, select: { name: true, status: true } });
+        if (!city) throw new NotFoundException('المدينة غير موجودة');
+        if (city.status !== 'ACTIVE') throw new ConflictException('هذه المدينة موقوفة');
+        // Its money belongs to one city at a time: nothing may be open or on its way when it moves.
+        const [openSessions, pending] = await Promise.all([
+          tx.cashSession.count({ where: { branchId: id, status: 'OPEN' } }),
+          tx.cashRemittance.count({ where: { status: 'PENDING', OR: [{ branchId: id }, { toBranchId: id }] } }),
+        ]);
+        if (openSessions) throw new ConflictException('أقفل صناديق الفرع المفتوحة قبل نقله إلى مدينة أخرى');
+        if (pending) throw new ConflictException('للفرع تحويلات بانتظار الاستلام، استلمها أو اسحبها قبل نقله إلى مدينة أخرى');
+        move = { cityId, city: city.name };
+      }
+      const updated = await tx.branch.update({ where: { id }, data: { ...data, ...move } });
+      const box = await ensureBranchBox(tx, updated);
+      // A box still under its default name follows the branch's new name.
+      if (data.name && data.name !== branch.name && box.name === branchBoxName(branch.name)) await tx.cashBox.update({ where: { id: box.id }, data: { name: branchBoxName(data.name) } });
+      moved = !!move || (data.code !== undefined && data.code !== branch.code);
+      return updated;
     }, TX_OPTIONS);
+    if (moved) await forgetCityAccess(this.redis);
+    return result;
   }
 
   // ---------------------------------------------------------------- reading
@@ -211,8 +273,50 @@ export class CashService {
     // A drawer left open from an earlier day has to be closed before it can take new movements.
     const withCurrent = (row: CashSession) => ({ ...row, isCurrent: row.status === 'OPEN' && dateOnly(row.businessDate) === riyadhToday() });
     const mine = cashierBoxes.find((box) => box.holderId === actor.userId && box.status === 'OPEN');
+    const city = await this.prisma.city.findUnique({ where: { id: branch.cityId }, select: { id: true, name: true, code: true } });
+    const registry = await ensureBranchBox(this.prisma, branch);
+    const cityBox = await cityBoxOf(this.prisma, branch.cityId);
+    const safe = await this.branchSafeBalance(this.prisma, branchId);
+    const cap = registry.cashCap === null ? null : toHalalas(registry.cashCap);
+    const [fundings, outgoing, lastTransfer] = await Promise.all([
+      this.prisma.cashRemittance.findMany({ where: { kind: 'CITY_TO_BRANCH', toBranchId: branchId, status: 'PENDING' }, orderBy: { createdAt: 'asc' } }),
+      this.prisma.cashRemittance.findMany({ where: { branchId, status: 'PENDING' }, orderBy: { createdAt: 'asc' } }),
+      this.prisma.cashRemittance.findFirst({ where: { branchId, status: { not: 'CANCELLED' } }, orderBy: { createdAt: 'desc' }, select: { createdAt: true } }),
+    ]);
+    const transferRow = (row: (typeof fundings)[number]) => ({
+      id: row.id,
+      serial: row.serial ?? `TR-${String(row.number).padStart(4, '0')}`,
+      kind: row.kind,
+      method: row.method,
+      amount: Number(row.amount),
+      note: row.note,
+      createdById: row.createdById,
+      createdByName: row.createdByName,
+      createdAt: row.createdAt,
+    });
     return {
       branch,
+      /** «صندوق <branch>»: the branch's main box as the pages name it. */
+      mainBoxName: branchBoxName(branch.name),
+      city,
+      /** The branch's box in the registry with its live balance: the open drawer's expected cash, else the safe after the last closing. */
+      box: {
+        id: registry.id,
+        name: registry.name,
+        status: registry.status,
+        responsibleId: registry.responsibleId,
+        cashCap: cap === null ? null : toSar(cap),
+        balance: toSar(safe.balance),
+        open: safe.open,
+        overCap: cap !== null && safe.balance > cap,
+        nearCap: cap !== null && safe.balance <= cap && safe.balance >= cap * 0.8,
+        lastTransferAt: lastTransfer?.createdAt ?? null,
+      },
+      cityBox: { id: cityBox.id, name: cityBox.name },
+      /** Fundings the city box sent here, waiting for the treasurer to count and receive them into today's open drawer. */
+      pendingFundings: fundings.map((row) => ({ ...transferRow(row), fromName: cityBox.name })),
+      /** What this branch sent and is still on its way (to the city box, the owner or the bank). */
+      outgoingTransfers: outgoing.map(transferRow),
       /** Whether the caller runs this branch's main box and opens and closes its cashiers' boxes. */
       canManage: manages,
       session: session && withCurrent(session),
@@ -237,7 +341,7 @@ export class CashService {
   }
 
   async listCustodies(actor: CashActor, branchId: string, page = 1, limit = 20) {
-    await this.visibleBranch(actor, branchId);
+    const branch = await this.visibleBranch(actor, branchId);
     const where = { branchId };
     const [items, total] = await Promise.all([
       this.prisma.custody.findMany({ where, select: CUSTODY_ROW, orderBy: { number: 'desc' }, skip: (page - 1) * limit, take: limit }),
@@ -245,7 +349,36 @@ export class CashService {
     ]);
     // Oldest first, because that is the one the page asks to settle next.
     const open = await this.prisma.custody.findMany({ where: { branchId, status: 'OPEN' }, select: CUSTODY_ROW, orderBy: { number: 'asc' }, take: 50 });
-    return { items: await this.withCrewMoney(items), open: await this.withCrewMoney(open), total, page, limit };
+    return {
+      items: await this.withBoxLabels(await this.withCrewMoney(items), () => branch.name),
+      open: await this.withBoxLabels(await this.withCrewMoney(open), () => branch.name),
+      total,
+      page,
+      limit,
+    };
+  }
+
+  /**
+   * Names the box each custody was issued from («الصندوق»): the branch's box, a cashier's box, or the city box when it is a
+   * shortage on a city funding or a city box count charged to its responsible person.
+   */
+  private async withBoxLabels<T extends { id: string; issuedSession: { kind: string; holderName: string | null } }>(rows: T[], branchNameOf: (row: T) => string) {
+    const ids = rows.map((row) => row.id);
+    const [fundings, counts] = ids.length
+      ? await Promise.all([
+          this.prisma.cashRemittance.findMany({ where: { shortageCustodyId: { in: ids }, kind: 'CITY_TO_BRANCH' }, select: { shortageCustodyId: true, fromBoxId: true } }),
+          this.prisma.cityBoxCount.findMany({ where: { custodyId: { in: ids } }, select: { custodyId: true, box: { select: { name: true } } } }),
+        ])
+      : [[], []];
+    const fundingBoxes = await this.prisma.cashBox.findMany({ where: { id: { in: fundings.map((row) => row.fromBoxId).filter((id): id is string => !!id) } }, select: { id: true, name: true } });
+    const cityLabel = new Map<string, string>([
+      ...fundings.map((row) => [row.shortageCustodyId!, fundingBoxes.find((box) => box.id === row.fromBoxId)?.name ?? 'صندوق المدينة'] as [string, string]),
+      ...counts.map((row) => [row.custodyId!, row.box.name] as [string, string]),
+    ]);
+    return rows.map((row) => ({
+      ...row,
+      box: cityLabel.get(row.id) ?? (row.issuedSession.kind === 'CASHIER' ? `صندوق ${row.issuedSession.holderName ?? 'الكاشير'}` : branchBoxName(branchNameOf(row))),
+    }));
   }
 
   async listSessions(actor: CashActor, branchId: string, page = 1, limit = 30) {
@@ -384,6 +517,8 @@ export class CashService {
       if (toHalalas(dto.openingBalance) > 0) {
         await tx.cashMovement.create({ data: { sessionId: main.id, type: 'CASHIER_FLOAT', amount: dto.openingBalance, cashierSessionId: box.id, createdById: actor.userId, createdByName: actor.name ?? null } });
       }
+      // The cashier's box in the registry «كاشير <name> — <branch>», for its caps and limits and the boxes tree.
+      await ensureCashierBox(tx, branch, { id: holder.id, name: holder.name });
       return box;
     }, TX_OPTIONS);
   }
@@ -471,10 +606,13 @@ export class CashService {
       }
 
       const closed = await this.closeBox(tx, actor, branch, session, { expected, counted, note, received: 0 });
-      // Cash left in closed drawers too long, or too much of it, is the owner's to chase.
+      // Drawers the transfers by amount already paid for stop waiting (so the list stays short and the alert quiet).
+      await this.coverDrawers(tx, found.branchId);
+      // Cash left in closed drawers too long, or too much of it, is the owner's to chase: only while the safe still holds it.
       const waiting = await this.unremittedSessions(tx, found.branchId);
-      const total = waiting.reduce((sum, row) => sum + row.net, 0);
-      const oldest = waiting[0]?.businessDate;
+      const safe = await this.branchSafeBalance(tx, found.branchId);
+      const total = Math.min(waiting.reduce((sum, row) => sum + row.net, 0), safe.balance);
+      const oldest = waiting.find((row) => row.net > 0)?.businessDate;
       if (total > 0 && oldest && (total > UNREMITTED_ALERT_HALALAS || daysBetween(oldest, riyadhToday()) > UNREMITTED_ALERT_DAYS)) {
         await this.notifications.toStaff(tx, 'CASH_UNREMITTED_ALERT', ['owner.confirm'], { branchName: branch.name, amount: formatSar(toSar(total)), businessDate: oldest });
       }
@@ -977,6 +1115,9 @@ export class CashService {
     if (!actor.permissions.includes('cash.all_branches')) {
       const me = await this.prisma.user.findUnique({ where: { id: actor.userId }, select: { branchId: true } });
       visible = branchIds.filter((id) => id === me?.branchId);
+    } else {
+      const limit = await actorCityAccess(this.prisma, actor);
+      if (!limit.all) visible = branchIds.filter((id) => limit.branchIds.includes(id));
     }
     if (visible.length === 0) return balances;
     const sessions = await this.prisma.cashSession.findMany({ where: { branchId: { in: visible }, status: 'OPEN' }, select: { id: true, branchId: true, openingBalance: true } });
@@ -1012,6 +1153,10 @@ export class CashService {
     const vouchersOut = sum('VOUCHER_OUT');
     // Cash trip income (extra luggage and the like) handed in with a custody at its settlement.
     const tripIncome = sum('TRIP_INCOME');
+    // Cash from the city box (a funding received, or a withdrawn transfer put back) and cash sent to it or to the bank
+    // out of the open drawer. Older drawers have neither, so their balance is unchanged.
+    const cityFunding = sum('CITY_FUNDING_IN');
+    const cityTransfers = sum('CITY_TRANSFER_OUT');
     return {
       opening,
       receipts,
@@ -1029,21 +1174,97 @@ export class CashService {
       vouchersIn,
       vouchersOut,
       tripIncome,
+      cityFunding,
+      cityTransfers,
       expected:
-        opening + receipts - refunds - custodyIssued + custodyReturned - advancesIssued + advancesRepaid - salariesPaid - expensesPaid - remitted - cashierFloats + cashierHandovers - handedOver + vouchersIn - vouchersOut + tripIncome,
+        opening + receipts - refunds - custodyIssued + custodyReturned - advancesIssued + advancesRepaid - salariesPaid - expensesPaid - remitted - cashierFloats + cashierHandovers - handedOver + vouchersIn - vouchersOut + tripIncome + cityFunding - cityTransfers,
     };
   }
 
   // ---------------------------------------------------------------- remittances and fixed expenses
 
   /**
-   * What a closed drawer added on its day, in halalas: counted less opening, with any remittance taken from it put back,
-   * since that cash was earlier days' and is already accounted for by its own remittance.
+   * What a closed drawer added on its day, in halalas: counted less opening, with cash moved between boxes put back. A
+   * remittance or a transfer by amount out of it (REMITTANCE_OUT / CITY_TRANSFER_OUT) is accounted for by its own transfer
+   * (see transferCredit), and a city funding into it (CITY_FUNDING_IN) is float, not takings, so it is taken off. Only a
+   * reversal of a branch transfer coming back stays in: that cash is the branch's to remit again.
    */
   async sessionNet(db: Db, session: Pick<CashSession, 'id' | 'openingBalance' | 'countedCash'>) {
-    const groups = await db.cashMovement.groupBy({ by: ['type'], where: { sessionId: session.id, type: { in: ['REMITTANCE_OUT', 'REMITTANCE_RETURN'] } }, _sum: { amount: true } });
+    const types: CashMovementType[] = ['REMITTANCE_OUT', 'REMITTANCE_RETURN', 'CITY_TRANSFER_OUT'];
+    const [groups, fundings] = await Promise.all([
+      db.cashMovement.groupBy({ by: ['type'], where: { sessionId: session.id, type: { in: types } }, _sum: { amount: true } }),
+      db.cashMovement.findMany({ where: { sessionId: session.id, type: 'CITY_FUNDING_IN' }, select: { amount: true, remittanceId: true } }),
+    ]);
     const sum = (type: CashMovementType) => toHalalas(groups.find((group) => group.type === type)?._sum.amount ?? 0);
-    return toHalalas(session.countedCash ?? 0) - toHalalas(session.openingBalance) + sum('REMITTANCE_OUT') - sum('REMITTANCE_RETURN');
+    const linked = [...new Set(fundings.map((row) => row.remittanceId).filter((id): id is string => !!id))];
+    const returned = new Set(
+      linked.length
+        ? (await db.cashRemittance.findMany({ where: { id: { in: linked }, kind: 'CITY_TO_BRANCH', reversesId: { not: null } }, select: { id: true } })).map((row) => row.id)
+        : [],
+    );
+    const float = fundings.filter((row) => !row.remittanceId || !returned.has(row.remittanceId)).reduce((total, row) => total + toHalalas(row.amount), 0);
+    return toHalalas(session.countedCash ?? 0) - toHalalas(session.openingBalance) + sum('REMITTANCE_OUT') - sum('REMITTANCE_RETURN') + sum('CITY_TRANSFER_OUT') - float;
+  }
+
+  /**
+   * What the branch's transfers carried beyond the drawers linked to them, in halalas («رصيد التوريد غير المربوط»). A
+   * transfer by amount links no drawer when sent, so its whole amount is credit until coverDrawers links the oldest drawers
+   * it paid for; a drawer transfer carries its drawers less any credit left (≤ 0). Withdrawn transfers and reversals of a
+   * city funding do not count. Never negative while the books are consistent.
+   */
+  async transferCredit(db: Db, branchId: string) {
+    const since = new Date(`${await this.remittancesSince(db)}T00:00:00Z`);
+    const where: Prisma.CashRemittanceWhereInput = { branchId, status: { not: 'CANCELLED' }, reversesId: null, createdAt: { gte: since } };
+    const [sent, linked] = await Promise.all([
+      db.cashRemittance.aggregate({ where, _sum: { amount: true } }),
+      db.remittedSession.aggregate({ where: { remittance: where }, _sum: { amount: true } }),
+    ]);
+    return toHalalas(sent._sum.amount ?? 0) - toHalalas(linked._sum.amount ?? 0);
+  }
+
+  /**
+   * The branch's closed drawers with no transfer yet, oldest first, and how far the transfer credit reaches: the longest
+   * run of oldest drawers whose nets add up to no more than the credit is already paid for (`covered`), and what credit is
+   * left over (`leftover`) has paid part of the next drawer.
+   */
+  private async drawerCoverage(db: Db, branchId: string) {
+    const since = await this.remittancesSince(db);
+    const sessions = await db.cashSession.findMany({
+      // Main boxes only: a cashier's box hands its cash to the main box when it closes.
+      where: { branchId, kind: 'MAIN', status: 'CLOSED', remittedIn: null, businessDate: { gte: new Date(`${since}T00:00:00Z`) } },
+      orderBy: [{ businessDate: 'asc' }, { openedAt: 'asc' }],
+      select: { id: true, businessDate: true, openingBalance: true, countedCash: true },
+    });
+    const rows = await Promise.all(sessions.map(async (session) => ({ id: session.id, businessDate: dateOnly(session.businessDate), net: await this.sessionNet(db, session) })));
+    const credit = await this.transferCredit(db, branchId);
+    let covered = 0;
+    let coveredSum = 0;
+    let running = 0;
+    rows.forEach((row, index) => {
+      running += row.net;
+      if (running <= credit) {
+        covered = index + 1;
+        coveredSum = running;
+      }
+    });
+    return { rows, covered, leftover: credit - coveredSum };
+  }
+
+  /**
+   * Links the drawers the branch's transfers by amount already paid for (drawerCoverage) to its latest transfer, so they
+   * stop showing as waiting. Runs under the branch lock after a transfer by amount, a withdrawal and a main box closing.
+   */
+  async coverDrawers(tx: Db, branchId: string) {
+    const { rows, covered } = await this.drawerCoverage(tx, branchId);
+    if (!covered) return;
+    const since = new Date(`${await this.remittancesSince(tx)}T00:00:00Z`);
+    const target = await tx.cashRemittance.findFirst({
+      where: { branchId, status: { not: 'CANCELLED' }, reversesId: null, createdAt: { gte: since } },
+      orderBy: { createdAt: 'desc' },
+      select: { id: true },
+    });
+    if (!target) return;
+    await tx.remittedSession.createMany({ data: rows.slice(0, covered).map((row) => ({ sessionId: row.id, remittanceId: target.id, amount: toSar(row.net) })) });
   }
 
   /** The first day whose closed drawers are expected to be remitted; drawers from before the remittances began are left alone. */
@@ -1055,19 +1276,22 @@ export class CashService {
     return since;
   }
 
-  /** A branch's closed drawers not yet remitted, oldest first, each with what it added that day (halalas). */
+  /**
+   * A branch's closed drawers still waiting to be remitted, oldest first, each with what it still carries (halalas): `net`
+   * is less what transfers by amount already paid of it, `fullNet` is what it added that day. Drawers the transfers by
+   * amount paid for in full are left out even before coverDrawers links them.
+   */
   async unremittedSessions(db: Db, branchId: string) {
-    const since = await this.remittancesSince(db);
-    const sessions = await db.cashSession.findMany({
-      // Main boxes only: a cashier's box hands its cash to the main box when it closes.
-      where: { branchId, kind: 'MAIN', status: 'CLOSED', remittedIn: null, businessDate: { gte: new Date(`${since}T00:00:00Z`) } },
-      orderBy: [{ businessDate: 'asc' }, { openedAt: 'asc' }],
-      select: { id: true, businessDate: true, openingBalance: true, countedCash: true },
-    });
-    return Promise.all(sessions.map(async (session) => ({ id: session.id, businessDate: dateOnly(session.businessDate), net: await this.sessionNet(db, session) })));
+    const { rows, covered, leftover } = await this.drawerCoverage(db, branchId);
+    const waiting = rows.slice(covered).map((row) => ({ ...row, fullNet: row.net }));
+    if (waiting.length && leftover !== 0) waiting[0] = { ...waiting[0], net: waiting[0].net - leftover };
+    return waiting;
   }
 
-  /** Remittances made after `closedAt` with no drawer open: their cash never passed through a drawer movement. */
+  /**
+   * Remittances made after `closedAt` with no drawer open: their cash never passed through a drawer movement. Only what a
+   * branch sent counts (branchId is set on branch-origin transfers only); a transfer out of an open drawer moved through it.
+   */
   private async remittedWhileClosed(db: Db, branchId: string, closedAt: Date) {
     const rows = await db.cashRemittance.findMany({
       where: { branchId, createdAt: { gt: closedAt }, status: { not: 'CANCELLED' } },
@@ -1075,9 +1299,36 @@ export class CashService {
     });
     if (!rows.length) return 0;
     const moved = new Set(
-      (await db.cashMovement.findMany({ where: { remittanceId: { in: rows.map((row) => row.id) }, type: 'REMITTANCE_OUT' }, select: { remittanceId: true } })).map((row) => row.remittanceId),
+      (await db.cashMovement.findMany({ where: { remittanceId: { in: rows.map((row) => row.id) }, type: { in: ['REMITTANCE_OUT', 'CITY_TRANSFER_OUT'] } }, select: { remittanceId: true } })).map(
+        (row) => row.remittanceId,
+      ),
     );
     return rows.filter((row) => !moved.has(row.id)).reduce((sum, row) => sum + toHalalas(row.amount), 0);
+  }
+
+  /**
+   * What the branch's box holds now, in halalas: the open main drawer's expected cash, else the safe after the last closing
+   * (what it counted less what was remitted since, exactly what the next opening expects). Cashier boxes are apart.
+   */
+  async branchSafeBalance(db: Db, branchId: string) {
+    const last = await db.cashSession.findFirst({ where: { branchId, kind: 'MAIN' }, orderBy: { openedAt: 'desc' } });
+    if (!last) return { balance: 0, open: false, sessionId: null as string | null };
+    if (last.status === 'OPEN') return { balance: (await this.balanceOf(db, last)).expected, open: true, sessionId: last.id };
+    const remitted = last.closedAt ? await this.remittedWhileClosed(db, branchId, last.closedAt) : 0;
+    return { balance: toHalalas(last.countedCash ?? 0) - remitted, open: false, sessionId: last.id };
+  }
+
+  /**
+   * Cash out of today's open main drawer to the city box or the bank (التوريد بالمبلغ), under the branch lock. It cannot
+   * exceed what the drawer may still pay out. Returns the drawer.
+   */
+  cityTransferMovement(tx: Db, actor: CashActor, branchId: string, amount: number, remittanceId: string) {
+    return this.ledgerMovement(tx, actor, branchId, 'CITY_TRANSFER_OUT', amount, { remittanceId });
+  }
+
+  /** Cash into today's open main drawer from the city box: a funding received, or a withdrawn transfer put back. */
+  fundingMovement(tx: Db, actor: CashActor, branchId: string, amount: number, remittanceId: string) {
+    return this.ledgerMovement(tx, actor, branchId, 'CITY_FUNDING_IN', amount, { remittanceId });
   }
 
   /** The branch's drawer that is open right now, if any. An open drawer from an earlier day has to be closed first. */
@@ -1097,7 +1348,7 @@ export class CashService {
     tx: Db,
     actor: CashActor,
     branchId: string,
-    type: 'EXPENSE_PAYMENT' | 'EXPENSE_REVERSAL' | 'REMITTANCE_OUT' | 'REMITTANCE_RETURN',
+    type: 'EXPENSE_PAYMENT' | 'EXPENSE_REVERSAL' | 'REMITTANCE_OUT' | 'REMITTANCE_RETURN' | 'CITY_TRANSFER_OUT' | 'CITY_FUNDING_IN',
     amount: number,
     link: { fixedPaymentId?: string; remittanceId?: string },
     session?: CashSession,
@@ -1105,7 +1356,7 @@ export class CashService {
     const branch = await this.lockBranch(tx, branchId);
     // Rent and remittances are the manager's, so they go through the main box only.
     const drawer = session ?? (await this.currentMain(tx, branchId));
-    if (type === 'EXPENSE_PAYMENT' || type === 'REMITTANCE_OUT') {
+    if (type === 'EXPENSE_PAYMENT' || type === 'REMITTANCE_OUT' || type === 'CITY_TRANSFER_OUT') {
       const { spendable: expected } = await this.spendableOf(tx, drawer);
       if (toHalalas(amount) > expected) throw new ConflictException(`المبلغ أكبر من الرصيد المتوقع في صندوق ${branch.name} (${formatSar(toSar(expected))})`);
     }
@@ -1168,14 +1419,17 @@ export class CashService {
     type: 'EXPENSE_PAYMENT' | 'EXPENSE_REVERSAL',
     amount: number,
     link: string | { generalExpenseId?: string; tripAccountEntryId?: string },
+    /** The box policy: when cashierTripOnly is on, a cashier's box pays trip expenses only (no tripId → refused). */
+    options: { tripId?: string | null; cashierTripOnly?: boolean } = {},
   ) {
     if (type === 'EXPENSE_PAYMENT') {
+      if (options.cashierTripOnly && drawer.kind === 'CASHIER' && !options.tripId) throw new BadRequestException('صندوق الكاشير يصرف مصاريف الرحلات فقط، اختر الرحلة');
       const { spendable: expected } = await this.spendableOf(tx, drawer);
       if (toHalalas(amount) > expected) throw new ConflictException(`المبلغ أكبر من الرصيد المتوقع في الصندوق (${formatSar(toSar(expected))})`);
     }
     const linked = typeof link === 'string' ? { generalExpenseId: link } : link;
     await tx.cashMovement.create({ data: { sessionId: drawer.id, type, amount, ...linked, createdById: actor.userId, createdByName: actor.name ?? null } });
-    return { id: drawer.id, name: drawer.kind === 'CASHIER' ? `صندوق ${drawer.holderName ?? 'الكاشير'}` : `الصندوق الأساسي — ${branchName}` };
+    return { id: drawer.id, name: drawer.kind === 'CASHIER' ? `صندوق ${drawer.holderName ?? 'الكاشير'}` : branchBoxName(branchName) };
   }
 
   /** Takes the branch's money lock inside a transaction, for writes that change what its drawers hold. */
@@ -1255,6 +1509,10 @@ export class CashService {
     if (!actor.permissions.includes('cash.all_branches')) {
       const me = await this.prisma.user.findUnique({ where: { id: actor.userId }, select: { branchId: true } });
       branchFilter = { branchId: me?.branchId ?? '__none__' };
+    } else {
+      // «كل الفروع» within the employee's own cities, unless they hold every city.
+      const limit = await actorCityAccess(this.prisma, actor);
+      if (!limit.all) branchFilter = { branchId: { in: limit.branchIds } };
     }
     const rows = await this.prisma.custody.findMany({
       where: { recipientId, ...branchFilter },
@@ -1264,7 +1522,7 @@ export class CashService {
     });
     const logged = (row: (typeof rows)[number]) => row.expenses.filter((expense) => !expense.voidedAt).reduce((sum, expense) => sum + toHalalas(expense.amount), 0);
     // Cash collected and income taken on the bus are in the holder's hands too, until the settlement.
-    const items = (await this.withCrewMoney(rows)).map((row) => ({
+    const items = (await this.withBoxLabels(await this.withCrewMoney(rows), (row) => row.branch.name)).map((row) => ({
       ...row,
       code: custodyCode(row.number),
       remaining: row.status === 'OPEN' ? toSar(toHalalas(row.amount) - logged(row) + toHalalas(row.heldCollected) + toHalalas(row.heldIncome)) : 0,
@@ -1304,7 +1562,11 @@ export class CashService {
 
   /** The assigned branch is read from the database, so moving an employee applies immediately. */
   async assertBranchAccess(actor: CashActor, branchId: string) {
-    if (actor.permissions.includes('cash.all_branches')) return;
+    if (actor.permissions.includes('cash.all_branches')) {
+      // Every branch of the employee's own cities, unless they hold every city.
+      assertBranchInCity(await actorCityAccess(this.prisma, actor), branchId);
+      return;
+    }
     const me = await this.prisma.user.findUnique({ where: { id: actor.userId }, select: { branchId: true } });
     if (me?.branchId !== branchId) throw new ForbiddenException('هذا الفرع خارج نطاق صلاحيتك');
   }

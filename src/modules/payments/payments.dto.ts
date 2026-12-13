@@ -46,6 +46,12 @@ export class PaymentsQuery {
   @IsInt()
   @Min(1)
   page?: number;
+
+  /** One city's bookings: those its branches or its app sold (checked against the employee's cities). */
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  cityId?: string;
 }
 
 export const CANCELLATION_TABS = ['review', 'refunding', 'finished'] as const;
@@ -61,6 +67,20 @@ export class CancellationsQuery {
   @IsInt()
   @Min(1)
   page?: number;
+
+  /** One city's bookings: those its branches or its app sold (checked against the employee's cities). */
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  cityId?: string;
+}
+
+/** The tabs' counts for one city. */
+export class CancellationCountsQuery {
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  cityId?: string;
 }
 
 export class ExecuteRefundDto {

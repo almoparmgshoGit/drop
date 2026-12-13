@@ -118,16 +118,32 @@ export class UrgentBroadcastsService implements OnModuleInit, OnModuleDestroy {
       where: {
         branchId,
         role: { not: 'PASSENGER' },
-        OR: [{ canDrive: true }, { canSupervise: true }, { rank: { canDrive: true } }, { rank: { canSupervise: true } }, { rank: { job: { tripRole: { in: ['DRIVER', 'SUPERVISOR'] } } } }],
+        // By the account's own marks, or by any of their ranks (the primary one or an additional one).
+        OR: [
+          { canDrive: true },
+          { canSupervise: true },
+          { rank: { canDrive: true } },
+          { rank: { canSupervise: true } },
+          { rank: { job: { tripRole: { in: ['DRIVER', 'SUPERVISOR'] } } } },
+          { extraRanks: { some: { rank: { OR: [{ canDrive: true }, { canSupervise: true }, { job: { tripRole: { in: ['DRIVER', 'SUPERVISOR'] } } }] } } } },
+        ],
         NOT: { driverProfile: { is: { isActive: false } } },
       },
-      select: { id: true, name: true, phone: true, canSupervise: true, rank: { select: { canSupervise: true, job: { select: { tripRole: true } } } } },
+      select: {
+        id: true,
+        name: true,
+        phone: true,
+        canSupervise: true,
+        rank: { select: { canSupervise: true, job: { select: { tripRole: true } } } },
+        extraRanks: { select: { rank: { select: { canSupervise: true, job: { select: { tripRole: true } } } } } },
+      },
     });
+    const supervises = (rank: { canSupervise: boolean; job: { tripRole: string } } | null) => !!rank && (rank.canSupervise || rank.job.tripRole === 'SUPERVISOR');
     return staff.map((user) => ({
       userId: user.id,
       userName: user.name ?? user.phone,
       phone: user.phone,
-      crewRole: user.canSupervise || user.rank?.canSupervise || user.rank?.job.tripRole === 'SUPERVISOR' ? 'SUPERVISOR' : 'DRIVER',
+      crewRole: user.canSupervise || supervises(user.rank) || user.extraRanks.some((held) => supervises(held.rank)) ? 'SUPERVISOR' : 'DRIVER',
       tripId: null,
       tripCode: null,
     }));

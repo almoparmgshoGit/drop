@@ -19,6 +19,12 @@ class BranchDetailsDto {
   @Matches(/^[A-Z0-9-]{2,12}$/, { message: 'رمز الفرع من حرفين إلى 12 حرفًا لاتينيًا أو رقمًا' })
   code?: string | null;
 
+  /** The city the branch belongs to (its money and its box). Moving it is refused while it has open boxes or transfers on their way. */
+  @IsOptional()
+  @IsString()
+  @Length(1, 60)
+  cityId?: string;
+
   @IsOptional()
   @blankToNull()
   @IsString()

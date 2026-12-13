@@ -2,7 +2,7 @@ import { BadRequestException, ForbiddenException, Injectable } from '@nestjs/com
 import { GeneralExpenseCategory, Prisma } from '@prisma/client';
 import { InvoiceLedgerService } from '../../common/services/invoice-ledger.service';
 import { PrismaService } from '../../common/services/prisma.service';
-import { branchLimitOf, FINANCE_ALL_BRANCHES, ScopedActor } from '../../common/utils/branch-scope.util';
+import { branchLimitOf, FINANCE_ALL_BRANCHES, ScopedActor, scopedBranchIds } from '../../common/utils/branch-scope.util';
 import { halalas } from '../../common/utils/payment.util';
 import { riyadhDate, riyadhDaysRange } from '../../common/utils/time.util';
 import { TripAccountsService } from '../invoices/trip-accounts.service';
@@ -65,9 +65,28 @@ export class FinancialIndicatorsService {
     private ledger: InvoiceLedgerService,
   ) {}
 
-  async report(from: string, to: string, actor?: ScopedActor) {
-    // The whole company's figures, which cannot be split by branch: only for whoever sees every branch.
-    if (!(await branchLimitOf(this.prisma, actor, FINANCE_ALL_BRANCHES)).all) throw new ForbiddenException('هذا التقرير لكل الشركة ويحتاج صلاحية الحسابات المالية لكل الفروع');
+  /**
+   * The cities the report is narrowed to: none (the whole company) for whoever sees every city and asked for none; the
+   * asked city; or, for an employee held to some cities with every branch of them, those cities. It cannot be split by a
+   * single branch, so an employee held to one branch is refused.
+   */
+  private async scope(actor: ScopedActor | undefined, cityId?: string | null): Promise<{ cityIds: string[]; branchIds: string[] } | null> {
+    if (cityId) {
+      const branchIds = await scopedBranchIds(this.prisma, actor, { cityId }, FINANCE_ALL_BRANCHES);
+      return { cityIds: [cityId], branchIds: branchIds ?? [] };
+    }
+    const limit = await branchLimitOf(this.prisma, actor, FINANCE_ALL_BRANCHES);
+    if (limit.all) return null;
+    const held = actor?.permissions ?? [];
+    if (!limit.cityIds.length || !(held.includes(FINANCE_ALL_BRANCHES) || held.includes('owner.confirm'))) {
+      throw new ForbiddenException('هذا التقرير لكل الشركة أو المدينة ويحتاج صلاحية الحسابات المالية لكل الفروع');
+    }
+    return { cityIds: limit.cityIds, branchIds: limit.branchIds };
+  }
+
+  async report(from: string, to: string, actor?: ScopedActor, cityId?: string | null) {
+    // The whole company's figures, or a city's (its own trips, its branches' and box's expenses).
+    const scope = await this.scope(actor, cityId);
     if (from > to) [from, to] = [to, from];
     const range = riyadhDaysRange(from, to);
     if (!range) throw new BadRequestException('التاريخ غير صحيح');
@@ -76,17 +95,28 @@ export class FinancialIndicatorsService {
     const previous = { from: shiftDay(from, -length), to: shiftDay(from, -1) };
     const months = monthsFrom(from.slice(0, 7), to.slice(0, 7));
 
-    const [vatRate, now, before, generals, custodies, fixedRows, runs, settlements] = await Promise.all([
+    const inBranches = scope ? { branchId: { in: scope.branchIds } } : {};
+    const [vatRate, allNow, allBefore, generals, custodies, allFixed, runs, settlements, branchNames] = await Promise.all([
       this.ledger.vatRate(this.prisma),
       this.accounts.list({ view: 'month', date: from, from, to }),
       this.accounts.list({ view: 'month', date: previous.from, from: previous.from, to: previous.to }),
-      // One named on a trip is inside that journey's costs (COGS), like a trip custody.
-      this.prisma.generalExpense.findMany({ where: { voidedAt: null, tripId: null, spentOn: days }, select: { category: true, amount: true } }),
-      this.prisma.custody.findMany({ where: { tripId: null, status: 'SETTLED', settledAt: range }, select: { spentAmount: true } }),
+      // One named on a trip is inside that journey's costs (COGS), like a trip custody. Only approved ones are spent.
+      this.prisma.generalExpense.findMany({
+        where: { voidedAt: null, status: 'APPROVED', tripId: null, spentOn: days, ...(scope && { OR: [{ branchId: { in: scope.branchIds } }, { branchId: null, cityId: { in: scope.cityIds } }] }) },
+        select: { category: true, amount: true },
+      }),
+      this.prisma.custody.findMany({ where: { tripId: null, status: 'SETTLED', settledAt: range, ...inBranches }, select: { spentAmount: true } }),
       this.fixed.monthsExpense(months),
-      this.prisma.payrollRun.findMany({ where: { month: { in: months }, status: { not: 'DRAFT' } }, select: { lines: { select: { gross: true, gosiEmployer: true } } } }),
-      this.prisma.finalSettlement.findMany({ where: { status: 'PAID', paidAt: range }, select: { net: true } }),
+      this.prisma.payrollRun.findMany({ where: { month: { in: months }, status: { not: 'DRAFT' } }, select: { lines: { select: { gross: true, gosiEmployer: true, branchName: true } } } }),
+      this.prisma.finalSettlement.findMany({ where: { status: 'PAID', paidAt: range, ...(scope && { user: inBranches }) }, select: { net: true } }),
+      scope ? this.prisma.branch.findMany({ where: { id: { in: scope.branchIds } }, select: { name: true } }).then((rows) => new Set(rows.map((row) => row.name))) : null,
     ]);
+    // A city's own trips (by the city that owns them), its branches' fixed expenses and payroll.
+    const owners = scope ? await this.ownerCities([...allNow.items, ...allBefore.items]) : null;
+    const ownTrip = (journey: Journey) => !scope || scope.cityIds.includes(owners!.get(journey.legs[0]?.id ?? journey.id) ?? '');
+    const now = { ...allNow, items: allNow.items.filter(ownTrip) };
+    const before = { ...allBefore, items: allBefore.items.filter(ownTrip) };
+    const fixedRows = scope ? allFixed.filter((row) => row.branchId && scope.branchIds.includes(row.branchId)) : allFixed;
 
     // ── Income statement: only journeys that are over count; one still running has not earned its revenue yet.
     const ended = now.items.filter((journey) => journey.closing !== 'OPEN');
@@ -114,7 +144,7 @@ export class FinancialIndicatorsService {
     const marketerCommissions = generals.filter((row) => row.category === 'MARKETER_COMMISSION').reduce((sum, row) => sum + halalas(row.amount), 0);
     for (const row of fixedRows) opex[opexLineOf(row.category)] += row.amount;
     for (const row of custodies) opex.general += halalas(row.spentAmount ?? 0);
-    for (const run of runs) for (const line of run.lines) opex.salaries += halalas(line.gross) + halalas(line.gosiEmployer);
+    for (const run of runs) for (const line of run.lines) if (!branchNames || (line.branchName && branchNames.has(line.branchName))) opex.salaries += halalas(line.gross) + halalas(line.gosiEmployer);
     for (const row of settlements) opex.salaries += halalas(row.net);
     const opexTotal = Object.values(opex).reduce((sum, value) => sum + value, 0);
 
@@ -131,6 +161,7 @@ export class FinancialIndicatorsService {
       to,
       previous,
       vatRate,
+      cityIds: scope?.cityIds ?? null,
       // The fixed expenses are charged a whole month at a time, so a period inside a month carries the month's full share.
       partialMonth: from.slice(8) !== '01' || shiftDay(to, 1).slice(8) !== '01' || to > today,
       journeys: { ended: ended.length, running: now.items.length - ended.length },
@@ -141,7 +172,7 @@ export class FinancialIndicatorsService {
         cogs: { total: sar(income.cogs), bus: sar(income.bus), hotels: sar(income.hotels), driver: sar(income.driver), admin: sar(income.admin), other: sar(income.other) },
         opex: { total: sar(opexTotal), rent: sar(opex.rent), salaries: sar(opex.salaries), marketing: sar(opex.marketing), marketerCommissions: sar(marketerCommissions), services: sar(opex.services), general: sar(opex.general) },
         previousRevenue: sar(previousRevenue),
-        years: await this.yearlyRevenue(to, vatRate),
+        years: await this.yearlyRevenue(to, vatRate, scope?.cityIds),
       },
       operations: { seatsOffered, seatsSold: income.seatsSold, collected: sar(income.collected), remaining: sar(income.remaining) },
       // Every journey of the period, the ones still to run too: break-even matters most before a trip leaves.
@@ -166,11 +197,19 @@ export class FinancialIndicatorsService {
    * Each year's sales before VAT, from the first year with any up to the period's year, for the average yearly growth (CAGR).
    * Read from the bookings of trips that have left and were not cancelled; the last year may still be running.
    */
-  private async yearlyRevenue(to: string, vatRate: number) {
+  /** The city that owns each journey's trips, by leg id. */
+  private async ownerCities(journeys: Journey[]) {
+    const ids = [...new Set(journeys.flatMap((journey) => [journey.id, ...journey.legs.map((leg) => leg.id)]))];
+    const rows = ids.length ? await this.prisma.trip.findMany({ where: { id: { in: ids } }, select: { id: true, ownerCityId: true } }) : [];
+    return new Map(rows.map((row) => [row.id, row.ownerCityId]));
+  }
+
+  private async yearlyRevenue(to: string, vatRate: number, cityIds?: string[]) {
     const rows = await this.prisma.$queryRaw<{ year: number; total: Prisma.Decimal | null }[]>`
       SELECT EXTRACT(YEAR FROM (t."departureTime" AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Riyadh'))::int AS "year", SUM(b."totalPrice") AS "total"
       FROM "Booking" b JOIN "Trip" t ON t."id" = b."tripId"
       WHERE b."status" <> 'CANCELLED' AND t."tripStatus" <> 'CANCELLED' AND t."departureTime" <= NOW()
+        AND (${!cityIds} OR t."ownerCityId" = ANY(${cityIds ?? []}::text[]))
         AND t."departureTime" < ${new Date(`${Number(to.slice(0, 4)) + 1}-01-01T00:00:00+03:00`)}
       GROUP BY 1 ORDER BY 1`;
     return rows.map((row) => ({ year: Number(row.year), revenue: sar(Math.round((halalas(row.total ?? 0) * 100) / (100 + vatRate))) }));

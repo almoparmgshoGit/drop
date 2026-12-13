@@ -9,7 +9,7 @@ import { StaffAchievementsService } from './staff-achievements.service';
 import { CustomerMergeService, DuplicateReason } from './customer-merge.service';
 import { RequirePermission, SkipAudit } from '../../common/decorators/auth.decorators';
 import { MESSAGE_LANGUAGES } from '../../common/notification-catalog';
-import { ALL_PERMISSIONS } from '../../common/permissions';
+import { ALL_SCOPED_PERMISSIONS } from '../../common/permissions';
 import { CITY_MAX_LENGTH, CUSTOMER_CITIES, GENDERS, NATIONALITIES, NATIVE_LANGUAGE_KEYS, NATIVE_LANGUAGES, OTHER_CITY } from '../../common/profile-options';
 import { ID_TYPES, ID_TYPE_LABELS } from '../../common/utils/identity.util';
 
@@ -171,14 +171,23 @@ class UpdateAccessDto {
   @IsNotEmpty()
   rankId?: string;
 
+  /** Several ranks: the first is the primary rank, the others add their permissions. Replaces rankId when sent. */
+  @IsOptional()
   @IsArray()
   @ArrayUnique()
-  @IsIn(ALL_PERMISSIONS, { each: true })
+  @ArrayMaxSize(10)
+  @IsString({ each: true })
+  @IsNotEmpty({ each: true })
+  rankIds?: string[];
+
+  @IsArray()
+  @ArrayUnique()
+  @IsIn(ALL_SCOPED_PERMISSIONS, { each: true })
   extraPermissions: string[];
 
   @IsArray()
   @ArrayUnique()
-  @IsIn(ALL_PERMISSIONS, { each: true })
+  @IsIn(ALL_SCOPED_PERMISSIONS, { each: true })
   revokedPermissions: string[];
 }
 
@@ -416,6 +425,12 @@ class AchievementsQuery {
   @IsString()
   @MaxLength(100)
   search?: string;
+
+  /** One city's staff only (validated against the caller's cities). */
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  cityId?: string;
 
   @IsOptional()
   @Type(() => Number)

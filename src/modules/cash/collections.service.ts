@@ -7,12 +7,13 @@ import { formatSar, NotificationsService } from '../../common/services/notificat
 import { PaymentLedgerService } from '../../common/services/payment-ledger.service';
 import { PrismaService } from '../../common/services/prisma.service';
 import { randomUUID } from 'crypto';
+import { recordIntercityDue } from '../../common/utils/intercity.util';
 import { journeyLegs, legOwed } from '../../common/utils/journey-money.util';
 import { PAID_PAYMENT_STATUSES, paymentFigures } from '../../common/utils/payment.util';
 import { riyadhDayRange, startOfRiyadhDay } from '../../common/utils/time.util';
 import { toHalalas, toSar } from '../bookings/bookings.service';
 import { CashActor, CashService } from './cash.service';
-import { permissionsOf } from '../../common/permissions';
+import { EXTRA_RANKS_SELECT, permissionsOf } from '../../common/permissions';
 import { AssignCollectorDto, AssignmentReportQuery, CollectionPeriod, CollectionStage, CollectionsQuery, CollectPaymentDto } from './collections.dto';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -409,6 +410,8 @@ export class CollectionsService {
         ...(input.followUpNote !== undefined && { followUpNote: input.followUpNote || null }),
       },
     });
+    // The money the booking now holds moves what one city owes another for it.
+    await recordIntercityDue(tx, booking.id, 'تحصيل');
     await this.events.record(tx, {
       bookingId: booking.id,
       action: 'PAYMENT_COLLECTED',
@@ -616,7 +619,7 @@ export class CollectionsService {
         revokedPermissions: true,
         canSupervise: true,
         canDrive: true,
-        rank: { select: { permissions: true, canSupervise: true, canDrive: true, job: { select: { permissions: true } } } },
+        rank: { select: { permissions: true, canSupervise: true, canDrive: true, job: { select: { permissions: true } } } }, extraRanks: EXTRA_RANKS_SELECT,
         branch: { select: { name: true } },
       },
     });

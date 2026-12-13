@@ -315,6 +315,10 @@ enum CashMovementType {
   VOUCHER_OUT
   /// Into the drawer at a custody's settlement: cash trip income (extra luggage and the like) the holder took on the bus.
   TRIP_INCOME
+  /// Into the main box: cash the city box sent to fund the branch (تمويل من صندوق المدينة), counted on receipt.
+  CITY_FUNDING_IN
+  /// Out of the main box: cash sent from today's drawer to the city box (a reversal or a part of today's cash).
+  CITY_TRANSFER_OUT
 }
 
 enum CustodyStatus {
@@ -519,6 +523,12 @@ model User {
   waitlistEntries         WaitlistEntry[]
   stayBookings            StayBooking[]
   hotelRatings            HotelRating[]
+  /// Ranks held besides the primary rank (rankId); permissions are the union of all of them.
+  extraRanks              UserRank[]
+  /// Cities this employee manages or keeps the box of (مدير المدينة / أمين الصندوق).
+  cityRoles               CityStaff[]           @relation("CityStaff")
+  /// Cash boxes this employee is responsible for.
+  responsibleBoxes        CashBox[]             @relation("BoxResponsible")
   /// Set on a duplicate customer account once staff merged it into another; everything it held moved there and it stays blocked.
   mergedIntoId            String?
   mergedAt                DateTime?
@@ -555,23 +565,25 @@ enum CityScope {
 }
 
 model Rank {
-  id            String   @id @default(uuid())
-  name          String   @unique
+  id            String     @id @default(uuid())
+  name          String     @unique
   description   String?
   role          Role
   jobId         String
-  job           JobType  @relation(fields: [jobId], references: [id], onDelete: Restrict)
-  permissions   String[] @default([])
+  job           JobType    @relation(fields: [jobId], references: [id], onDelete: Restrict)
+  permissions   String[]   @default([])
   /// Set by whoever makes the rank: everyone holding it can be put on trips as a supervisor / a driver, whatever their job,
   /// with the supervisor's or driver's job permissions in the team app (like the mark on one employee's account).
-  canSupervise  Boolean  @default(false)
-  canDrive      Boolean  @default(false)
+  canSupervise  Boolean    @default(false)
+  canDrive      Boolean    @default(false)
   /// Paid to a driver or supervisor of this rank for each trip they crewed in the month. Empty means none.
-  tripAllowance Decimal? @db.Decimal(10, 2)
-  isSystem      Boolean  @default(false)
-  createdAt     DateTime @default(now())
-  updatedAt     DateTime @default(now()) @updatedAt
+  tripAllowance Decimal?   @db.Decimal(10, 2)
+  isSystem      Boolean    @default(false)
+  createdAt     DateTime   @default(now())
+  updatedAt     DateTime   @default(now()) @updatedAt
   users         User[]
+  /// Employees holding this rank as an additional rank.
+  extraHolders  UserRank[]
 
   @@index([jobId])
 }
@@ -801,8 +813,12 @@ model Trip {
   marketerHoldRequests       MarketerHoldRequest[]
   /// Website requests to move a booking onto this trip.
   editRequestsTo             BookingEditRequest[]
+  /// The city whose trip this is (its profit and accounts); other cities' branches may still sell it.
+  ownerCityId                String                @default("city-yanbu")
+  ownerCity                  City                  @relation("TripOwnerCity", fields: [ownerCityId], references: [id], onDelete: Restrict)
 
   @@index([origin, destination, departureTime])
+  @@index([ownerCityId, departureTime])
   @@index([seriesId])
   @@index([codePeriod, codeNumber])
   @@index([executedAt])
@@ -1485,8 +1501,16 @@ model Booking {
   ratings                  TripRating[]
   /// The customer's requests from the website to move this booking to another date; staff complete them with the rebook.
   editRequests             BookingEditRequest[]
+  /// The city of the branch that sold it; differs from the trip's owner city on an inter-city sale.
+  sellingCityId            String?
+  sellingCity              City?                @relation("BookingSellingCity", fields: [sellingCityId], references: [id], onDelete: Restrict)
+  /// The cashier's drawer (CashSession) that took its cash.
+  cashierSessionId         String?
+  /// What the selling city owes the owning city for this booking (المستحقات بين المدن).
+  intercityDues            IntercityDue[]
 
   @@index([marketerApproval])
+  @@index([sellingCityId])
   @@index([userId])
   @@index([tripId])
   @@index([status])
@@ -2334,8 +2358,15 @@ model Branch {
   fixedExpensePayments FixedExpensePayment[]
   financeVouchers      FinanceVoucher[]
   companyInvoices      CompanyInvoice[]
+  /// The city the branch belongs to (ownership of its money); the free-text city above is the operational scope.
+  /// Expense and box rules overriding the city's for this branch (null: the city's).
+  boxPolicy            Json?
+  cityId               String                @default("city-yanbu")
+  cityRef              City                  @relation(fields: [cityId], references: [id], onDelete: Restrict)
+  boxes                CashBox[]
 
   @@index([managerId])
+  @@index([cityId])
 }
 
 /// A payment staff took against a booking. Append-only: a database trigger rejects UPDATE and DELETE.
@@ -4022,10 +4053,32 @@ model GeneralExpense {
   attachments    GeneralExpenseAttachment[]
   /// Set when this expense is a marketer commission payout recorded from the marketers page.
   marketerPayout MarketerPayout?
+  /// The item from the owner's chart of expense items (بنود المصاريف); empty on older expenses.
+  itemId         String?
+  item           ExpenseItem?               @relation(fields: [itemId], references: [id], onDelete: Restrict)
+  /// The city it belongs to, and the box it was paid from (city, branch or cashier box).
+  cityId         String?
+  boxId          String?
+  box            CashBox?                   @relation(fields: [boxId], references: [id], onDelete: Restrict)
+  /// Above the box's spend limit it waits for approval and no money moves until approved.
+  /// YNB-ARB-EX-000031 (city box: YNB-CTY-EX-…), given out by the city; empty on older expenses.
+  serial         String?                    @unique
+  status         ExpenseStatus              @default(APPROVED)
+  approver       ExpenseApprover?
+  spentById      String?
+  spentByName    String?
+  approvedById   String?
+  approvedByName String?
+  approvedAt     DateTime?
+  rejectedByName String?
+  rejectedAt     DateTime?
+  rejectReason   String?
 
   @@index([spentOn])
   @@index([branchId, spentOn])
   @@index([tripId])
+  @@index([cityId, spentOn])
+  @@index([status])
 }
 
 /// Invoices live in the database so they are only reachable through the API's permission checks, never as public files.
@@ -4129,42 +4182,64 @@ enum RemittanceStatus {
 /// Cash taken out of a branch's closed drawers for the owner or the bank (توريد). Counts as received only once the owner
 /// confirms it or the bank shows it.
 model CashRemittance {
-  id              String                     @id @default(uuid())
-  number          Int                        @unique @default(autoincrement())
-  branchId        String
-  branch          Branch                     @relation(fields: [branchId], references: [id], onDelete: Restrict)
-  method          RemittanceMethod
+  id                String                     @id @default(uuid())
+  number            Int                        @unique @default(autoincrement())
+  /// The sending branch; empty when a city box sends.
+  branchId          String?
+  branch            Branch?                    @relation(fields: [branchId], references: [id], onDelete: Restrict)
+  method            RemittanceMethod
   /// What its creator declared: the sum of the drawers it carries.
-  amount          Decimal                    @db.Decimal(12, 2)
+  amount            Decimal                    @db.Decimal(12, 2)
   /// The first and last business day of those drawers.
-  fromDate        DateTime                   @db.Date
-  toDate          DateTime                   @db.Date
-  status          RemittanceStatus           @default(PENDING)
-  receivedAmount  Decimal?                   @db.Decimal(12, 2)
+  fromDate          DateTime                   @db.Date
+  toDate            DateTime                   @db.Date
+  status            RemittanceStatus           @default(PENDING)
+  receivedAmount    Decimal?                   @db.Decimal(12, 2)
   /// Received less declared: negative is money missing.
-  difference      Decimal?                   @db.Decimal(12, 2)
-  note            String?
-  idempotencyKey  String?                    @unique
-  createdById     String
-  createdByName   String?
-  createdAt       DateTime                   @default(now())
+  difference        Decimal?                   @db.Decimal(12, 2)
+  note              String?
+  idempotencyKey    String?                    @unique
+  createdById       String
+  createdByName     String?
+  createdAt         DateTime                   @default(now())
   /// OWNER_CODE (WhatsApp code), OWNER (no code channel yet) or BANK (matched by the accountant).
-  confirmedVia    String?
-  confirmedById   String?
-  confirmedByName String?
-  confirmedAt     DateTime?
-  rejectReason    String?
+  confirmedVia      String?
+  confirmedById     String?
+  confirmedByName   String?
+  confirmedAt       DateTime?
+  rejectReason      String?
   /// Why a difference or a refusal happened, once someone explains it.
-  justification   String?
-  justifiedByName String?
-  justifiedAt     DateTime?
-  cancelledByName String?
-  cancelReason    String?
-  sessions        RemittedSession[]
-  attachments     CashRemittanceAttachment[]
+  justification     String?
+  justifiedByName   String?
+  justifiedAt       DateTime?
+  cancelledByName   String?
+  cancelReason      String?
+  sessions          RemittedSession[]
+  attachments       CashRemittanceAttachment[]
+  /// From where to where the money goes (التحويلات): older rows are branch → owner.
+  kind              CashTransferKind           @default(BRANCH_TO_OWNER)
+  /// YNB-ARB-TR-000123, given out by the city; empty on older rows (shown as TR-0001).
+  serial            String?                    @unique
+  cityId            String?
+  fromBoxId         String?
+  toBoxId           String?
+  /// The branch a city funding goes to.
+  toBranchId        String?
+  /// The branch drawer a city funding was received into.
+  receivedSessionId String?
+  /// The custody a shortage on receipt was charged as.
+  shortageCustodyId String?                    @unique
+  /// The received transfer this one reverses (قيد عكسي), with its reason.
+  reversesId        String?
+  reverses          CashRemittance?            @relation("TransferReversal", fields: [reversesId], references: [id], onDelete: Restrict)
+  reversals         CashRemittance[]           @relation("TransferReversal")
+  reason            String?
 
   @@index([branchId, createdAt])
   @@index([status])
+  @@index([cityId, createdAt])
+  @@index([kind, status])
+  @@index([toBranchId, status])
 }
 
 /// One closed drawer carried by a remittance. A drawer is remitted once; cancelling the remittance frees it.
@@ -5479,4 +5554,324 @@ model ContactMessage {
 
   @@index([status, createdAt])
   @@index([userId])
+}
+
+// ───────────── City cash boxes «صندوق المدينة» ─────────────
+
+enum CityKind {
+  OWNED
+  FRANCHISE
+}
+
+enum CityStatus {
+  ACTIVE
+  SUSPENDED
+}
+
+/// How a city's branches are paid for selling another city's trips: a % of the money, or an amount per seat.
+enum CommissionMode {
+  PERCENT
+  PER_SEAT
+}
+
+enum CityStaffRole {
+  /// مدير المدينة
+  MANAGER
+  /// أمين صندوق المدينة
+  TREASURER
+}
+
+enum CashBoxLevel {
+  CITY
+  BRANCH
+  CASHIER
+}
+
+enum CashBoxStatus {
+  ACTIVE
+  SUSPENDED
+}
+
+/// From where to where a transfer (CashRemittance) moves cash.
+enum CashTransferKind {
+  BRANCH_TO_OWNER
+  BRANCH_TO_CITY
+  BRANCH_TO_BANK
+  CITY_TO_OWNER
+  CITY_TO_BANK
+  CITY_TO_BRANCH
+}
+
+enum CityBoxEntryType {
+  TRANSFER_IN
+  TRANSFER_OUT
+  TRANSFER_RETURN
+  EXPENSE_PAYMENT
+  EXPENSE_REVERSAL
+  COUNT_SHORTAGE
+  COUNT_SURPLUS
+  ADJUSTMENT_IN
+  ADJUSTMENT_OUT
+}
+
+enum ExpenseStatus {
+  PENDING_APPROVAL
+  APPROVED
+  REJECTED
+}
+
+enum ExpenseApprover {
+  BRANCH_TREASURER
+  CITY_MANAGER
+  OWNER
+}
+
+enum ExpenseItemKind {
+  /// مصروف رحلة
+  TRIP
+  /// مصروف عام
+  GENERAL
+}
+
+enum IntercityDueStatus {
+  OPEN
+  SETTLED
+}
+
+/// A city (ينبع): owns its branches' money and its trips; OWNED by the company or a FRANCHISE paying its fees.
+model City {
+  id                       String         @id @default(uuid())
+  name                     String         @unique
+  code                     String         @unique
+  kind                     CityKind       @default(OWNED)
+  status                   CityStatus     @default(ACTIVE)
+  notes                    String?
+  /// What this city's branches keep when they sell another city's trips.
+  intercityCommissionMode  CommissionMode @default(PERCENT)
+  intercityCommissionValue Decimal        @default(0) @db.Decimal(12, 2)
+  /// Franchise terms.
+  salesPercent             Decimal        @default(0) @db.Decimal(5, 2)
+  marketingMonthly         Decimal        @default(500) @db.Decimal(12, 2)
+  setupFeeTotal            Decimal        @default(15000) @db.Decimal(12, 2)
+  setupInstalment          Decimal        @default(0) @db.Decimal(12, 2)
+  /// YYYY-MM
+  setupStartMonth          String?
+  /// An agent's office rent owed to the owner.
+  officeRentMonthly        Decimal        @default(0) @db.Decimal(12, 2)
+  /// The last serial number given out in this city, shared by every kind (TR, FN, BK, EX): one counter per city.
+  transferSeq              Int            @default(0)
+  /// Expense and box rules for this city (null: the global cashBoxPolicy setting).
+  boxPolicy                Json?
+  createdAt                DateTime       @default(now())
+  updatedAt                DateTime       @updatedAt
+  branches                 Branch[]
+  staff                    CityStaff[]
+  boxes                    CashBox[]
+  entries                  CityBoxEntry[]
+  counts                   CityBoxCount[]
+  ownedTrips               Trip[]         @relation("TripOwnerCity")
+  soldBookings             Booking[]      @relation("BookingSellingCity")
+  closings                 CityClosing[]
+  duesSold                 IntercityDue[] @relation("DueSeller")
+  duesOwned                IntercityDue[] @relation("DueOwner")
+}
+
+/// A city's managers and box treasurers; a city may have several of each.
+model CityStaff {
+  cityId         String
+  city           City          @relation(fields: [cityId], references: [id], onDelete: Cascade)
+  userId         String
+  user           User          @relation("CityStaff", fields: [userId], references: [id], onDelete: Cascade)
+  role           CityStaffRole @default(TREASURER)
+  assignedByName String?
+  assignedAt     DateTime      @default(now())
+
+  @@id([cityId, userId])
+  @@index([userId])
+}
+
+/// An additional rank of an employee; User.rankId stays the primary rank (role, trip allowance, display).
+model UserRank {
+  userId         String
+  user           User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  rankId         String
+  rank           Rank     @relation(fields: [rankId], references: [id], onDelete: Restrict)
+  assignedByName String?
+  assignedAt     DateTime @default(now())
+
+  @@id([userId, rankId])
+  @@index([rankId])
+}
+
+/// Every cash box at every level (city → branch → cashier). Branch and cashier money still lives in CashSession/CashMovement;
+/// their rows here carry the name, the responsible person, the cap and the limits. The migration allows one CITY box per city,
+/// one BRANCH box per branch and one CASHIER box per cashier in a branch.
+model CashBox {
+  id            String           @id @default(uuid())
+  level         CashBoxLevel
+  name          String
+  cityId        String
+  city          City             @relation(fields: [cityId], references: [id], onDelete: Restrict)
+  branchId      String?
+  branch        Branch?          @relation(fields: [branchId], references: [id], onDelete: Restrict)
+  /// CASHIER level: the cashier.
+  holderId      String?
+  parentId      String?
+  parent        CashBox?         @relation("BoxTree", fields: [parentId], references: [id], onDelete: Restrict)
+  children      CashBox[]        @relation("BoxTree")
+  responsibleId String?
+  responsible   User?            @relation("BoxResponsible", fields: [responsibleId], references: [id], onDelete: SetNull)
+  cashCap       Decimal?         @db.Decimal(12, 2)
+  /// One expense above it waits for approval.
+  spendLimit    Decimal?         @db.Decimal(12, 2)
+  /// Cashier: trip expenses per day.
+  dailyLimit    Decimal?         @db.Decimal(12, 2)
+  status        CashBoxStatus    @default(ACTIVE)
+  createdAt     DateTime         @default(now())
+  updatedAt     DateTime         @updatedAt
+  entries       CityBoxEntry[]
+  counts        CityBoxCount[]
+  expenses      GeneralExpense[]
+
+  @@index([cityId, level])
+  @@index([branchId])
+  @@index([parentId])
+}
+
+/// The city box's ledger. Append-only (a database trigger), entries only on a CITY box; the balance is SUM(delta).
+model CityBoxEntry {
+  id               String           @id @default(uuid())
+  number           Int              @unique @default(autoincrement())
+  boxId            String
+  box              CashBox          @relation(fields: [boxId], references: [id], onDelete: Restrict)
+  cityId           String
+  city             City             @relation(fields: [cityId], references: [id], onDelete: Restrict)
+  type             CityBoxEntryType
+  /// Always positive.
+  amount           Decimal          @db.Decimal(12, 2)
+  /// +amount in, -amount out.
+  delta            Decimal          @db.Decimal(12, 2)
+  remittanceId     String?
+  generalExpenseId String?
+  countId          String?
+  reversesId       String?
+  reason           String?
+  createdById      String
+  createdByName    String?
+  createdAt        DateTime         @default(now())
+
+  @@index([boxId, createdAt])
+  @@index([cityId, createdAt])
+  @@index([remittanceId])
+  @@index([generalExpenseId])
+}
+
+/// A count of the city box (its "closing"). Append-only.
+model CityBoxCount {
+  id            String   @id @default(uuid())
+  number        Int      @unique @default(autoincrement())
+  boxId         String
+  box           CashBox  @relation(fields: [boxId], references: [id], onDelete: Restrict)
+  cityId        String
+  city          City     @relation(fields: [cityId], references: [id], onDelete: Restrict)
+  expected      Decimal  @db.Decimal(12, 2)
+  counted       Decimal  @db.Decimal(12, 2)
+  difference    Decimal  @db.Decimal(12, 2)
+  note          String?
+  custodyId     String?  @unique
+  countedById   String
+  countedByName String?
+  createdAt     DateTime @default(now())
+
+  @@index([boxId, createdAt])
+}
+
+/// The owner's chart of expense items (بنود المصاريف). Deactivated, never deleted.
+model ExpenseItem {
+  id            String                 @id @default(uuid())
+  name          String                 @unique
+  /// Drives the settlement line (rent, utilities, other…).
+  category      GeneralExpenseCategory @default(OTHER)
+  /// TRIP items are tied to a trip and count in its profit; GENERAL items are never paid from a cashier box.
+  kind          ExpenseItemKind        @default(GENERAL)
+  /// The one box that pays it (صندوق الكاشير / الفرع / المدينة).
+  box           CashBoxLevel           @default(BRANCH)
+  isActive      Boolean                @default(true)
+  sortOrder     Int                    @default(0)
+  createdByName String?
+  createdAt     DateTime               @default(now())
+  expenses      GeneralExpense[]
+}
+
+/// What a city that sold another city's trip owes the trip's city. Append-only except status and closingId, set once.
+model IntercityDue {
+  id              String             @id @default(uuid())
+  number          Int                @unique @default(autoincrement())
+  bookingId       String
+  booking         Booking            @relation(fields: [bookingId], references: [id], onDelete: Restrict)
+  sellingCityId   String
+  sellingCity     City               @relation("DueSeller", fields: [sellingCityId], references: [id], onDelete: Restrict)
+  owningCityId    String
+  owningCity      City               @relation("DueOwner", fields: [owningCityId], references: [id], onDelete: Restrict)
+  sellingBranchId String?
+  /// The money the booking holds (a delta row on a later change).
+  amount          Decimal            @db.Decimal(12, 2)
+  seats           Int                @default(0)
+  commission      Decimal            @db.Decimal(12, 2)
+  /// amount - commission (signed on adjustments).
+  due             Decimal            @db.Decimal(12, 2)
+  /// YYYY-MM it settles in.
+  month           String
+  status          IntercityDueStatus @default(OPEN)
+  closingId       String?
+  reversesId      String?
+  reason          String?
+  createdAt       DateTime           @default(now())
+
+  @@index([sellingCityId, month])
+  @@index([owningCityId, month])
+  @@index([bookingId])
+}
+
+/// A city's monthly closing (تصفية المدينة); the owner's approval locks the month. One live closing per city and month.
+model CityClosing {
+  id                  String                  @id @default(uuid())
+  number              Int                     @unique @default(autoincrement())
+  cityId              String
+  city                City                    @relation(fields: [cityId], references: [id], onDelete: Restrict)
+  month               String
+  /// Every line as printed.
+  figures             Json
+  sales               Decimal                 @db.Decimal(14, 2)
+  expenses            Decimal                 @db.Decimal(14, 2)
+  net                 Decimal                 @db.Decimal(14, 2)
+  dueToOwner          Decimal                 @db.Decimal(14, 2)
+  note                String?
+  approvedById        String
+  approvedByName      String?
+  approvedAt          DateTime                @default(now())
+  ownerApprovedById   String?
+  ownerApprovedByName String?
+  ownerApprovedAt     DateTime?
+  voidedAt            DateTime?
+  voidedByName        String?
+  voidReason          String?
+  adjustments         CityClosingAdjustment[]
+
+  @@index([cityId, month])
+}
+
+/// An owner-approved correction to a locked city closing. Append-only.
+model CityClosingAdjustment {
+  id             String      @id @default(uuid())
+  closingId      String
+  closing        CityClosing @relation(fields: [closingId], references: [id], onDelete: Restrict)
+  line           String
+  amount         Decimal     @db.Decimal(12, 2)
+  reason         String
+  approvedById   String
+  approvedByName String?
+  createdAt      DateTime    @default(now())
+
+  @@index([closingId])
 }

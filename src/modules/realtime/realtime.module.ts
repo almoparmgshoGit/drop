@@ -6,6 +6,7 @@ import { PrismaService } from '../../common/services/prisma.service';
 import { CHAT_STAFF_ROOM, COMPLAINTS_STAFF_ROOM, RealtimeService, REPORTS_PERMISSIONS, REPORTS_STAFF_ROOM, sessionRoom, STAFF_DATA_ROOM, TRACKING_PERMISSIONS, TRACKING_STAFF_ROOM, tripRoom, userRoom } from '../../common/services/realtime.service';
 import { AuthModule } from '../auth/auth.module';
 import { JwtStrategy } from '../auth/jwt.strategy';
+import { programOfRequest } from '../../common/permissions';
 
 const MAX_SUBSCRIBES_PER_MINUTE = 30;
 const MINUTE_MS = 60_000;
@@ -39,7 +40,7 @@ export class RealtimeGateway implements OnGatewayInit, OnGatewayConnection, OnGa
       try {
         const payload = await this.jwt.verifyAsync(socket.handshake.auth?.token, { algorithms: ['HS256'] });
         // The same check as every HTTP request, so a blocked account cannot connect either.
-        socket.data.user = await this.strategy.validate(payload);
+        socket.data.user = await this.strategy.userFor(payload, programOfRequest(socket.handshake));
         socket.data.expiresAt = payload.exp * 1000;
         next();
       } catch {

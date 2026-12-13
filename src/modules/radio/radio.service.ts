@@ -1,7 +1,7 @@
 import { BadRequestException, ForbiddenException, Injectable, Logger, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
 import { AccessToken, RoomServiceClient, TrackSource } from 'livekit-server-sdk';
 import { Prisma, RadioChannel, RadioChannelMember } from '@prisma/client';
-import { ALL_PERMISSIONS, PERMISSION_GROUPS, permissionsOf } from '../../common/permissions';
+import { EXTRA_RANKS_SELECT, ALL_PERMISSIONS, PERMISSION_GROUPS, permissionsOf } from '../../common/permissions';
 import { NotificationsService } from '../../common/services/notifications.service';
 import { PrismaService } from '../../common/services/prisma.service';
 import { crewWindow, CREW_WINDOW_SELECT } from '../../common/utils/crew-window.util';
@@ -432,7 +432,7 @@ export class RadioService {
           revokedPermissions: true,
           canSupervise: true,
           canDrive: true,
-          rank: { select: { permissions: true, canSupervise: true, canDrive: true, job: { select: { permissions: true } } } },
+          rank: { select: { permissions: true, canSupervise: true, canDrive: true, job: { select: { permissions: true } } } }, extraRanks: EXTRA_RANKS_SELECT,
           radioMemberships: { where: { channelId: parsed.channelId }, select: { status: true, canTalk: true } },
         },
       });

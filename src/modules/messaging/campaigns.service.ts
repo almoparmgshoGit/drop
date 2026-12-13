@@ -1,7 +1,7 @@
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { NOTIFICATION_CATALOG } from '../../common/notification-catalog';
-import { permissionsOf } from '../../common/permissions';
+import { EXTRA_RANKS_SELECT, permissionsOf } from '../../common/permissions';
 import { CUSTOMER_CITIES, NATIONALITIES } from '../../common/profile-options';
 import { AppSettingsService } from '../../common/services/app-settings.service';
 import { approvedWhatsAppTemplates, CatalogView, templateWording, whatsappDelivery } from '../../common/services/notifications.service';
@@ -370,7 +370,7 @@ export class CampaignsService {
     // Hours can pass after scheduling, and what held then may not hold now.
     if (!campaign.startedAt) {
       const sender = campaign.sentById
-        ? await this.prisma.user.findUnique({ where: { id: campaign.sentById }, select: { role: true, extraPermissions: true, revokedPermissions: true, rank: { select: { permissions: true, canSupervise: true, canDrive: true, job: { select: { permissions: true } } } } } })
+        ? await this.prisma.user.findUnique({ where: { id: campaign.sentById }, select: { role: true, extraPermissions: true, revokedPermissions: true, rank: { select: { permissions: true, canSupervise: true, canDrive: true, job: { select: { permissions: true } } } }, extraRanks: EXTRA_RANKS_SELECT } })
         : null;
       if (!sender || !permissionsOf(sender).includes('notifications.campaigns')) return this.stop(id, 'لم يعد المرسل يملك صلاحية إرسال الرسائل للعملاء');
       if (campaign.couponId && (await this.prisma.coupon.count({ where: { id: campaign.couponId, ...this.usableCoupon() } })) === 0) return this.stop(id, 'الكوبون المرفق لم يعد متاحًا');

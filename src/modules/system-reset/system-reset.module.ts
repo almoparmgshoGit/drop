@@ -90,13 +90,18 @@ export const RESET_GROUPS: Group[] = [
       { table: 'StatementTemplate' },
       { table: 'StatementIssue' },
       { table: 'DocumentCounter' },
+      { table: 'CityBoxEntry' },
+      { table: 'CityBoxCount' },
+      { table: 'CityClosing' },
+      { table: 'IntercityDue' },
     ],
   },
   {
     key: 'branches',
     title: 'الفروع',
     description: 'كل الفروع ومعها كل بيانات الصندوق والعهد والمصروفات والتصفيات. الموظفون والحجوزات يبقون بلا فرع.',
-    roots: [{ table: 'Branch' }],
+    // A branch's and its cashiers' boxes go with it (a branch box cannot lose its branch).
+    roots: [{ table: 'Branch' }, { table: 'CashBox', where: `"branchId" IS NOT NULL` }],
     include: ['finance'],
   },
   {
@@ -204,6 +209,8 @@ const TABLE_LABELS: Record<string, string> = {
   GeneralExpenseAttachment: 'مرفقات المصروفات', FixedExpense: 'المصروفات الثابتة', FixedExpensePosting: 'قيود المصروفات الثابتة',
   FixedExpensePayment: 'سداد المصروفات الثابتة', FixedExpenseAttachment: 'مرفقات المصروفات الثابتة', AccountClosing: 'التصفيات',
   MonthSettlementApproval: 'اعتمادات التصفية الشهرية', CashRemittance: 'التوريدات', RemittedSession: 'جلسات التوريد', CashRemittanceAttachment: 'مرفقات التوريدات',
+  CityBoxEntry: 'حركات صناديق المدن', CityBoxCount: 'جرد صناديق المدن', CityClosing: 'تصفيات المدن', CityClosingAdjustment: 'تسويات تصفيات المدن',
+  IntercityDue: 'المستحقات بين المدن', CashBox: 'صناديق الفروع والكاشير',
   Branch: 'الفروع', WalletTransaction: 'حركات المحافظ', LoyaltyTransaction: 'حركات النقاط', LoyaltyRule: 'قواعد الولاء', LoyaltyVoucher: 'القسائم',
   VoucherPurchase: 'مشتريات القسائم', VoucherCard: 'بطاقات القسائم', Coupon: 'الكوبونات', CustomerComplaint: 'شكاوى العملاء',
   ComplaintMessage: 'رسائل الشكاوى', ComplaintAttachment: 'مرفقات الشكاوى', EmployeeProfile: 'الملفات الوظيفية', SalaryStructure: 'هياكل الرواتب',

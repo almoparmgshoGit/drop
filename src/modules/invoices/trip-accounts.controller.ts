@@ -3,7 +3,7 @@ import { FilesInterceptor } from '@nestjs/platform-express';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { RequirePermission } from '../../common/decorators/auth.decorators';
 import { MAX_INVOICE_BYTES, MAX_INVOICES, UploadedInvoice } from '../cash/cash.service';
-import { CreateCategoryDto, CreateEntryDto, TripAccountsQuery, UpdateCategoryDto, UpdateTaxFlagsDto, VoidEntryDto } from './trip-accounts.dto';
+import { CreateCategoryDto, CreateEntryDto, CurrentProfitsQuery, TripAccountsQuery, UpdateCategoryDto, UpdateTaxFlagsDto, VoidEntryDto } from './trip-accounts.dto';
 import { TripAccountsService } from './trip-accounts.service';
 
 @ApiTags('Trip accounts')
@@ -23,8 +23,8 @@ export class TripAccountsController {
   @Get('current-profits')
   @RequirePermission('trip_accounts.view')
   @ApiOperation({ summary: "Each live or finished trip's money actually paid so far, its costs, and the profit on that paid money" })
-  currentProfits(@Req() req) {
-    return this.accounts.currentProfits(req.user);
+  currentProfits(@Req() req, @Query() query: CurrentProfitsQuery) {
+    return this.accounts.currentProfits(req.user, query.cityId);
   }
 
   @Get('categories')

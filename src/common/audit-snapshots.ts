@@ -1,7 +1,7 @@
 import { Prisma } from '@prisma/client';
 import { SETTING_LABELS } from './audit-events';
 import { BOOKING_TYPE_LABELS } from './booking-type-labels';
-import { PERMISSION_GROUPS } from './permissions';
+import { PERMISSION_GROUPS, splitScoped } from './permissions';
 import { PrismaService } from './services/prisma.service';
 
 /**
@@ -186,11 +186,13 @@ const LOADERS: Record<AuditRecordType, Loader> = {
   },
 
   async user(db, id) {
-    const row = await db.user.findUnique({ where: { id }, include: { rank: { select: { name: true } }, branch: { select: { name: true } } } });
+    const row = await db.user.findUnique({ where: { id }, include: { rank: { select: { name: true } }, extraRanks: { select: { rank: { select: { name: true } } } }, branch: { select: { name: true } } } });
     if (!row) return null;
-    const { rank, branch, ...user } = row;
+    const { rank, extraRanks, branch, ...user } = row;
     const values = scalars(user, ['googleId', 'referralCode', 'referredById', 'lastLoginAt', 'loyaltyActivityAt', 'photoUpdatedAt', 'rankId', 'branchId']);
     values.rankName = rank?.name ?? null;
+    // Additional ranks, by name, so adding or removing one shows in the audit log.
+    values.extraRankNames = extraRanks.map((held) => held.rank.name).sort().join('، ') || null;
     values.branchName = branch?.name ?? null;
     return { label: user.name || user.phone, values };
   },
@@ -466,6 +468,7 @@ const TYPE_LABELS: Partial<Record<AuditRecordType, Record<string, string>>> = {
   user: {
     name: 'الاسم',
     rankName: 'الرتبة',
+    extraRankNames: 'الرتب الإضافية',
     branchName: 'الفرع',
     extraPermissions: 'صلاحيات مضافة له',
     revokedPermissions: 'صلاحيات مسحوبة منه',
@@ -559,6 +562,12 @@ const PASSENGER_LABELS: Record<string, string> = {
 };
 
 const PERMISSION_LABELS = new Map<string, string>(PERMISSION_GROUPS.flatMap((group) => group.items.map((item): [string, string] => [item.key, item.label])));
+/** A stored permission with its program: the panel's as they are, the cashier's and the team app's marked. */
+function permissionLabel(stored: string) {
+  const { program, key } = splitScoped(stored);
+  const label = PERMISSION_LABELS.get(key) ?? key;
+  return program === 'panel' ? label : `${label} (${program === 'cashier' ? 'الكاشير' : 'تطبيق الفريق'})`;
+}
 const PERMISSION_FIELDS = new Set(['permissions', 'extraPermissions', 'revokedPermissions']);
 
 const STATUS_LABELS: Partial<Record<AuditRecordType, Record<string, string>>> = {
@@ -593,7 +602,7 @@ export function auditFieldLabel(type: string | null, field: string): string {
 /** A value as words, or a list of words for permission sets. Dates stay ISO text for the panel to format in its own way. */
 export function auditValueText(type: string | null, field: string, value: unknown): string | string[] | null {
   if (value === null || value === undefined || value === '') return null;
-  if (Array.isArray(value)) return value.map((item) => (PERMISSION_FIELDS.has(field) ? PERMISSION_LABELS.get(String(item)) ?? String(item) : String(item)));
+  if (Array.isArray(value)) return value.map((item) => (PERMISSION_FIELDS.has(field) ? permissionLabel(String(item)) : String(item)));
   if (typeof value === 'boolean') return value ? 'نعم' : 'لا';
   const text = String(value);
   const last = field.split('.').pop() ?? field;

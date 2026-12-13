@@ -1,7 +1,7 @@
 import { Body, Controller, Get, HttpCode, Param, Post, Query, Req } from '@nestjs/common';
 import { DeclineDto } from '../marketers/marketers.dto';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
-import { RequirePermission } from '../../common/decorators/auth.decorators';
+import { RequirePermission, SellsForeignTrips } from '../../common/decorators/auth.decorators';
 import { BranchBookingsService } from './branch-bookings.service';
 import { BranchQuery, CreateJourneyDto, CustomerLookupQuery, JourneyQuoteDto, RebookDto, SeatMapQuery, TripSearchQuery } from './branches.dto';
 
@@ -63,6 +63,7 @@ export class BranchBookingsController {
   }
 
   @Get('trips/:id/seats')
+  @SellsForeignTrips()
   @RequirePermission('bookings.create', 'marketers.request')
   @ApiOperation({ summary: 'Seat map of a trip open for sale at branches' })
   seats(@Param('id') id: string, @Query() query: SeatMapQuery) {
@@ -91,6 +92,7 @@ export class BranchBookingsController {
   }
 
   @Post('quote')
+  @SellsForeignTrips()
   @RequirePermission('bookings.create', 'marketers.request')
   @ApiOperation({ summary: 'Price a journey; the screen only shows this result' })
   quote(@Req() req, @Body() dto: JourneyQuoteDto) {
@@ -98,6 +100,7 @@ export class BranchBookingsController {
   }
 
   @Get('edit/:bookingId')
+  @SellsForeignTrips()
   @RequirePermission('bookings.rebook')
   @ApiOperation({ summary: 'An existing booking as the counter form opens it for editing, with what was paid on it' })
   editSource(@Req() req, @Param('bookingId') bookingId: string) {
@@ -105,6 +108,7 @@ export class BranchBookingsController {
   }
 
   @Post('edit/:bookingId')
+  @SellsForeignTrips()
   @RequirePermission('bookings.rebook')
   @ApiOperation({ summary: 'Replace a booking with its edited version: the old one is cancelled and what was paid carries over' })
   rebook(@Req() req, @Param('bookingId') bookingId: string, @Body() dto: RebookDto) {
@@ -112,6 +116,7 @@ export class BranchBookingsController {
   }
 
   @Post()
+  @SellsForeignTrips()
   @RequirePermission('bookings.create', 'marketers.request')
   @ApiOperation({ summary: 'Register a booking or package at a branch, with any payments taken' })
   create(@Req() req, @Body() dto: CreateJourneyDto) {

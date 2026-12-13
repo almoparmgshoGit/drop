@@ -56,6 +56,13 @@ export class InvoicesController {
     return this.invoices.taxReport(query);
   }
 
+  @Get('tax-report/branches')
+  @RequirePermission('tax.view')
+  @ApiOperation({ summary: 'The VAT return split by branch and by city: what each branch owes the authority' })
+  taxByBranch(@Req() req, @Query() query: TaxReportQuery) {
+    return this.invoices.taxByBranch(req.user, query);
+  }
+
   // No permission: the service only answers for a booking the caller owns.
   @Get('mine/:bookingId')
   @ApiOperation({ summary: 'The invoice of one of the current customer bookings' })

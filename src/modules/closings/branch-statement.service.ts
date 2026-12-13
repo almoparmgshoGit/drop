@@ -1,11 +1,11 @@
 import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { CashMovementType, Prisma } from '@prisma/client';
 import { PrismaService } from '../../common/services/prisma.service';
-import { branchLimitOf, FINANCE_ALL_BRANCHES } from '../../common/utils/branch-scope.util';
+import { branchLimitOf, FINANCE_ALL_BRANCHES, scopedBranchIds } from '../../common/utils/branch-scope.util';
 import { halalas, netBookingFigures } from '../../common/utils/payment.util';
 import { riyadhDaysRange } from '../../common/utils/time.util';
 import { CashActor, CashService, custodyCode } from '../cash/cash.service';
-import { remittanceCode } from './remittances.service';
+import { remittanceCode, TRANSFER_KIND_LABELS } from './remittances.service';
 import { POINT_AREA_SELECT, bookingRoute } from '../../common/utils/booking-route.util';
 import { SettlementService } from './settlement.service';
 
@@ -26,8 +26,11 @@ const MOVEMENTS: Partial<Record<CashMovementType, { label: string; sign: 1 | -1;
   SALARY_PAYMENT: { label: 'صرف راتب أو مستحقات', sign: -1, group: 'salaries' },
   EXPENSE_PAYMENT: { label: 'صرف مصروف (ثابت أو تشغيلي)', sign: -1, group: 'expenses' },
   EXPENSE_REVERSAL: { label: 'إلغاء سداد مصروف', sign: 1, group: 'expenses' },
-  REMITTANCE_OUT: { label: 'توريد للمالك أو البنك', sign: -1, group: 'remitted' },
+  REMITTANCE_OUT: { label: 'توريد لصندوق المدينة أو البنك', sign: -1, group: 'remitted' },
   REMITTANCE_RETURN: { label: 'إرجاع توريد ملغى', sign: 1, group: 'remitted' },
+  // Cash between the branch and its city box: counted with what the branch handed over (a funding lowers it).
+  CITY_FUNDING_IN: { label: 'تمويل من صندوق المدينة', sign: 1, group: 'remitted' },
+  CITY_TRANSFER_OUT: { label: 'توريد لصندوق المدينة', sign: -1, group: 'remitted' },
   VOUCHER_IN: { label: 'سند قبض نقدي (أو إلغاء سند صرف)', sign: 1, group: 'receipts' },
   VOUCHER_OUT: { label: 'سند صرف نقدي (أو إلغاء سند قبض)', sign: -1, group: 'expenses' },
   TRIP_INCOME: { label: 'إيراد رحلة نقدي من عهدة', sign: 1, group: 'receipts' },
@@ -72,15 +75,16 @@ export class BranchStatementService {
   private async visible(actor: CashActor): Promise<string[] | null> {
     const limit = await branchLimitOf(this.prisma, actor, ['cash.all_branches', FINANCE_ALL_BRANCHES]);
     if (limit.all) return null;
-    return limit.branchId ? [limit.branchId] : [];
+    // Every branch of their cities with an all-branches permission, otherwise their own.
+    return limit.branchIds.length ? limit.branchIds : limit.branchId ? [limit.branchId] : [];
   }
 
-  async branches(actor: CashActor) {
-    const visible = await this.visible(actor);
+  async branches(actor: CashActor, cityId?: string | null) {
+    const ids = cityId ? await scopedBranchIds(this.prisma, actor, { cityId }, ['cash.all_branches', FINANCE_ALL_BRANCHES]) : await this.visible(actor);
     return this.prisma.branch.findMany({
-      where: visible ? { id: { in: visible } } : {},
+      where: ids ? { id: { in: ids } } : {},
       orderBy: [{ isActive: 'desc' }, { name: 'asc' }],
-      select: { id: true, name: true, code: true, isActive: true },
+      select: { id: true, name: true, code: true, isActive: true, cityId: true, cityRef: { select: { name: true, code: true } } },
     });
   }
 
@@ -91,7 +95,7 @@ export class BranchStatementService {
     if (visible && !visible.includes(branchId)) throw new ForbiddenException('هذا الفرع خارج نطاق صلاحيتك');
     const branch = await this.prisma.branch.findUnique({
       where: { id: branchId },
-      select: { id: true, name: true, code: true, city: true, address: true, phone: true, isActive: true, manager: { select: { name: true } } },
+      select: { id: true, name: true, code: true, city: true, address: true, phone: true, isActive: true, manager: { select: { name: true } }, cityId: true, cityRef: { select: { name: true, code: true } } },
     });
     if (!branch) throw new NotFoundException('الفرع غير موجود');
     const days = { gte: new Date(`${from}T00:00:00Z`), lte: new Date(`${to}T00:00:00Z`) };
@@ -128,10 +132,10 @@ export class BranchStatementService {
       this.prisma.cashRemittance.findMany({
         where: { branchId, createdAt: range, status: { not: 'CANCELLED' } },
         orderBy: { number: 'asc' },
-        select: { id: true, number: true, method: true, amount: true, receivedAmount: true, difference: true, status: true, fromDate: true, toDate: true, createdAt: true, createdByName: true, justification: true, rejectReason: true },
+        select: { id: true, number: true, serial: true, kind: true, method: true, amount: true, receivedAmount: true, difference: true, status: true, fromDate: true, toDate: true, createdAt: true, createdByName: true, justification: true, rejectReason: true },
       }),
       this.prisma.generalExpense.findMany({
-        where: { branchId, voidedAt: null, spentOn: days },
+        where: { branchId, voidedAt: null, status: 'APPROVED', spentOn: days },
         orderBy: { spentOn: 'asc' },
         select: { id: true, number: true, category: true, amount: true, method: true, description: true, supplierName: true, spentOn: true, trip: { select: { tripCode: true } } },
       }),
@@ -305,7 +309,7 @@ export class BranchStatementService {
     const fixedTotal = fixedPayments.reduce((sum, row) => sum + money(row.amount), 0);
 
     return {
-      branch: { id: branch.id, name: branch.name, code: branch.code, city: branch.city, address: branch.address, phone: branch.phone, isActive: branch.isActive, manager: branch.manager?.name ?? null },
+      branch: { id: branch.id, name: branch.name, code: branch.code, city: branch.city, cityId: branch.cityId, cityName: branch.cityRef?.name ?? null, address: branch.address, phone: branch.phone, isActive: branch.isActive, manager: branch.manager?.name ?? null },
       from,
       to,
       summary: {
@@ -347,14 +351,16 @@ export class BranchStatementService {
       ledger,
       remittances: remittances.map((row) => ({
         id: row.id,
-        code: remittanceCode(row.number),
+        code: row.serial ?? remittanceCode(row.number),
+        kind: row.kind,
+        kindLabel: TRANSFER_KIND_LABELS[row.kind] ?? row.kind,
         method: row.method,
         methodLabel: METHOD_LABELS[row.method] ?? row.method,
         amount: sar(money(row.amount)),
         received: row.receivedAmount === null ? null : sar(money(row.receivedAmount)),
         difference: row.difference === null ? null : sar(money(row.difference)),
         status: row.status,
-        statusLabel: REMITTANCE_STATUS[row.status] ?? row.status,
+        statusLabel: row.status === 'PENDING' && row.kind === 'BRANCH_TO_CITY' ? 'بانتظار استلام المدينة' : (REMITTANCE_STATUS[row.status] ?? row.status),
         fromDate: dateOnly(row.fromDate),
         toDate: dateOnly(row.toDate),
         createdAt: row.createdAt.toISOString(),

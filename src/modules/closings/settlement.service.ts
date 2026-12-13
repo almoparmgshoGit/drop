@@ -1,20 +1,20 @@
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
-import { GeneralExpenseCategory, Prisma } from '@prisma/client';
+import { CashTransferKind, GeneralExpenseCategory, Prisma } from '@prisma/client';
 import { InvoiceLedgerService } from '../../common/services/invoice-ledger.service';
 import { NotificationsService } from '../../common/services/notifications.service';
 import { PrismaService } from '../../common/services/prisma.service';
 import { vatInside } from '../../common/utils/invoice.util';
-import { branchLimitOf, FINANCE_ALL_BRANCHES, ScopedActor } from '../../common/utils/branch-scope.util';
+import { branchLimitOf, FINANCE_ALL_BRANCHES, ScopedActor, scopedBranchIds } from '../../common/utils/branch-scope.util';
 import { halalas, netBookingFigures } from '../../common/utils/payment.util';
 import { riyadhDate, riyadhDaysRange } from '../../common/utils/time.util';
 import { toSar } from '../bookings/bookings.service';
 import { CashActor, CashService, custodyCode as custodyCodeOf } from '../cash/cash.service';
 import { marketersHeldTotal } from '../marketers/marketer-custody.util';
 import { columnOf, MARKETERS_COLUMN, SHARED_COLUMN, TripAccountsService } from '../invoices/trip-accounts.service';
-import { kpisOfColumn, limitColumns, visibleColumnKey } from './branch-columns.util';
+import { kpisOfColumn, limitColumns, visibleColumnKeys } from './branch-columns.util';
 import { ClosingsService } from './closings.service';
 import { addMonths, FixedExpensesService, monthName } from './fixed-expenses.service';
-import { remittanceCode, RemittancesService } from './remittances.service';
+import { remittanceCode, RemittancesService, TRANSFER_KIND_LABELS } from './remittances.service';
 
 const DAY_MS = 86_400_000;
 /** The month is settled by the 5th of the month after it. */
@@ -33,9 +33,17 @@ const monthsFrom = (first: string, last: string) => {
   return months;
 };
 
-/** A column of the branch statement: a branch, the app's own bookings, or the head office's sales without a branch. */
-type ColumnKind = 'BRANCH' | 'APP' | 'MARKETERS' | 'HQ';
-type Column = { key: string; name: string; kind: ColumnKind; isActive: boolean };
+/** A column of the branch statement: a branch, the app's own bookings, or the head office's sales without a branch (CITY: branches added up by city). */
+type ColumnKind = 'BRANCH' | 'APP' | 'MARKETERS' | 'HQ' | 'CITY';
+type Column = { key: string; name: string; kind: ColumnKind; isActive: boolean; cityId?: string | null; cityName?: string | null; cityKind?: string | null };
+
+/** Transfers that end with the owner or the bank (what "reached the owner" means). */
+const TO_OWNER_KINDS: CashTransferKind[] = ['BRANCH_TO_OWNER', 'CITY_TO_OWNER', 'BRANCH_TO_BANK', 'CITY_TO_BANK'];
+/** Transfers between a branch and its city box. */
+const CITY_KINDS: CashTransferKind[] = ['BRANCH_TO_CITY', 'CITY_TO_BRANCH'];
+
+/** What an employee (or a city filter) may see of the statement: null = everything. */
+type Scope = { keys: string[]; branchIds: string[]; cityIds: string[] | null; name?: string } | null;
 
 /** One column's money for a period, in halalas. */
 type Figures = {
@@ -117,13 +125,18 @@ export class SettlementService {
 
     const [trips, branches, vatRate] = await Promise.all([
       this.accounts.list({ view: 'month', date: from, from, to }),
-      this.prisma.branch.findMany({ select: { id: true, name: true, isActive: true }, orderBy: { name: 'asc' } }),
+      this.prisma.branch.findMany({ select: { id: true, name: true, isActive: true, cityRef: { select: { id: true, name: true, kind: true } } }, orderBy: { name: 'asc' } }),
       this.ledger.vatRate(this.prisma),
     ]);
     const legOf = new Map<string, string>();
     for (const item of trips.items) for (const leg of item.legs) legOf.set(leg.id, item.id);
 
-    const columns = new Map<string, Column>(branches.map((branch) => [branch.id, { key: branch.id, name: branch.name, kind: 'BRANCH' as const, isActive: branch.isActive }]));
+    const columns = new Map<string, Column>(
+      branches.map((branch) => [
+        branch.id,
+        { key: branch.id, name: branch.name, kind: 'BRANCH' as const, isActive: branch.isActive, cityId: branch.cityRef?.id ?? null, cityName: branch.cityRef?.name ?? null, cityKind: branch.cityRef?.kind ?? null },
+      ]),
+    );
     columns.set(APP_KEY, { key: APP_KEY, name: 'التطبيق', kind: 'APP', isActive: true });
     const figures = new Map<string, Figures>();
     const of = (key: string) => figures.get(key) ?? figures.set(key, zero()).get(key)!;
@@ -155,7 +168,7 @@ export class SettlementService {
           })
         : [],
       // One named on a trip is that trip's cost, reaching the columns through its posted profit.
-      this.prisma.generalExpense.findMany({ where: { voidedAt: null, tripId: null, spentOn: days }, select: { category: true, amount: true, branchId: true } }),
+      this.prisma.generalExpense.findMany({ where: { voidedAt: null, status: 'APPROVED', tripId: null, spentOn: days }, select: { category: true, amount: true, branchId: true, cityId: true } }),
       this.prisma.custody.findMany({ where: { tripId: null, status: 'SETTLED', settledAt: range }, select: { branchId: true, spentAmount: true } }),
       this.fixed.monthsExpense(months),
       this.prisma.payrollRun.findMany({ where: { month: { in: months }, status: { not: 'DRAFT' } }, select: { lines: { select: { branchName: true, gross: true, gosiEmployer: true } } } }),
@@ -209,6 +222,14 @@ export class SettlementService {
     };
     for (const row of generals) {
       const toMarketers = !row.branchId && row.category === 'MARKETER_COMMISSION' && columns.has(MARKETERS_COLUMN);
+      // A city box's expense (no branch, a city) is the city's, never the head office's: shared equally by its active branches.
+      const cityBranches = !row.branchId && row.cityId ? activeBranches.filter((column) => column.cityId === row.cityId) : [];
+      if (!toMarketers && cityBranches.length) {
+        const amount = halalas(row.amount);
+        const each = Math.floor(amount / cityBranches.length);
+        cityBranches.forEach((column, index) => (of(column.key)[lineOf(row.category)] += each + (index === 0 ? amount - each * cityBranches.length : 0)));
+        continue;
+      }
       charge(toMarketers ? MARKETERS_COLUMN : row.branchId, lineOf(row.category), halalas(row.amount));
     }
     for (const row of custodies) charge(row.branchId, 'other', halalas(row.spentAmount ?? 0));
@@ -219,9 +240,11 @@ export class SettlementService {
     for (const row of sessions) if (columns.has(row.branchId)) of(row.branchId).cashDifferences += halalas(row.difference ?? 0);
 
     // Head-office costs by each column's share of the revenue; with no revenue at all, equally across the branches.
-    const earning = [...figures.entries()].filter(([key, f]) => columns.has(key) && f.revenue > 0);
+    // A franchise city's branches carry none of them: the franchise pays its fees instead (city closing).
+    const franchised = (key: string) => columns.get(key)?.cityKind === 'FRANCHISE';
+    const earning = [...figures.entries()].filter(([key, f]) => columns.has(key) && !franchised(key) && f.revenue > 0);
     const revenueTotal = earning.reduce((sum, [, f]) => sum + f.revenue, 0);
-    const sharers = revenueTotal > 0 ? earning.map(([key, f]) => ({ key, weight: f.revenue })) : activeBranches.map((column) => ({ key: column.key, weight: 1 }));
+    const sharers = revenueTotal > 0 ? earning.map(([key, f]) => ({ key, weight: f.revenue })) : activeBranches.filter((column) => !franchised(column.key)).map((column) => ({ key: column.key, weight: 1 }));
     const weightTotal = sharers.reduce((sum, row) => sum + row.weight, 0);
     let given = 0;
     sharers.forEach((row, index) => {
@@ -232,7 +255,7 @@ export class SettlementService {
 
     // Every active branch and the app show, even on a quiet month; an inactive branch or the head office only with figures.
     const shown = [...columns.values()].filter((column) => column.kind === 'APP' || (column.kind === 'BRANCH' && column.isActive) || figures.has(column.key));
-    const order: Record<ColumnKind, number> = { BRANCH: 0, APP: 1, MARKETERS: 2, HQ: 3 };
+    const order: Record<ColumnKind, number> = { BRANCH: 0, CITY: 0, APP: 1, MARKETERS: 2, HQ: 3 };
     shown.sort((a, b) => order[a.kind] - order[b.kind] || (figures.get(b.key)?.revenue ?? 0) - (figures.get(a.key)?.revenue ?? 0));
     const total = zero();
     for (const column of shown) {
@@ -254,7 +277,7 @@ export class SettlementService {
     }))
       // A cost nobody had stays off the statement, except the lines every branch is expected to carry.
       .filter((row) => ['revenue', 'vat', 'tripCosts', 'rent', 'salaries', 'adminShare', 'net'].includes(row.key) || row.total !== 0);
-    return { columns: data.columns.map(({ key, name, kind }) => ({ key, name, kind })), rows };
+    return { columns: data.columns.map(({ key, name, kind, cityId }) => ({ key, name, kind, cityId: cityId ?? null })), rows };
   }
 
   /** One branch's profit statement for a period, in riyals: the same rows and figures as the monthly settlement's column. */
@@ -278,7 +301,7 @@ export class SettlementService {
   }
 
   /** Where the period's money went, branch by branch: cash into drawers, cards straight to the bank, remitted, and still waiting. */
-  private async cashFlow(columns: Column[], range: { gte: Date; lt: Date }, withWaiting: boolean) {
+  private async cashFlow(columns: Column[], range: { gte: Date; lt: Date }, withWaiting: boolean, cityIds: string[] | null = null) {
     const hasMarketers = columns.some((column) => column.kind === 'MARKETERS');
     const [collections, online, remitted, marketerSettled, marketerHeld] = await Promise.all([
       this.prisma.bookingCollection.groupBy({ by: ['branchId', 'method'], where: { createdAt: range }, _sum: { amount: true } }),
@@ -299,8 +322,11 @@ export class SettlementService {
     const branchCols = columns.filter((column) => column.kind !== 'HQ');
     const sumOf = (branchId: string, methods: string[]) =>
       collections.filter((row) => row.branchId === branchId && methods.includes(row.method)).reduce((sum, row) => sum + halalas(row._sum.amount ?? 0), 0);
-    type Key = 'cash' | 'bank' | 'remitted' | 'offset' | 'waiting';
+    type Key = 'cash' | 'bank' | 'remitted' | 'cityToOwner' | 'offset' | 'waiting';
+    // What the city boxes passed on to the owner or the bank: a city's, not any branch's, so it is a total only.
+    const cityToOwner = [...remitted.byCity.entries()].filter(([cityId]) => cityIds === null || (cityId && cityIds.includes(cityId))).reduce((sum, [, amount]) => sum + amount, 0);
     const cell = (column: Column, key: Key): number | null => {
+      if (key === 'cityToOwner') return null;
       if (column.kind === 'APP') return key === 'bank' ? halalas(online._sum.amount ?? 0) : null;
       if (column.kind === 'MARKETERS') {
         if (key === 'bank') return settledBy('BANK_TRANSFER');
@@ -318,21 +344,31 @@ export class SettlementService {
       [
         { key: 'cash', label: 'النقد المحصّل في الصناديق' },
         { key: 'bank', label: 'شبكة ومدى وحوالات (يدخل البنك مباشرة)' },
-        { key: 'remitted', label: 'المورَّد للمالك أو البنك' },
+        { key: 'remitted', label: 'المورَّد من الفرع (للمدينة أو البنك)' },
+        { key: 'cityToOwner', label: 'المورَّد من صندوق المدينة للمالك أو البنك' },
         ...(hasMarketers ? [{ key: 'offset', label: 'عهد المسوّقين المخصومة من عمولاتهم' }] : []),
         ...(withWaiting ? [{ key: 'waiting', label: 'نقد لم يُورَّد بعد (وعند المسوّقين: ما في عهدتهم الآن)', emphasis: true }] : []),
       ] as { key: Key; label: string; emphasis?: boolean }[]
     ).map((row) => {
       const values = Object.fromEntries(branchCols.map((column) => [column.key, cell(column, row.key)]));
+      const uncolumned = row.key === 'cityToOwner';
       return {
         key: row.key,
         label: row.label,
         emphasis: !!row.emphasis,
         values: Object.fromEntries(Object.entries(values).map(([key, value]) => [key, value === null ? null : sar(value)])),
-        total: sar(Object.values(values).reduce<number>((sum, value) => sum + (value ?? 0), 0)),
+        total: sar(uncolumned ? cityToOwner : Object.values(values).reduce<number>((sum, value) => sum + (value ?? 0), 0)),
+        ...(uncolumned && { uncolumned: true }),
       };
     });
-    return { columns: branchCols.map(({ key, name, kind }) => ({ key, name, kind })), rows, pending: { count: remitted.pending.count, amount: sar(remitted.pending.amount) }, unexplained: remitted.unexplained };
+    return {
+      columns: branchCols.map(({ key, name, kind }) => ({ key, name, kind })),
+      rows,
+      pending: { count: remitted.pending.count, amount: sar(remitted.pending.amount) },
+      pendingOwner: { count: remitted.pendingOwner.count, amount: sar(remitted.pendingOwner.amount) },
+      pendingCity: { count: remitted.pendingCity.count, amount: sar(remitted.pendingCity.amount) },
+      unexplained: remitted.unexplained,
+    };
   }
 
   // ───────────────────────────── the monthly settlement ─────────────────────────────
@@ -347,35 +383,58 @@ export class SettlementService {
   }
 
   /**
-   * The column an employee held to one branch may see (their branch's, or the head office's for one without a branch),
-   * or null for whoever sees every branch.
+   * The columns an employee may see, narrowed to a city when one is asked for: every branch of their cities (or their own
+   * branch, or the head office's column for one without a branch), or null for whoever sees every branch and asked for no city.
    */
-  private async visibleColumn(actor?: ScopedActor) {
-    const limit = await branchLimitOf(this.prisma, actor, FINANCE_ALL_BRANCHES);
-    return limit.all ? null : { key: visibleColumnKey(limit.branchId), branchId: limit.branchId };
+  private async visibleScope(actor?: ScopedActor, cityId?: string | null): Promise<Scope> {
+    const branchIds = await scopedBranchIds(this.prisma, actor, { cityId: cityId || undefined }, FINANCE_ALL_BRANCHES);
+    if (branchIds === undefined) return null;
+    let cityIds: string[] | null = cityId ? [cityId] : [];
+    if (!cityId && actor) {
+      // The cities' own transfers show to whoever sees every branch of them.
+      const limit = await branchLimitOf(this.prisma, actor, FINANCE_ALL_BRANCHES);
+      const held = actor.permissions ?? [];
+      if (!limit.all && (held.includes(FINANCE_ALL_BRANCHES) || held.includes('owner.confirm'))) cityIds = limit.cityIds;
+    }
+    const name = cityId ? ((await this.prisma.city.findUnique({ where: { id: cityId }, select: { name: true } }))?.name ?? undefined) : undefined;
+    return { keys: visibleColumnKeys(branchIds), branchIds: branchIds ?? [], cityIds, name: name && `فروع ${name}` };
   }
 
-  async monthly(month = riyadhDate(new Date()).slice(0, 7), actor?: ScopedActor) {
+  async monthly(month = riyadhDate(new Date()).slice(0, 7), actor?: ScopedActor, cityId?: string | null) {
     const view = await this.monthlyView(month);
-    const visible = await this.visibleColumn(actor);
+    const visible = await this.visibleScope(actor, cityId);
     if (!visible) return view;
-    // Only the employee's own column, with the totals and headline figures worked out from it alone.
-    const statement = limitColumns(view.statement as Parameters<typeof limitColumns>[0], visible.key);
+    // Only the columns in reach, with the totals and headline figures worked out from them alone.
+    const statement = limitColumns(view.statement as Parameters<typeof limitColumns>[0], visible.keys);
     const flow = view.cashFlow as Parameters<typeof limitColumns>[0] & Record<string, unknown>;
-    const [pending, unexplained] = visible.branchId
+    const branchOrCity: Prisma.CashRemittanceWhereInput = {
+      OR: [{ branchId: { in: visible.branchIds } }, ...(visible.cityIds?.length ? [{ branchId: null, cityId: { in: visible.cityIds } }] : [])],
+    };
+    const range = riyadhDaysRange(`${month}-01`, lastDayOf(month))!;
+    const [pendingOwner, pendingCity, unexplained, cityToOwner] = visible.branchIds.length || visible.cityIds?.length
       ? await Promise.all([
-          this.prisma.cashRemittance.aggregate({ where: { status: 'PENDING', branchId: visible.branchId }, _sum: { amount: true }, _count: true }),
-          this.prisma.cashRemittance.count({ where: { status: { in: ['DIFFERENCE', 'REJECTED'] }, justifiedAt: null, branchId: visible.branchId } }),
+          this.prisma.cashRemittance.aggregate({ where: { status: 'PENDING', kind: { in: TO_OWNER_KINDS }, ...branchOrCity }, _sum: { amount: true }, _count: true }),
+          this.prisma.cashRemittance.aggregate({ where: { status: 'PENDING', kind: { in: CITY_KINDS }, OR: [...branchOrCity.OR!, { toBranchId: { in: visible.branchIds } }] }, _sum: { amount: true }, _count: true }),
+          this.prisma.cashRemittance.count({ where: { status: { in: ['DIFFERENCE', 'REJECTED'] }, justifiedAt: null, ...branchOrCity } }),
+          visible.cityIds?.length
+            ? this.prisma.cashRemittance.aggregate({ where: { kind: { in: ['CITY_TO_OWNER', 'CITY_TO_BANK'] }, status: { in: ['PENDING', 'RECEIVED', 'MATCHED', 'DIFFERENCE', 'REJECTED'] }, cityId: { in: visible.cityIds }, createdAt: range }, _sum: { amount: true } })
+            : null,
         ])
-      : [null, 0];
+      : [null, null, 0, null];
+    const count = (row: { _count: number; _sum: { amount: Prisma.Decimal | null } } | null) => ({ count: row?._count ?? 0, amount: sar(halalas(row?._sum.amount ?? 0)) });
+    const limitedFlow = flow && limitColumns(flow, visible.keys);
     return {
       ...view,
-      kpis: kpisOfColumn(view.kpis as { revenueNote: string }, statement),
+      kpis: kpisOfColumn(view.kpis as { revenueNote: string }, statement, visible.name),
       statement,
-      cashFlow: flow && {
-        ...limitColumns(flow, visible.key),
-        // The remittances waiting or unexplained: the branch's own (the head office remits nothing).
-        pending: { count: pending?._count ?? 0, amount: sar(halalas(pending?._sum.amount ?? 0)) },
+      cashFlow: limitedFlow && {
+        ...limitedFlow,
+        // What the visible cities' boxes passed on to the owner (a frozen statement holds the company's total).
+        rows: limitedFlow.rows.map((row) => (row.key === 'cityToOwner' ? { ...row, total: sar(halalas(cityToOwner?._sum.amount ?? 0)) } : row)),
+        // The transfers waiting or unexplained: the branches' and cities' own (the head office remits nothing).
+        pending: { count: count(pendingOwner).count + count(pendingCity).count, amount: sar(halalas(count(pendingOwner).amount) + halalas(count(pendingCity).amount)) },
+        pendingOwner: count(pendingOwner),
+        pendingCity: count(pendingCity),
         unexplained,
       },
     };
@@ -450,12 +509,16 @@ export class SettlementService {
       this.prisma.user.count({ where: { role: 'STAFF' } }),
       this.prisma.user.count({ where: { role: 'STAFF', employeeProfile: null } }),
       this.prisma.cashRemittance.count({ where: { method: 'BANK_DEPOSIT', status: { in: ['PENDING', 'RECEIVED'] }, createdAt: { lt: range.lt } } }),
-      this.prisma.cashRemittance.aggregate({ where: { status: 'PENDING' }, _sum: { amount: true }, _count: true }),
+      this.prisma.cashRemittance.aggregate({ where: { status: 'PENDING', kind: { in: TO_OWNER_KINDS } }, _sum: { amount: true }, _count: true }),
       Promise.all(branches.map((branch) => this.cash.unremittedSessions(this.prisma, branch.id))).then((lists) => lists.flat().filter((row) => row.businessDate <= to)),
       this.prisma.fixedExpense.count({ where: { startDate: { lte: days.lte }, OR: [{ stoppedAt: null }, { stoppedAt: { gte: days.gte } }] } }),
       this.prisma.paymentTransaction.aggregate({ where: { type: 'CHARGE', status: 'SUCCEEDED', processedById: null, createdAt: range }, _sum: { amount: true } }),
     ]);
-    const unexplained = await this.prisma.cashRemittance.count({ where: { status: { in: ['DIFFERENCE', 'REJECTED'] }, justifiedAt: null } });
+    const [unexplained, cityWaiting] = await Promise.all([
+      this.prisma.cashRemittance.count({ where: { status: { in: ['DIFFERENCE', 'REJECTED'] }, justifiedAt: null } }),
+      // Between the branches and their city boxes: sent, not counted and received yet.
+      this.prisma.cashRemittance.aggregate({ where: { status: 'PENDING', kind: { in: CITY_KINDS }, createdAt: { lt: range.lt } }, _sum: { amount: true }, _count: true }),
+    ]);
     const steps: Step[] = [];
 
     // 1. Drawers.
@@ -575,6 +638,7 @@ export class SettlementService {
     const waitingCash = unremittedHere.reduce((sum, row) => sum + row.net, 0);
     const parts = [
       remittanceWaiting._count ? `${remittanceWaiting._count} توريد بانتظار تأكيدك · ${sar(halalas(remittanceWaiting._sum.amount ?? 0))} ر.س` : null,
+      cityWaiting._count ? `${cityWaiting._count} تحويل بين الفروع وصندوق المدينة لم يُستلم · ${sar(halalas(cityWaiting._sum.amount ?? 0))} ر.س` : null,
       waitingCash > 0 ? `${sar(waitingCash)} ر.س في صناديق مقفلة لم تُورَّد` : null,
       unexplained ? `${unexplained} فرق توريد لم يُبرَّر` : null,
     ].filter(Boolean);
@@ -630,15 +694,58 @@ export class SettlementService {
     return { from: `${month}-01`, to: lastDayOf(month), label: monthName(month), previous: addMonths(month, -1), lastYear: addMonths(month, -12) };
   }
 
-  async performance(period: 'MONTH' | 'QUARTER' | 'YEAR' = 'MONTH', month = riyadhDate(new Date()).slice(0, 7), actor?: ScopedActor) {
-    const visible = await this.visibleColumn(actor);
+  /** The figures cut down to the columns in reach, the totals worked out from them alone. */
+  private restrict(data: Awaited<ReturnType<SettlementService['figures']>>, scope: Scope) {
+    if (!scope) return data;
+    const keys = new Set(scope.keys);
+    const total = zero();
+    for (const key of keys) {
+      const f = data.figures.get(key);
+      if (f) for (const line of Object.keys(total) as (keyof Figures)[]) total[line] += f[line];
+    }
+    return { ...data, columns: data.columns.filter((column) => keys.has(column.key)), total };
+  }
+
+  /** The branches added up by city (one column per city); the app, the marketers and the head office stay as they are. */
+  private byCity(data: Awaited<ReturnType<SettlementService['figures']>>) {
+    const columns: Column[] = [];
+    const figures = new Map<string, Figures>();
+    for (const column of data.columns) {
+      const f = data.figures.get(column.key) ?? zero();
+      if (column.kind !== 'BRANCH' || !column.cityId) {
+        columns.push(column);
+        figures.set(column.key, f);
+        continue;
+      }
+      let sum = figures.get(column.cityId);
+      if (!sum) {
+        sum = zero();
+        figures.set(column.cityId, sum);
+        columns.push({ key: column.cityId, name: column.cityName ?? column.cityId, kind: 'CITY', isActive: true, cityId: column.cityId, cityName: column.cityName, cityKind: column.cityKind });
+      }
+      for (const line of Object.keys(sum) as (keyof Figures)[]) sum[line] += f[line];
+    }
+    return { ...data, columns, figures };
+  }
+
+  async performance(
+    period: 'MONTH' | 'QUARTER' | 'YEAR' = 'MONTH',
+    month = riyadhDate(new Date()).slice(0, 7),
+    actor?: ScopedActor,
+    options: { cityId?: string | null; groupBy?: 'branch' | 'city' } = {},
+  ) {
+    const visible = await this.visibleScope(actor, options.cityId);
+    const shape = (data: Awaited<ReturnType<SettlementService['figures']>>) => {
+      const limited = this.restrict(data, visible);
+      return options.groupBy === 'city' ? this.byCity(limited) : limited;
+    };
     const current = this.periodOf(period, month);
     const previous = this.periodOf(period, current.previous);
     const lastYear = this.periodOf(period, current.lastYear);
     const [now, before, yearAgo, closings] = await Promise.all([
-      this.figures(current.from, current.to),
-      this.figures(previous.from, previous.to),
-      this.figures(lastYear.from, lastYear.to),
+      this.figures(current.from, current.to).then(shape),
+      this.figures(previous.from, previous.to).then(shape),
+      this.figures(lastYear.from, lastYear.to).then(shape),
       this.prisma.accountClosing.findMany({
         where: { voidedAt: null, kind: 'COMPREHENSIVE', period: 'MONTH', fromDate: { gte: new Date(`${current.from}T00:00:00Z`), lte: new Date(`${current.to}T00:00:00Z`) } },
         select: { fromDate: true },
@@ -655,6 +762,8 @@ export class SettlementService {
         key: column.key,
         name: column.name,
         kind: column.kind,
+        cityId: column.cityId ?? null,
+        cityName: column.cityName ?? null,
         revenue: sar(f.revenue),
         bookings: f.bookings,
         occupancy: percent(f.passengers, seats),
@@ -668,14 +777,15 @@ export class SettlementService {
         isNew: !prior || prior.revenue === 0,
       };
     });
-    // An employee held to one branch: their own column only, and the headline figures are that column's.
-    const shownRows = visible ? rows.filter((row) => row.key === visible.key) : rows;
-    const totalOf = (data: typeof now) => (visible ? (data.figures.get(visible.key) ?? zero()) : data.total);
-    const [nowTotal, beforeTotal, yearAgoTotal] = [totalOf(now), totalOf(before), totalOf(yearAgo)];
-    const top = shownRows.filter((row) => row.kind === 'BRANCH').sort((a, b) => b.revenue - a.revenue)[0];
+    // Already cut down to the columns in reach; the headline figures are theirs.
+    const shownRows = rows;
+    const [nowTotal, beforeTotal, yearAgoTotal] = [now.total, before.total, yearAgo.total];
+    const top = shownRows.filter((row) => row.kind === 'BRANCH' || row.kind === 'CITY').sort((a, b) => b.revenue - a.revenue)[0];
     return {
       period,
       month,
+      groupBy: options.groupBy ?? 'branch',
+      cityId: options.cityId ?? null,
       label: current.label,
       previousLabel: previous.label,
       lastYearLabel: lastYear.label,
@@ -707,11 +817,15 @@ export class SettlementService {
     const [summary, pending, statements, ownerDebt] = await Promise.all([
       this.remittances.summary(actor, month),
       this.prisma.cashRemittance.findMany({
-        where: { status: 'PENDING' },
+        // What waits for the owner or the bank: the city boxes' transfers and older branch remittances (not branch ↔ city).
+        where: { status: 'PENDING', kind: { in: TO_OWNER_KINDS } },
         orderBy: { createdAt: 'asc' },
         select: {
           id: true,
           number: true,
+          serial: true,
+          kind: true,
+          cityId: true,
           method: true,
           amount: true,
           fromDate: true,
@@ -731,7 +845,11 @@ export class SettlementService {
       }),
       this.fixed.ownerDebt(),
     ]);
-    const approvals = await this.prisma.monthSettlementApproval.findMany({ where: { closingId: { in: statements.map((row) => row.id) } }, select: { closingId: true, approvedAt: true } });
+    const [approvals, cities] = await Promise.all([
+      this.prisma.monthSettlementApproval.findMany({ where: { closingId: { in: statements.map((row) => row.id) } }, select: { closingId: true, approvedAt: true } }),
+      this.prisma.city.findMany({ where: { id: { in: [...new Set(pending.map((row) => row.cityId).filter((id): id is string => !!id))] } }, select: { id: true, name: true } }),
+    ]);
+    const cityName = new Map(cities.map((city) => [city.id, city.name]));
     return {
       month,
       monthLabel: monthName(month),
@@ -741,10 +859,15 @@ export class SettlementService {
       ownerDebt,
       pending: pending.map((row) => ({
         id: row.id,
-        code: remittanceCode(row.number),
+        code: row.serial ?? remittanceCode(row.number),
+        serial: row.serial,
+        kind: row.kind,
+        kindLabel: TRANSFER_KIND_LABELS[row.kind],
+        cityId: row.cityId,
         method: row.method,
         amount: Number(row.amount),
-        branchName: row.branch.name,
+        branchName: row.branch?.name ?? (row.cityId && cityName.has(row.cityId) ? `صندوق ${cityName.get(row.cityId)}` : 'صندوق المدينة'),
+        cityName: (row.cityId && cityName.get(row.cityId)) || null,
         fromDate: row.fromDate.toISOString().slice(0, 10),
         toDate: row.toDate.toISOString().slice(0, 10),
         note: row.note,

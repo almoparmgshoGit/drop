@@ -29,7 +29,8 @@ const TYPES = ['text', 'qr', 'barcode', 'image', 'shape'] as const;
 export const BRAND_LOGO_SRC = /^brand:(invoice|app|sidebar|sidebarExpanded|favicon|navy|white|fullWhite|markWhite|mark)$/;
 const letterImage = (value: unknown) => (typeof value === 'string' && BRAND_LOGO_SRC.test(value) ? value : imageUrl(value));
 const COLOR = /^(#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?|transparent)$/;
-const MAX_ELEMENTS = 80;
+/** Room for a ready PDF opened as layers (its words one layer each); durob-admin passes the same maxLayers. */
+const MAX_ELEMENTS = 300;
 
 const num = (value: unknown, min: number, max: number, fallback: number) => {
   const n = Number(value);
@@ -40,10 +41,14 @@ const num = (value: unknown, min: number, max: number, fallback: number) => {
  * The designer's ordinary layers are cleaned as the room cards' are; a block keeps its place, its kind of part and its
  * zoom. Anything else is dropped, so a design saved from a bad request can never break a printed letter.
  */
-export function cleanLetterElements(raw: unknown, { blocks = LETTER_BLOCKS as readonly string[], fields = LETTER_FIELDS as readonly string[], noun = 'الخطاب' } = {}) {
+export function cleanLetterElements(
+  raw: unknown,
+  { blocks = LETTER_BLOCKS as readonly string[], fields = LETTER_FIELDS as readonly string[], noun = 'الخطاب', lists = [] as readonly string[] } = {},
+) {
   if (!Array.isArray(raw)) throw new BadRequestException(`طبقات ${noun} غير صالحة`);
   if (raw.length > MAX_ELEMENTS) throw new BadRequestException(`الحد الأقصى ${MAX_ELEMENTS} طبقة في ${noun}`);
   return raw.map((item: any, index) => {
+    if (item?.type === 'table') return cleanTableElement(item, index, lists);
     if (item?.type !== 'block') return cleanElements([item], { types: TYPES, fields, image: letterImage })[0];
     const block = blocks.includes(item?.block) ? item.block : 'lines';
     return {
@@ -66,6 +71,68 @@ export function cleanLetterElements(raw: unknown, { blocks = LETTER_BLOCKS as re
 }
 
 const color = (value: unknown, fallback: string) => (typeof value === 'string' && COLOR.test(value) ? value : fallback);
+
+const MAX_TABLE_ROWS = 100;
+const MAX_TABLE_COLUMNS = 30;
+const ALIGNS = ['left', 'center', 'right'];
+
+/**
+ * A free table staff built themselves (TableElement in durob-admin/lib/roomCard.ts): every row has one cell per column,
+ * a merged cell holds its spans, a row may repeat over one of the document's lists. Out-of-range sizes are pulled in.
+ */
+function cleanTableElement(item: any, index: number, lists: readonly string[]) {
+  const rawRows: any[] = Array.isArray(item?.rows) ? item.rows.slice(0, MAX_TABLE_ROWS) : [];
+  const rawColumns: any[] = Array.isArray(item?.columns) ? item.columns.slice(0, MAX_TABLE_COLUMNS) : [];
+  const count = Math.max(1, rawColumns.length);
+  const columns = Array.from({ length: count }, (_, i) => num(rawColumns[i], 0.01, 100, 1));
+  const span = (value: unknown, max: number) => {
+    const n = Math.round(num(value, 1, max, 1));
+    return n > 1 ? n : undefined;
+  };
+  const rows = (rawRows.length ? rawRows : [{}]).map((row: any, r) => ({
+    cells: Array.from({ length: count }, (_, c) => {
+      const cell = Array.isArray(row?.cells) ? row.cells[c] : undefined;
+      return {
+        text: typeof cell?.text === 'string' ? cell.text.slice(0, 500) : '',
+        colSpan: span(cell?.colSpan, count - c),
+        rowSpan: span(cell?.rowSpan, Math.max(1, Math.min(MAX_TABLE_ROWS, rawRows.length) - r)),
+        align: ALIGNS.includes(cell?.align) ? cell.align : undefined,
+        bold: typeof cell?.bold === 'boolean' ? cell.bold : undefined,
+        color: typeof cell?.color === 'string' && COLOR.test(cell.color) ? cell.color : undefined,
+        background: typeof cell?.background === 'string' && COLOR.test(cell.background) ? cell.background : undefined,
+      };
+    }),
+    height: num(row?.height, 0.005, 0.5, 0.032),
+    header: row?.header === true || undefined,
+    repeat: typeof row?.repeat === 'string' && lists.includes(row.repeat) ? row.repeat : undefined,
+  }));
+  return {
+    id: typeof item?.id === 'string' && /^[\w-]{1,40}$/.test(item.id) ? item.id : `el-${index}`,
+    type: 'table',
+    name: typeof item?.name === 'string' ? item.name.slice(0, 60) || undefined : undefined,
+    x: num(item?.x, -1, 2, 0.05),
+    y: num(item?.y, -1, 2, 0.1),
+    w: num(item?.w, 0.01, 3, 0.9),
+    h: num(item?.h, 0.005, 3, 0.2),
+    rotation: num(item?.rotation, -360, 360, 0),
+    opacity: num(item?.opacity, 0, 1, 1),
+    hidden: item?.hidden === true || undefined,
+    locked: item?.locked === true || undefined,
+    columns,
+    rows,
+    font: item?.font === 'kufi' ? 'kufi' : 'plex',
+    fontSize: num(item?.fontSize, 0.004, 0.1, 0.014),
+    color: color(item?.color, '#000000'),
+    background: color(item?.background, 'transparent'),
+    headerBackground: color(item?.headerBackground, 'transparent'),
+    headerColor: color(item?.headerColor, '#000000'),
+    borderColor: color(item?.borderColor, '#000000'),
+    borderWidth: num(item?.borderWidth, 0, 0.02, 0.0012),
+    stripe: color(item?.stripe, 'transparent'),
+    padding: num(item?.padding, 0, 0.05, 0.005),
+  };
+}
+
 const label = (value: unknown) => (typeof value === 'string' && value.trim() ? value.trim().slice(0, 40) : undefined);
 
 /**

@@ -3,7 +3,7 @@ import { BookingCategory, MarketerKind, MarketerStatus, Prisma } from '@prisma/c
 import * as argon2 from 'argon2';
 import { AppSettingsService } from '../../common/services/app-settings.service';
 import { PrismaService } from '../../common/services/prisma.service';
-import { MARKETER_JOB_ID, MARKETER_RANK_ID, permissionsOf, RANK_PERMISSIONS_SELECT } from '../../common/permissions';
+import { EXTRA_RANKS_SELECT, MARKETER_JOB_ID, MARKETER_RANK_ID, permissionsOf, RANK_PERMISSIONS_SELECT } from '../../common/permissions';
 import { lockTripsWithLinked } from '../../common/utils/linked-seats.util';
 import { halalas, netBookingFigures } from '../../common/utils/payment.util';
 import { normalizeSaudiPhone } from '../../common/utils/phone.util';
@@ -461,11 +461,16 @@ export class MarketersService {
     if (userId) {
       const user = await this.prisma.user.findUnique({
         where: { id: userId },
-        select: { role: true, extraPermissions: true, revokedPermissions: true, canSupervise: true, canDrive: true, rank: { select: { ...RANK_PERMISSIONS_SELECT, canSupervise: true, canDrive: true } } },
+        select: { role: true, extraPermissions: true, revokedPermissions: true, canSupervise: true, canDrive: true, rank: { select: { ...RANK_PERMISSIONS_SELECT, canSupervise: true, canDrive: true } }, extraRanks: EXTRA_RANKS_SELECT },
       });
-      if (user) return permissionsOf(user);
+      // Marketers work in the cashier program, so its permissions decide.
+      if (user) return permissionsOf(user, 'cashier');
     }
-    return (await this.prisma.jobType.findUnique({ where: { id: MARKETER_JOB_ID }, select: { permissions: true } }))?.permissions ?? [];
+    // The marketers' rank (and its job) holds their default powers.
+    const rank = await this.prisma.rank.findUnique({ where: { id: MARKETER_RANK_ID }, select: RANK_PERMISSIONS_SELECT });
+    if (rank) return permissionsOf({ role: 'STAFF', rank }, 'cashier');
+    const job = await this.prisma.jobType.findUnique({ where: { id: MARKETER_JOB_ID }, select: { permissions: true } });
+    return permissionsOf({ role: 'STAFF', rank: { permissions: [], job } }, 'cashier');
   }
 
   /** The custody figures a profile shows: what the marketer holds, pending transfers, and the cap that applies. */
@@ -525,7 +530,7 @@ export class MarketersService {
         // A marketer is an outside seller: no branch.
         branchId: null,
         rankId: marketerRank?.id ?? null,
-        extraPermissions: marketerRank ? [] : ['marketers.request'],
+        extraPermissions: marketerRank ? [] : ['cashier:marketers.request'],
         passwordHash: await argon2.hash(data.password),
         isVerified: true,
         blockedAt: data.blocked ? new Date() : null,

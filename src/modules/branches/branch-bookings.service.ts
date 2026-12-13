@@ -16,6 +16,7 @@ import { assertCategoryMatchesGenders, categoryForGenders, isSinglesSeat, single
 import { AppSettingsService, PanelSales, isPanelDepartedOpen, panelDepartedOpenWhere } from '../../common/services/app-settings.service';
 import { lockTripsWithLinked, ridesBack, takeLinkedPlaces, takeLinkedSeats, takeTripCapacity } from '../../common/utils/linked-seats.util';
 import { halalas, netBookingFigures, paymentFigures } from '../../common/utils/payment.util';
+import { recordIntercityDue } from '../../common/utils/intercity.util';
 import { normalizeSaudiPhone } from '../../common/utils/phone.util';
 import { signTicketToken } from '../../common/utils/ticket-token.util';
 import { allocate, BookingsService, randomCode, toSar } from '../bookings/bookings.service';
@@ -992,7 +993,9 @@ export class BranchBookingsService {
     try {
       const group = await this.prisma.$transaction(async (tx) => {
         // Branch first, the same order as every other drawer write, so these cannot deadlock.
-        if (takesCash) await this.cash.openDrawer(tx, branchId!, actor);
+        const drawer = takesCash ? await this.cash.openDrawer(tx, branchId!, actor) : null;
+        // The city that sold it: the branch's. A marketer's booking (no branch) is sold for the trip's own city.
+        const sellingCity = branchId ? (await tx.branch.findUnique({ where: { id: branchId }, select: { cityId: true } }))?.cityId ?? null : null;
         await lockTripsWithLinked(tx, dto.legs.map((leg) => leg.tripId));
         // The marketer who brought the customer, checked here so a suspended code never reaches a saved booking.
         const credit = seller
@@ -1067,6 +1070,8 @@ export class BranchBookingsService {
               status: awaitsApproval ? 'PENDING' : 'CONFIRMED',
               source: 'BRANCH',
               branchId,
+              sellingCityId: sellingCity ?? (await tx.trip.findUniqueOrThrow({ where: { id: leg.trip.id }, select: { ownerCityId: true } })).ownerCityId,
+              ...(drawer && { cashierSessionId: drawer.id }),
               ...(awaitsApproval && { marketerApproval: 'PENDING' as const }),
               ...(seller &&
                 !awaitsApproval && {
@@ -1159,6 +1164,10 @@ export class BranchBookingsService {
         if (created[0]) await recordMarketerBooking(tx, { ...credit, customerId: customer.id, bookingId: created[0].id });
         if (edit) await this.carryOver(tx, actor, edit, created.map((row) => row.id), carried, walletShares, quote.legs.map((leg) => leg.total - leg.housing));
         if (payments.length > 0) await this.takePayments(tx, actor, branchId!, created, payments);
+        // Another city's trip sold here: what this city owes the trip's city, once the money is in.
+        for (const row of created) await recordIntercityDue(tx, row.id);
+        // The bookings an edit replaced were cancelled and their money carried over: their dues are reversed.
+        if (edit) for (const id of edit.bookingIds) await recordIntercityDue(tx, id, 'تعديل الحجز');
         // A marketer's booking is confirmed to the customer, and invoiced, only once a cashier approves it.
         if (!awaitsApproval) await this.notifications.toBookingOwners(tx, 'BOOKING_CONFIRMED', created.map((booking) => booking.id));
         if (!edit && branchId) for (const booking of created) await this.notifications.toBranchStaffAboutBooking(tx, 'STAFF_NEW_BOOKING', branchId, booking.id, { exceptUserId: actor.userId });

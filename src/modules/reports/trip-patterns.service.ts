@@ -60,12 +60,15 @@ export class TripPatternsService {
     const origin = query.origin?.trim();
     const destination = query.destination?.trim();
     const bookingType = query.bookingType?.trim();
+    // The trips the chosen / reachable cities own (set by ReportsService.scopedTrips; undefined = every city).
+    const cityIds = query.tripCityIds;
     return (alias: string) => {
       const t = Prisma.raw(alias);
       const conditions = [
         Prisma.sql`${t}."departureTime" >= ${period.start}`,
         Prisma.sql`${t}."departureTime" < ${period.end}`,
         Prisma.sql`${t}."tripStatus" <> 'DRAFT'`,
+        ...(cityIds ? [cityIds.length ? Prisma.sql`${t}."ownerCityId" IN (${Prisma.join(cityIds)})` : Prisma.sql`FALSE`] : []),
         // The route filter picks a route the other reports list, so it matches exactly, as they do.
         ...(origin ? [Prisma.sql`${t}.origin = ${origin}`] : []),
         ...(destination ? [Prisma.sql`${t}.destination = ${destination}`] : []),
@@ -81,11 +84,15 @@ export class TripPatternsService {
     return query.source ? Prisma.sql`b.source::text = ${query.source}` : Prisma.sql`TRUE`;
   }
 
-  /** The routes and types that ran in the period, unfiltered, for the page's pickers. */
-  private async options(period: { start: Date; end: Date }) {
+  /**
+   * The routes and types that ran in the period for the page's pickers, unfiltered but for the cities the caller may see
+   * (the same ownerCityId scope as tripScope; undefined = every city).
+   */
+  private async options(period: { start: Date; end: Date }, cityIds?: string[] | null) {
+    const cities = cityIds ? (cityIds.length ? Prisma.sql`AND t."ownerCityId" IN (${Prisma.join(cityIds)})` : Prisma.sql`AND FALSE`) : Prisma.empty;
     const rows = await this.prisma.$queryRaw<{ origin: string; destination: string; bookingType: string }[]>`
       SELECT DISTINCT t.origin, t.destination, t."bookingType" FROM "Trip" t
-      WHERE t."departureTime" >= ${period.start} AND t."departureTime" < ${period.end} AND t."tripStatus" <> 'DRAFT'`;
+      WHERE t."departureTime" >= ${period.start} AND t."departureTime" < ${period.end} AND t."tripStatus" <> 'DRAFT' ${cities}`;
     const sorted = (values: string[]) => [...new Set(values)].sort((a, b) => a.localeCompare(b, 'ar'));
     const routes = new Map(rows.map((row) => [`${row.origin}|${row.destination}`, { key: `${row.origin}|${row.destination}`, origin: row.origin, destination: row.destination, label: routeLabel(row.origin, row.destination) }]));
     return {
@@ -115,7 +122,7 @@ export class TripPatternsService {
         FROM "Trip" t
         WHERE ${where} AND t."tripStatus" IN ('PUBLISHED', 'COMPLETED')
         GROUP BY 1, 2`,
-      this.options(period),
+      this.options(period, query.tripCityIds),
     ]);
 
     const weekdays = WEEKDAY_LABELS.map(emptySlot);
@@ -201,7 +208,7 @@ export class TripPatternsService {
         JOIN "Ticket" tk ON tk."bookingId" = b.id
         WHERE ${reverseWhere} AND r."executedAt" IS NOT NULL AND r."tripStatus" <> 'CANCELLED' AND b.status <> 'CANCELLED' AND ${bookingWhere}
         GROUP BY r.origin, r.destination`,
-      this.options(period),
+      this.options(period, query.tripCityIds),
     ]);
 
     const routes = new Map<string, Key & {

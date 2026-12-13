@@ -9,6 +9,7 @@ import { InvoiceLedgerService } from './invoice-ledger.service';
 import { PaymentLedgerService, refundMethodLabel } from './payment-ledger.service';
 import { WaitlistService } from './waitlist.service';
 import { hasOtherLeg, lockTripsWithLinked, releaseLinkedPlaces, releaseLinkedSeats, retakeReturnSeats, ridesBack, takeLinkedPlaces } from '../utils/linked-seats.util';
+import { recordIntercityDue } from '../utils/intercity.util';
 import { halalas, netBookingFigures, paymentFigures, splitOriginalRefund } from '../utils/payment.util';
 import { cancelledTicketsTake, ticketCancelFigures } from '../utils/ticket-cancel.util';
 import { BannerRewardsService } from './banner-rewards.service';
@@ -216,7 +217,7 @@ export class BookingCancellationService {
       data: { status: 'CANCELLED', cancelledAt: new Date(), cancelledById: options.reviewedById ?? null, cancelledByName: reviewer?.name ?? null, cancelReason: options.note ?? booking.cancelReason ?? null },
     });
 
-    return tx.booking.update({
+    const cancelled = await tx.booking.update({
       where: { id: booking.id },
       data: {
         status: 'CANCELLED',
@@ -228,6 +229,9 @@ export class BookingCancellationService {
         cancelCustomerNote: options.customerNote ?? null,
       },
     });
+    // What one city owes another for it follows the money it still holds (the booking row is already locked above).
+    await recordIntercityDue(tx, booking.id, 'إلغاء');
+    return cancelled;
   }
 
   /**
@@ -364,6 +368,7 @@ export class BookingCancellationService {
         extra: { amount: formatSar((split.external + split.cash) / 100), refundMethod: pendingRefunds.map((row) => refundMethodLabel(row.method)).join(' و') },
       });
     }
+    await recordIntercityDue(tx, booking.id, 'إلغاء تذكرة');
     return updated;
   }
 

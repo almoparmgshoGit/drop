@@ -1,3 +1,4 @@
+import { BadRequestException } from '@nestjs/common';
 import { FixedExpenseCycle, FixedPaymentSource, GeneralExpenseCategory, RemittanceMethod, RemittanceStatus } from '@prisma/client';
 import { Transform, Type } from 'class-transformer';
 import { ArrayMaxSize, ArrayMinSize, IsArray, IsBoolean, IsEnum, IsIn, IsInt, IsNumber, IsOptional, IsString, Length, Matches, Max, MaxLength, Min } from 'class-validator';
@@ -6,7 +7,16 @@ const trimmed = () => Transform(({ value }) => (typeof value === 'string' ? valu
 // A form with files sends every field as text.
 const multipartNumber = () => Transform(({ value }) => (typeof value === 'string' && value.trim() !== '' ? Number(value) : value));
 const multipartBoolean = () => Transform(({ value }) => (value === 'true' ? true : value === 'false' ? false : value));
-const multipartList = () => Transform(({ value }) => (typeof value === 'string' ? (value.startsWith('[') ? JSON.parse(value) : value.split(',').filter(Boolean)) : value));
+const multipartList = () =>
+  Transform(({ value }) => {
+    if (typeof value !== 'string') return value;
+    if (!value.startsWith('[')) return value.split(',').filter(Boolean);
+    try {
+      return JSON.parse(value);
+    } catch {
+      throw new BadRequestException('القائمة المرسلة غير صحيحة');
+    }
+  });
 const blankToUndefined = () => Transform(({ value }) => (value === '' || value === null ? undefined : value));
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 const MONTH = /^\d{4}-\d{2}$/;
@@ -17,6 +27,24 @@ export class MonthQuery {
   month?: string;
 }
 
+/** A city to narrow a financial report to (its branches); every city in reach when left out. */
+export class CityFilterQuery {
+  @IsOptional()
+  @blankToUndefined()
+  @IsString()
+  @Length(1, 64)
+  cityId?: string;
+}
+
+/** The monthly settlement, optionally narrowed to one city's branches. */
+export class SettlementMonthQuery extends MonthQuery {
+  @IsOptional()
+  @blankToUndefined()
+  @IsString()
+  @Length(1, 64)
+  cityId?: string;
+}
+
 /** A period of Riyadh days, both included. */
 export class FinancialIndicatorsQuery {
   @Matches(DATE, { message: 'التاريخ غير صحيح' })
@@ -24,6 +52,12 @@ export class FinancialIndicatorsQuery {
 
   @Matches(DATE, { message: 'التاريخ غير صحيح' })
   to: string;
+
+  @IsOptional()
+  @blankToUndefined()
+  @IsString()
+  @Length(1, 64)
+  cityId?: string;
 }
 
 /** One branch's statement for a period of Riyadh days, both included. */
@@ -54,10 +88,15 @@ export class BranchDetailQuery {
   id: string;
 }
 
-export class PerformanceQuery extends MonthQuery {
+export class PerformanceQuery extends SettlementMonthQuery {
   @IsOptional()
   @IsIn(['MONTH', 'QUARTER', 'YEAR'])
   period?: 'MONTH' | 'QUARTER' | 'YEAR';
+
+  /** One row per branch (default) or per city. */
+  @IsOptional()
+  @IsIn(['branch', 'city'])
+  groupBy?: 'branch' | 'city';
 }
 
 export class ApproveSettlementDto {
@@ -281,4 +320,48 @@ export class PaymentsQuery {
   @IsInt()
   @Min(1)
   page?: number;
+
+  @IsOptional()
+  @blankToUndefined()
+  @IsString()
+  @Length(1, 64)
+  cityId?: string;
+}
+
+/** The fixed expenses' schedule for a month, optionally narrowed to one city's branches. */
+export class FixedScheduleQuery extends SettlementMonthQuery {}
+
+/** سجل الكاشير والصناديق: a period of Riyadh days, narrowed to a branch, a city or one cashier. */
+export class CashActivityQuery {
+  @Matches(DATE, { message: 'التاريخ غير صحيح' })
+  from: string;
+
+  @Matches(DATE, { message: 'التاريخ غير صحيح' })
+  to: string;
+
+  @IsOptional()
+  @blankToUndefined()
+  @IsString()
+  @Length(1, 64)
+  branchId?: string;
+
+  @IsOptional()
+  @blankToUndefined()
+  @trimmed()
+  @IsString()
+  @Length(1, 80)
+  city?: string;
+
+  /** A city (by id): its branches. */
+  @IsOptional()
+  @blankToUndefined()
+  @IsString()
+  @Length(1, 64)
+  cityId?: string;
+
+  @IsOptional()
+  @blankToUndefined()
+  @IsString()
+  @Length(1, 64)
+  cashierId?: string;
 }

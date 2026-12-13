@@ -15,6 +15,8 @@ import { ZatcaService } from '../zatca/zatca.service';
 import { InvoicesQuery, TaxReportQuery } from './invoices.dto';
 import { compareSeats, seatLabel } from '../../common/utils/seat-label.util';
 import { ridesBack } from '../../common/utils/linked-seats.util';
+import { branchLimitOf, FINANCE_ALL_BRANCHES, ScopedActor, scopedBranchIds } from '../../common/utils/branch-scope.util';
+import { APP_COLUMN, columnOf, HQ_COLUMN, MARKETERS_COLUMN, SHARED_COLUMN, shareOut } from './trip-accounts.service';
 
 const PAGE_SIZE = 50;
 const sar = (value: number) => Math.round(value) / 100;
@@ -682,6 +684,167 @@ export class InvoicesService {
       { salesCount: 0, sales: 0, outputVat: 0, debits: 0, debitsVat: 0, credits: 0, creditsVat: 0, inputVat: 0 },
     );
     return { months: figures.map((row, index) => ({ month: months[index], ...toReport(row) })), totals: toReport(totals) };
+  }
+
+  /**
+   * «كشف الضريبة حسب الفرع والمدينة»: the same return as taxReport, split so each branch sees what it owes the authority.
+   * Sales, debit and credit notes go to the column of the booking behind them (its branch, the app, the marketers or the
+   * head office), the way the branch statements attribute sales. Trip purchases (trip account lines, bus rent, hotels) are
+   * shared by each column's share of the journey's sales, as trip costs are at closing; custody expenses go to the custody's
+   * branch. The columns add up to the company's return exactly. Without finance.all_branches: their own branch only.
+   */
+  async taxByBranch(actor: ScopedActor, query: TaxReportQuery) {
+    const months = query.quarter ? quarterMonths(query.quarter) : [query.month ?? riyadhMonth(new Date())];
+    const perMonth = await Promise.all(months.map((month) => this.monthTaxByColumn(month)));
+    const empty = (): TaxFigures => ({ salesCount: 0, sales: 0, outputVat: 0, debits: 0, debitsVat: 0, credits: 0, creditsVat: 0, inputVat: 0 });
+    const columns = new Map<string, TaxFigures>();
+    for (const month of perMonth) {
+      for (const [key, row] of month) {
+        const sum = columns.get(key) ?? empty();
+        (Object.keys(sum) as (keyof TaxFigures)[]).forEach((field) => { sum[field] += row[field]; });
+        columns.set(key, sum);
+      }
+    }
+
+    const branches = await this.prisma.branch.findMany({ select: { id: true, name: true, code: true, city: true, isActive: true }, orderBy: { name: 'asc' } });
+    // Every active branch is listed, even with nothing to report, so a missing branch is never mistaken for a forgotten one.
+    for (const branch of branches) if (branch.isActive && !columns.has(branch.id)) columns.set(branch.id, empty());
+
+    const limit = await branchLimitOf(this.prisma, actor, FINANCE_ALL_BRANCHES);
+    // One city (checked against the employee's cities): its branches' columns only.
+    const cityBranches = query.cityId ? await scopedBranchIds(this.prisma, actor, { cityId: query.cityId }, FINANCE_ALL_BRANCHES) : undefined;
+    const NOT_BRANCH = [APP_COLUMN, HQ_COLUMN, SHARED_COLUMN, MARKETERS_COLUMN];
+    const inReach = (key: string) =>
+      limit.all || (limit.branchIds.length ? limit.branchIds.includes(key) : limit.branchId ? key === limit.branchId : NOT_BRANCH.includes(key));
+    const visible = [...columns.keys()].filter((key) => inReach(key) && (!cityBranches || cityBranches.includes(key)));
+    const CHANNEL_NAMES: Record<string, string> = {
+      [APP_COLUMN]: 'التطبيق والموقع',
+      [MARKETERS_COLUMN]: 'المسوّقون',
+      [HQ_COLUMN]: 'الإدارة العامة',
+      [SHARED_COLUMN]: 'مشتريات رحلات لم يُبع منها شيء',
+    };
+    const rows = visible
+      .map((key) => {
+        const branch = branches.find((row) => row.id === key);
+        return {
+          key,
+          kind: branch ? ('BRANCH' as const) : ('CHANNEL' as const),
+          name: branch?.name ?? CHANNEL_NAMES[key] ?? 'فرع',
+          code: branch?.code ?? null,
+          city: branch?.city?.trim() || null,
+          ...toReport(columns.get(key)!),
+        };
+      })
+      .sort((a, b) => (a.kind === b.kind ? (a.city ?? '').localeCompare(b.city ?? '', 'ar') || a.name.localeCompare(b.name, 'ar') : a.kind === 'BRANCH' ? -1 : 1));
+
+    const sumOf = (keys: string[]) => keys.reduce<TaxFigures>((sum, key) => {
+      const row = columns.get(key)!;
+      (Object.keys(sum) as (keyof TaxFigures)[]).forEach((field) => { sum[field] += row[field]; });
+      return sum;
+    }, empty());
+    // A city is its branches together; channels with no branch (the app, the marketers…) have no city of their own.
+    const cityNames = [...new Set(rows.map((row) => row.city ?? ''))];
+    const cities = cityNames
+      .map((city) => {
+        const keys = rows.filter((row) => (row.city ?? '') === city).map((row) => row.key);
+        return { city: city || null, branches: rows.filter((row) => (row.city ?? '') === city && row.kind === 'BRANCH').map((row) => row.name), ...toReport(sumOf(keys)) };
+      })
+      .sort((a, b) => (a.city === null ? 1 : b.city === null ? -1 : a.city.localeCompare(b.city, 'ar')));
+
+    return { months, period: query.quarter ?? months[0], scope: limit.all && !query.cityId ? 'ALL' : query.cityId || limit.branchIds.length > 1 ? 'CITY' : 'BRANCH', branches: rows, cities, totals: toReport(sumOf(visible)) };
+  }
+
+  /** One month of the return, by column (branch id, or one of the channels of trip-accounts' columnOf). */
+  private async monthTaxByColumn(month: string): Promise<Map<string, TaxFigures>> {
+    const issued = riyadhMonthRange(month);
+    const [year, monthNumber] = month.split('-').map(Number);
+    const days = { gte: new Date(Date.UTC(year, monthNumber - 1, 1)), lt: new Date(Date.UTC(year, monthNumber, 1)) };
+    const OWNER = { select: { source: true, branchId: true, marketerId: true } } as const;
+
+    const [invoices, debits, credits, entries, custodyExpenses, trips, rate] = await Promise.all([
+      this.prisma.invoice.findMany({ where: { issuedAt: issued }, select: { total: true, vat: true, booking: OWNER } }),
+      this.prisma.debitNote.findMany({ where: { issuedAt: issued }, select: { total: true, vat: true, booking: OWNER } }),
+      this.prisma.creditNote.findMany({ where: { issuedAt: issued }, select: { total: true, vat: true, booking: OWNER } }),
+      this.prisma.tripAccountEntry.groupBy({ by: ['tripId'], where: { hasTaxInvoice: true, voidedAt: null, spentOn: days }, _sum: { vat: true } }),
+      this.prisma.custodyExpense.findMany({ where: { hasTaxInvoice: true, voidedAt: null, spentOn: days, custody: { status: 'SETTLED' } }, select: { vat: true, custody: { select: { branchId: true } } } }),
+      // The same trips, with the same conditions, as monthTax.
+      this.prisma.trip.findMany({
+        where: {
+          departureTime: issued,
+          tripStatus: { in: ['PUBLISHED', 'COMPLETED'] },
+          OR: [{ busCost: { rentHasTaxInvoice: true } }, { hotelBookings: { some: { status: 'CONFIRMED', hasTaxInvoice: true } } }],
+        },
+        select: {
+          id: true,
+          busRentalPrice: true,
+          busCost: { select: { rentHasTaxInvoice: true } },
+          hotelBookings: {
+            where: { status: 'CONFIRMED', hasTaxInvoice: true },
+            select: { nightlyRate: true, privateNightlyRate: true, earlyCheckIn: true, earlyCheckInRate: true, rateUnit: true, extraCost: true, checkIn: true, checkOut: true, rooms: { select: { type: true, _count: { select: { occupants: true } } } } },
+          },
+        },
+      }),
+      this.ledger.vatRate(this.prisma),
+    ]);
+
+    const result = new Map<string, TaxFigures>();
+    const add = (key: string, field: keyof TaxFigures, value: number) => {
+      const row = result.get(key) ?? { salesCount: 0, sales: 0, outputVat: 0, debits: 0, debitsVat: 0, credits: 0, creditsVat: 0, inputVat: 0 };
+      row[field] += value;
+      result.set(key, row);
+    };
+    for (const row of invoices) {
+      const key = columnOf(row.booking);
+      add(key, 'salesCount', 1);
+      add(key, 'sales', halalas(row.total));
+      add(key, 'outputVat', halalas(row.vat));
+    }
+    for (const row of debits) {
+      add(columnOf(row.booking), 'debits', halalas(row.total));
+      add(columnOf(row.booking), 'debitsVat', halalas(row.vat));
+    }
+    for (const row of credits) {
+      add(columnOf(row.booking), 'credits', halalas(row.total));
+      add(columnOf(row.booking), 'creditsVat', halalas(row.vat));
+    }
+    // A settled custody always belongs to a branch: the one that issued it.
+    for (const row of custodyExpenses) add(row.custody.branchId, 'inputVat', halalas(row.vat));
+
+    // Purchases of a trip: its account lines plus the bus rent and hotels with a tax invoice, as monthTax counts them.
+    const tripVat = new Map<string, number>();
+    for (const row of entries) tripVat.set(row.tripId, (tripVat.get(row.tripId) ?? 0) + halalas(row._sum.vat ?? 0));
+    for (const trip of trips) {
+      const rent = trip.busCost?.rentHasTaxInvoice ? halalas(trip.busRentalPrice ?? 0) : 0;
+      const hotels = trip.hotelBookings.reduce((total, booking) => total + hotelBookingCost(booking), 0);
+      tripVat.set(trip.id, (tripVat.get(trip.id) ?? 0) + vatInside(rent, rate) + vatInside(hotels, rate));
+    }
+    const withVat = [...tripVat.entries()].filter(([, vat]) => vat !== 0);
+    if (withVat.length) {
+      // Shared by the journey's sales (outbound and return together), the way trip costs reach the branches at closing.
+      const legs = await this.prisma.trip.findMany({
+        where: { id: { in: withVat.map(([id]) => id) } },
+        select: { id: true, reverseOfTripId: true, reverseTrip: { select: { id: true } } },
+      });
+      const journeyOf = new Map(legs.map((leg) => [leg.id, [leg.id, leg.reverseOfTripId, leg.reverseTrip?.id].filter(Boolean) as string[]]));
+      const allLegs = [...new Set([...journeyOf.values()].flat())];
+      const sold = await this.prisma.booking.groupBy({
+        by: ['tripId', 'source', 'branchId', 'marketerId'],
+        where: { tripId: { in: allLegs }, status: { not: 'CANCELLED' } },
+        _sum: { totalPrice: true },
+      });
+      for (const [tripId, vat] of withVat) {
+        const journey = journeyOf.get(tripId) ?? [tripId];
+        const weights = new Map<string, number>();
+        for (const row of sold) {
+          if (!journey.includes(row.tripId)) continue;
+          const amount = halalas(row._sum.totalPrice ?? 0);
+          if (amount > 0) weights.set(columnOf(row), (weights.get(columnOf(row)) ?? 0) + amount);
+        }
+        if (weights.size === 0) weights.set(SHARED_COLUMN, 1);
+        for (const [key, part] of shareOut(vat, weights)) add(key, 'inputVat', part);
+      }
+    }
+    return result;
   }
 
   private async monthTax(month: string): Promise<TaxFigures> {

@@ -57,6 +57,8 @@ class SupervisorsService {
         canSupervise: true,
         canDrive: true,
         rank: { select: { name: true, permissions: true, canSupervise: true, canDrive: true, job: { select: { tripRole: true, permissions: true } } } },
+        // Additional ranks count like the primary one for supervising and driving.
+        extraRanks: { select: { rank: { select: { name: true, permissions: true, canSupervise: true, canDrive: true, job: { select: { tripRole: true, permissions: true } } } } } },
         refreshTokens: { orderBy: { createdAt: 'desc' }, take: 1, select: { createdAt: true } },
         tripSupervisors: {
           where: { trip: { ...LIVE_TRIP, arrivalTime: { gte: now } } },
@@ -65,18 +67,22 @@ class SupervisorsService {
         },
       },
     });
-    return people.map(({ refreshTokens, tripSupervisors, passwordHash, rank, canSupervise, canDrive, ...person }) => ({
-      ...person,
-      rankName: rank?.name ?? null,
-      // Marked from their account rather than by their rank's job; such a person can be taken off the list again.
-      addedAsSupervisor: canSupervise && rank?.job.tripRole !== 'SUPERVISOR',
-      alsoDrives: canDrive || !!rank?.canDrive || rank?.job.tripRole === 'DRIVER',
-      hasPassword: !!passwordHash,
-      // A rank without this cannot open trips in the app, so a trip given to them would go unseen.
-      canWorkTrips: canSupervise || !!rank?.canSupervise || !!rank?.permissions.includes('crew.trips') || !!rank?.job.permissions.includes('crew.trips'),
-      lastLoginAt: refreshTokens[0]?.createdAt ?? null,
-      trips: tripSupervisors.map((row) => row.trip),
-    }));
+    return people.map(({ refreshTokens, tripSupervisors, passwordHash, rank, extraRanks, canSupervise, canDrive, ...person }) => {
+      const ranks = [rank, ...extraRanks.map((held) => held.rank)].filter((held): held is NonNullable<typeof rank> => !!held);
+      return {
+        ...person,
+        rankName: rank?.name ?? null,
+        // Marked from their account rather than by a rank's job; such a person can be taken off the list again.
+        addedAsSupervisor: canSupervise && !ranks.some((held) => held.job.tripRole === 'SUPERVISOR'),
+        alsoDrives: canDrive || ranks.some((held) => held.canDrive || held.job.tripRole === 'DRIVER'),
+        hasPassword: !!passwordHash,
+        // A rank without this cannot open trips in the app, so a trip given to them would go unseen.
+        canWorkTrips:
+          canSupervise || ranks.some((held) => held.canSupervise || held.permissions.includes('team:crew.trips') || held.job.permissions.includes('team:crew.trips')),
+        lastLoginAt: refreshTokens[0]?.createdAt ?? null,
+        trips: tripSupervisors.map((row) => row.trip),
+      };
+    });
   }
 
   /**

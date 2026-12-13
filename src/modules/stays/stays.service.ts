@@ -18,7 +18,7 @@ import { RoomCardsService } from '../room-cards/room-cards.module';
 import { InvoiceLedgerService } from '../../common/services/invoice-ledger.service';
 import { WhatsAppError, WhatsAppService } from '../../common/services/whatsapp.service';
 import { amountInWords, zatcaQr } from '../../common/utils/invoice.util';
-import { branchLimitOf, ScopedActor } from '../../common/utils/branch-scope.util';
+import { branchLimitOf, ScopedActor, scopedBranchIds } from '../../common/utils/branch-scope.util';
 import { BranchBookingsService } from '../branches/branch-bookings.service';
 import { CashActor, CashService } from '../cash/cash.service';
 import { MAX_STAY_NIGHTS } from './stays.dto';
@@ -546,7 +546,9 @@ export class StaysService {
   private async stayReach(actor?: ScopedActor | null): Promise<Prisma.StayBookingWhereInput> {
     const limit = await branchLimitOf(this.prisma, actor, 'bookings.all_branches');
     if (limit.all) return {};
-    return { OR: [{ branchId: limit.branchId }, { branchId: null, marketerId: { not: null } }] };
+    // Every branch of the employee's cities with bookings.all_branches, otherwise their own.
+    const branches: Prisma.StayBookingWhereInput = limit.branchIds.length ? { branchId: { in: limit.branchIds } } : { branchId: limit.branchId };
+    return { OR: [branches, { branchId: null, marketerId: { not: null } }] };
   }
 
   /** One stay, refused when it lies outside the employee's reach (a missing stay stays not found). */
@@ -580,9 +582,11 @@ export class StaysService {
     const reach = await this.stayReach(actor);
     if (Object.keys(reach).length) {
       const own = await branchLimitOf(this.prisma, actor, 'bookings.all_branches');
-      if (query.branchId && !own.all && query.branchId !== own.branchId) throw new ForbiddenException('هذا الفرع خارج نطاق صلاحيتك');
+      if (query.branchId && !own.all && query.branchId !== own.branchId && !own.branchIds.includes(query.branchId)) throw new ForbiddenException('هذا الفرع خارج نطاق صلاحيتك');
       where.push(reach);
     }
+    // One city (checked against the employee's cities): the stays its branches sold.
+    if (query.cityId) where.push({ branchId: { in: (await scopedBranchIds(this.prisma, actor, { cityId: query.cityId }, 'bookings.all_branches')) ?? [] } });
     if (query.status === 'COMPLETED') where.push({ status: 'CONFIRMED', checkOut: { lte: today } });
     else if (query.status === 'CONFIRMED') where.push({ status: 'CONFIRMED', checkOut: { gt: today } });
     else if (query.status) where.push({ status: query.status });

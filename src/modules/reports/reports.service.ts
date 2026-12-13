@@ -8,7 +8,8 @@ import { includedBedValue } from '../../common/utils/housing-price.util';
 import { halalas, netBookingFigures, paymentFigures } from '../../common/utils/payment.util';
 import { addDays, riyadhDate, riyadhDayRange } from '../../common/utils/time.util';
 import { tripRatingSummaries } from '../../common/utils/trip-ratings.util';
-import { FINANCE_ALL_BRANCHES, ScopedActor, branchLimitOf } from '../../common/utils/branch-scope.util';
+import { FINANCE_ALL_BRANCHES, ScopedActor, branchLimitOf, scopedBranchIds } from '../../common/utils/branch-scope.util';
+import { loadCityAccess, scopedCityIds } from '../../common/utils/city-scope.util';
 import { POINT_AREA_SELECT, bookingRoute } from '../../common/utils/booking-route.util';
 import { AppEventDto, DateBasis, ReportRangeQuery, ReportRecordsQuery } from './reports.dto';
 
@@ -277,7 +278,11 @@ export class ReportsService {
 
   /** The trips the route filter keeps. */
   private tripScope(query: ReportRangeQuery): Prisma.TripWhereInput {
-    return { ...(query.origin && { origin: query.origin }), ...(query.destination && { destination: query.destination }) };
+    return {
+      ...(query.origin && { origin: query.origin }),
+      ...(query.destination && { destination: query.destination }),
+      ...(query.tripCityIds && { ownerCityId: { in: query.tripCityIds } }),
+    };
   }
 
   /** The bookings the branch, source and route filters keep, whatever their date. */
@@ -295,6 +300,13 @@ export class ReportsService {
    * app's and online bookings), otherwise the branch the filter names, if any.
    */
   private branchWhere(query: ReportRangeQuery): Prisma.BookingWhereInput {
+    if (query.limitBranchIds !== undefined) {
+      if (query.limitBranchIds === null) return { branchId: null };
+      const branches: Prisma.BookingWhereInput = { branchId: { in: query.limitBranchIds } };
+      // A city's app and online sales have no branch: they count for the city that sold them.
+      if (!query.limitCityIds?.length) return branches;
+      return { AND: [{ OR: [branches, { branchId: null, sellingCityId: { in: query.limitCityIds } }] }] };
+    }
     if (query.limitBranchId !== undefined) return { branchId: query.limitBranchId };
     return query.branchId ? { branchId: query.branchId } : {};
   }
@@ -304,10 +316,28 @@ export class ReportsService {
    * otherwise their own branch only, refusing another branch named in the filter.
    */
   async scoped<Q extends ReportRangeQuery>(query: Q, actor?: ScopedActor | null): Promise<Q> {
-    const limit = await branchLimitOf(this.prisma, actor, FINANCE_ALL_BRANCHES);
-    if (limit.all) return query;
-    if (query.branchId && query.branchId !== limit.branchId) throw new ForbiddenException('هذا الفرع خارج نطاق صلاحيتك');
-    return { ...query, branchId: undefined, limitBranchId: limit.branchId };
+    const [limit, ids] = await Promise.all([
+      branchLimitOf(this.prisma, actor, FINANCE_ALL_BRANCHES),
+      scopedBranchIds(this.prisma, actor, { branchId: query.branchId, cityId: query.cityId }, FINANCE_ALL_BRANCHES),
+    ]);
+    if (ids === undefined) return { ...query, cityId: undefined };
+    // A city's app sales go with it when the report covers whole cities (the one named, or the employee's cities).
+    const citywide = !limit.all && (actor?.permissions ?? []).some((key) => key === FINANCE_ALL_BRANCHES || key === 'owner.confirm');
+    const limitCityIds = query.branchId ? [] : query.cityId ? [query.cityId] : citywide && !limit.all ? limit.cityIds : [];
+    return { ...query, branchId: undefined, cityId: undefined, limitBranchIds: ids, limitCityIds };
+  }
+
+  /** Holds a trip report to the trips owned by the city asked for, or by the employee's cities. */
+  async scopedTrips<Q extends ReportRangeQuery>(query: Q, actor?: ScopedActor | null): Promise<Q> {
+    if (!actor) return query;
+    const access =
+      actor.cityIds === null
+        ? { all: true as const }
+        : Array.isArray(actor.cityIds)
+          ? { all: false as const, cityIds: actor.cityIds, branchIds: actor.cityBranchIds ?? [] }
+          : await loadCityAccess(this.prisma, actor.userId, actor.allPermissions ?? actor.permissions);
+    const tripCityIds = scopedCityIds(access, query.cityId);
+    return { ...query, cityId: undefined, ...(tripCityIds && { tripCityIds }) };
   }
 
   /** The bookings of a period by the chosen date, inside the filters. */
@@ -387,15 +417,22 @@ export class ReportsService {
     const limit = await branchLimitOf(this.prisma, actor, FINANCE_ALL_BRANCHES);
     const [branches, routes, rate] = await Promise.all([
       this.prisma.branch.findMany({
-        where: limit.all ? undefined : { id: limit.branchId ?? '-' },
+        where: limit.all ? undefined : { id: { in: limit.branchIds.length ? limit.branchIds : [limit.branchId ?? '-'] } },
         orderBy: { name: 'asc' },
         select: { id: true, name: true, isActive: true },
       }),
       this.prisma.trip.groupBy({ by: ['origin', 'destination'], where: { tripStatus: { not: 'DRAFT' } }, _count: true }),
       this.vatRate(),
     ]);
+    // The cities the city filter offers: every city, or the employee's own.
+    const cities = await this.prisma.city.findMany({
+      where: limit.all ? undefined : { id: { in: limit.cityIds } },
+      orderBy: { name: 'asc' },
+      select: { id: true, name: true, code: true, kind: true },
+    });
     return {
       branches,
+      cities,
       routes: routes
         .sort((a, b) => b._count - a._count)
         .map((row) => ({ key: `${row.origin}|${row.destination}`, origin: row.origin, destination: row.destination, label: routeLabel(row.origin, row.destination) })),
@@ -1010,9 +1047,10 @@ export class ReportsService {
     else if (status === 'cancelled') and.push({ status: 'CANCELLED' });
     else if (status && status !== 'all' && (Object.values(BookingStatus) as string[]).includes(status)) and.push({ status: status as BookingStatus });
     // A channel names a branch too: one outside the employee's own branch is refused like the branch filter.
-    if (query.limitBranchId !== undefined && query.channel && query.channel !== 'APP') {
+    if (query.limitBranchIds !== undefined && query.channel && query.channel !== 'APP') {
       const named = query.channel === UNKNOWN_KEY ? null : query.channel;
-      if (named !== query.limitBranchId) throw new ForbiddenException('هذا الفرع خارج نطاق صلاحيتك');
+      const allowed = query.limitBranchIds === null ? named === null : !!named && query.limitBranchIds.includes(named);
+      if (!allowed) throw new ForbiddenException('هذا الفرع خارج نطاق صلاحيتك');
     }
     if (query.channel) and.push(query.channel === 'APP' ? { source: 'APP' } : { source: 'BRANCH', branchId: query.channel === UNKNOWN_KEY ? null : query.channel });
     const field = (value: string | undefined, column: 'city' | 'nationality') =>

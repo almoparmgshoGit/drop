@@ -2,6 +2,7 @@ import { assertTripAccountOpen } from '../../common/utils/trip-account-lock.util
 import {
   BadRequestException,
   ConflictException,
+  ForbiddenException,
   HttpException,
   Injectable,
   NotFoundException,
@@ -43,6 +44,8 @@ import { CreateTripDto, OpenReverseTripDto, TripBusAssignmentDto, UpdateTripDto 
 import { assertTripFitsPackage } from '../../common/utils/package-window.util';
 import { PACKAGE_PRICE_SELECT, PackagePrices, departuresWith, packagePriceTiers, soldAs } from '../../common/utils/package-price.util';
 import { cityTripWhere, servedCity } from '../../common/utils/branch-city.util';
+import { loadCityAccess, scopedCityIds } from '../../common/utils/city-scope.util';
+import { recordIntercityDue } from '../../common/utils/intercity.util';
 import { PublicService, SERVICE_SELECT, withHotelServices } from '../../common/utils/services.util';
 import { assignTripCode, codePeriodOf, draftPlaceholderCode, lockPeriods, journeyCodeOf, renumberPeriods, reverseCodeOf, syncTripCode } from '../../common/utils/trip-code.util';
 import { approvedLeaveWhere, crewClashResources, scheduleOverlapWhere } from '../../common/utils/schedule-conflict.util';
@@ -108,6 +111,7 @@ export const PUBLIC_TRIP_INCLUDE = {
 const STAFF_USER_SELECT = { select: { id: true, name: true, phone: true, role: true } };
 
 const ADMIN_TRIP_INCLUDE = {
+  ownerCity: { select: { id: true, name: true, code: true } },
   boardingPoints: true,
   departureAreas: { orderBy: { sortOrder: 'asc' } },
   destinationStops: { orderBy: { sortOrder: 'asc' } },
@@ -479,6 +483,34 @@ export interface CrewActor {
   name?: string | null;
 }
 
+/**
+ * The city a trip belongs to (Trip.ownerCityId). An employee with every city may choose it; anyone else gets their own
+ * branch's city and may not move a trip to another. undefined: leave it as it is (an edit with no change, or the default).
+ */
+async function ownerCityFor(tx: Prisma.TransactionClient, actor: CrewActor | undefined, requested: string | undefined, current?: string): Promise<string | undefined> {
+  const permissions = (actor as { permissions?: string[] } | undefined)?.permissions;
+  const access = await loadCityAccess(tx, actor?.userId, permissions);
+  if (access.all) {
+    if (requested && requested !== current) {
+      if (!(await tx.city.findUnique({ where: { id: requested }, select: { id: true } }))) throw new BadRequestException('مدينة الرحلة غير موجودة');
+      return requested;
+    }
+    if (current || !actor?.userId) return undefined;
+    // The owner's own trip with no city chosen: the city of their branch, or the default one.
+    const own = await tx.user.findUnique({ where: { id: actor.userId }, select: { branch: { select: { cityId: true } } } });
+    return own?.branch?.cityId ?? undefined;
+  }
+  if (current) {
+    if (requested && requested !== current) throw new ForbiddenException('تغيير مدينة الرحلة لمن يملك صلاحية كل المدن فقط');
+    return undefined;
+  }
+  const own = await tx.user.findUnique({ where: { id: actor!.userId }, select: { branch: { select: { cityId: true } } } });
+  const forced = own?.branch?.cityId ?? access.cityIds[0];
+  if (!forced) throw new ForbiddenException('حسابك غير مرتبط بمدينة، فلا يمكنه إنشاء رحلة');
+  if (requested && requested !== forced) throw new ForbiddenException('اختيار مدينة الرحلة لمن يملك صلاحية كل المدن فقط');
+  return forced;
+}
+
 /** A clock time (HH:mm) moved to keep its distance, within half a day either way, from one departure to another. */
 export function shiftClock(time: string, from: Date, to: Date) {
   const match = /^(\d{1,2}):(\d{2})$/.exec(time.trim());
@@ -712,6 +744,8 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
       data: {
         ...reverseCodeOf(trip),
         ...details,
+        // The way back belongs to the city of the way there.
+        ownerCityId: trip.ownerCityId,
         title: 'رحلة عكسية',
         tripStatus: 'DRAFT',
         direction: 'ONE_WAY',
@@ -1205,6 +1239,8 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
 
     const draft = await tx.trip.create({
       data: {
+        // A copy, a series' next trip or another bus of the trip stays with the same city.
+        ownerCityId: source.ownerCityId,
         ...(options.convoy
           ? { tripCode: options.convoy.code, codePeriod: null, codeNumber: null, convoyLeadId: options.convoy.leadId, convoyOrder: options.convoy.order }
           : await assignTripCode(tx, departure)),
@@ -1604,9 +1640,11 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
    * and currentMonth at the 1st of this month. Without either, every trip, newest first, as reports and pickers need.
    * Each row carries its expected revenue from the shared metrics, so the table and the cards above it read one figure.
    */
-  async getAllAdminTrips(actor: RentActor, query: { from?: string; to?: string; scope?: 'active' | 'ended'; hidden?: 'only' } = {}) {
+  async getAllAdminTrips(actor: RentActor, query: { from?: string; to?: string; scope?: 'active' | 'ended'; hidden?: 'only'; cityId?: string } = {}) {
     // An employee of a city's branch works with that city's trips.
     const city = actor.userId ? await servedCity(this.prisma, { userId: actor.userId, permissions: actor.permissions }) : null;
+    // An employee held to some cities manages only the trips those cities own; a named city narrows the list.
+    const owners = scopedCityIds(await loadCityAccess(this.prisma, actor.userId, actor.permissions), query.cityId);
     const departureTime = this.listWindow(query);
     // A trip is over once its arrival has passed: it leaves the pickers and is found in the reports instead.
     const now = new Date();
@@ -1622,7 +1660,7 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
           ? { OR: [{ departureTime }, { AND: [{ departureTime: { lt: now } }, kept] }] }
           : { departureTime };
     const where: Prisma.TripWhereInput = {
-      AND: [city ? cityTripWhere(city) : {}, window ?? {}],
+      AND: [city ? cityTripWhere(city) : {}, window ?? {}, owners ? { ownerCityId: { in: owners } } : {}],
       ...(query.scope === 'active' && { arrivalTime: { gt: now } }),
       ...(query.scope === 'ended' && { arrivalTime: { lte: now } }),
     };
@@ -2104,11 +2142,13 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
         ...pickedServices.map((serviceId) => ({ serviceId })),
         ...(await busServiceRows(tx, dto.busId)).filter((row) => !pickedServices.includes(row.serviceId)),
       ];
+      const ownerCityId = await ownerCityFor(tx, actor, dto.ownerCityId);
 
       const trip = await tx.trip.create({
         data: {
           id,
           seriesId,
+          ...(ownerCityId && { ownerCityId }),
           // The number is the system's, by departure date within the month (renumbered below). A draft may wait for its number.
           ...((dto.tripStatus || 'DRAFT') === 'DRAFT' && dto.assignCode === false
             ? { tripCode: draftPlaceholderCode(), codePeriod: null, codeNumber: null }
@@ -2765,6 +2805,15 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
         housingPricePeriod: dto.housingPricePeriod ?? existing.housingPricePeriod,
       });
 
+      // Only an employee with every city may move a trip to another city; its way back moves with it, and what its
+      // bookings owe between cities follows (recordIntercityDue writes the difference).
+      const ownerCityId = await ownerCityFor(tx, actor, dto.ownerCityId, existing.ownerCityId);
+      if (ownerCityId) {
+        const moved = [id, ...(existing.reverseTrip ? [existing.reverseTrip.id] : [])];
+        await tx.trip.updateMany({ where: { id: { in: moved } }, data: { ownerCityId } });
+        const sold = await tx.booking.findMany({ where: { tripId: { in: moved } }, select: { id: true } });
+        for (const booking of sold) await recordIntercityDue(tx, booking.id, 'تغيير مدينة الرحلة');
+      }
 
       await tx.trip.update({
         where: { id },
@@ -3291,6 +3340,7 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
       const reverse = await tx.trip.create({
         data: {
           ...(trip.convoyLeadId ? await this.convoyReverseCode(tx, trip) : reverseCodeOf(trip)),
+          ownerCityId: trip.ownerCityId,
           title: 'رحلة عكسية',
           origin: trip.destination,
           destination: trip.origin,

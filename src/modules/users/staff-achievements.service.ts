@@ -5,12 +5,13 @@ import { PrismaService } from '../../common/services/prisma.service';
 import { riyadhDayRange } from '../../common/utils/time.util';
 import { halalas } from '../../common/utils/payment.util';
 import { legOwed } from '../../common/utils/journey-money.util';
-import { branchLimitOf, ScopedActor } from '../../common/utils/branch-scope.util';
+import { branchLimitOf, ScopedActor, scopedBranchIds } from '../../common/utils/branch-scope.util';
 
 /** Who sees every branch's staff figures; anyone else their own branch's (the head office's for an employee with no branch). */
 const ACHIEVEMENTS_ALL_BRANCHES = ['hr.all_branches', 'branches.all'];
 
-export type AchievementRange = { from?: string; to?: string };
+/** cityId: one city's staff only (checked against the employee's cities). */
+export type AchievementRange = { from?: string; to?: string; cityId?: string };
 
 /** What one employee got done in a period. An order is a booking group: a round trip or a package is one order however many legs it has. */
 export type AchievementFigures = {
@@ -124,11 +125,12 @@ export class StaffAchievementsService {
 
   /** Every employee beside what they got done, the most productive first. */
   async leaderboard(range: AchievementRange, search?: string, actor?: ScopedActor) {
-    const reach = await branchLimitOf(this.prisma, actor, ACHIEVEMENTS_ALL_BRANCHES);
+    // The staff of the branches in reach (every branch of the employee's cities with the «all branches» permission), or one city's.
+    const ids = await scopedBranchIds(this.prisma, actor, { cityId: range.cityId }, ACHIEVEMENTS_ALL_BRANCHES);
     const staff = await this.prisma.user.findMany({
       where: {
         role: { not: 'PASSENGER' },
-        ...(reach.all ? {} : { branchId: reach.branchId }),
+        ...(ids === undefined ? {} : { branchId: ids === null ? null : { in: ids } }),
         ...(search ? { OR: [{ name: { contains: search, mode: 'insensitive' as const } }, { phone: { contains: search } }] } : {}),
       },
       select: { id: true, name: true, phone: true, blockedAt: true, branch: { select: { name: true } }, rank: { select: { name: true, job: { select: { name: true } } } } },
@@ -156,7 +158,11 @@ export class StaffAchievementsService {
   async forEmployee(userId: string, range: AchievementRange & { skip?: number; limit?: number }, actor?: ScopedActor) {
     const reach = await branchLimitOf(this.prisma, actor, ACHIEVEMENTS_ALL_BRANCHES);
     const user = await this.prisma.user.findFirst({
-      where: { id: userId, role: { not: 'PASSENGER' }, ...(reach.all ? {} : { branchId: reach.branchId }) },
+      where: {
+        id: userId,
+        role: { not: 'PASSENGER' },
+        ...(reach.all ? {} : { branchId: reach.branchIds.length ? { in: reach.branchIds } : reach.branchId }),
+      },
       select: { id: true, name: true, phone: true, branch: { select: { name: true } }, rank: { select: { name: true, job: { select: { name: true } } } } },
     });
     if (!user) throw new NotFoundException('الموظف غير موجود أو خارج فرعك');

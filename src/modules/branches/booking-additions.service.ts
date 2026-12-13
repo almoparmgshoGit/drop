@@ -18,6 +18,7 @@ import { vatInside } from '../../common/utils/invoice.util';
 import { lockTripsWithLinked, ridesBack, takeLinkedPlaces, takeLinkedSeats, takeTripCapacity } from '../../common/utils/linked-seats.util';
 import { assertIdsFreeOnTrips } from '../../common/utils/passenger-ids.util';
 import { halalas, PAID_PAYMENT_STATUSES } from '../../common/utils/payment.util';
+import { recordIntercityDue } from '../../common/utils/intercity.util';
 import { normalizeSaudiPhone } from '../../common/utils/phone.util';
 import { assertCategoryMatchesGenders } from '../../common/utils/singles-seats.util';
 import { signTicketToken } from '../../common/utils/ticket-token.util';
@@ -164,7 +165,9 @@ export class BookingAdditionsService {
 
     const created = await this.prisma.$transaction(async (tx) => {
       // Branch first, then trips, then bookings: the order every drawer and seat write keeps, so none of them can deadlock.
-      if (takesCash) await this.cash.openDrawer(tx, branchId!, actor);
+      const drawer = takesCash ? await this.cash.openDrawer(tx, branchId!, actor) : null;
+      // The city that sold the new bookings: the branch's; with no branch, the trip's own city.
+      const sellingCity = branchId ? (await tx.branch.findUnique({ where: { id: branchId }, select: { cityId: true } }))?.cityId ?? null : null;
       await lockTripsWithLinked(tx, draft.legs.map((leg) => leg.tripId));
       for (const leg of draft.legs) await this.events.lock(tx, leg.id);
 
@@ -302,6 +305,8 @@ export class BookingAdditionsService {
               status: 'CONFIRMED',
               source: 'BRANCH',
               branchId,
+              sellingCityId: sellingCity ?? leg.trip.ownerCityId,
+              ...(drawer && { cashierSessionId: drawer.id }),
               category,
               kind: leg.kind,
               leg: leg.leg,
@@ -383,6 +388,8 @@ export class BookingAdditionsService {
         }
       }
 
+      // What a city owes another for its trip, after the money added here (deltas on the old bookings, new rows on the new).
+      for (const row of [...touched, ...fresh]) await recordIntercityDue(tx, row.id, 'إضافة مسافرين');
       await this.notifications.toBookingOwners(tx, 'BOOKING_CONFIRMED', fresh.map((row) => row.id));
       if (branchId) for (const row of fresh) await this.notifications.toBranchStaffAboutBooking(tx, 'STAFF_NEW_BOOKING', branchId, row.id, { exceptUserId: actor.userId });
       // Last, so a failure earlier does not burn an invoice number.

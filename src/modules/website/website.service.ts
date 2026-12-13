@@ -69,7 +69,7 @@ export class WebsiteService {
     if (!token) return null;
     try {
       const payload = await this.jwt.verifyAsync(token, { algorithms: ['HS256'] });
-      const user = await this.jwtStrategy.validate(payload);
+      const user = await this.jwtStrategy.userFor(payload);
       return user.userId;
     } catch {
       return null;

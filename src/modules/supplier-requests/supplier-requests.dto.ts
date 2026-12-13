@@ -107,6 +107,8 @@ export class RequestsQuery {
   @IsOptional() @Matches(DAY) from?: string;
   @IsOptional() @Matches(DAY) to?: string;
   @IsOptional() @trimmed() @IsString() @MaxLength(80) q?: string;
+  /** One city's branches only (checked against the employee's cities). */
+  @IsOptional() @IsString() @MaxLength(64) cityId?: string;
 }
 
 export class NextRequestCodeQuery {

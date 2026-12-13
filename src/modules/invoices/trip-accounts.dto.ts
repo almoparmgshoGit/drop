@@ -46,6 +46,20 @@ export class TripAccountsQuery {
   @IsString()
   @MaxLength(40)
   q?: string;
+
+  /** The trips one city owns (checked against the employee's cities). */
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  cityId?: string;
+}
+
+/** The trips list's profit column, for one city's trips. */
+export class CurrentProfitsQuery {
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  cityId?: string;
 }
 
 export class CreateEntryDto {

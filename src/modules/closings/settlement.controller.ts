@@ -6,6 +6,7 @@ import { RequirePermission } from '../../common/decorators/auth.decorators';
 import { CashService, MAX_INVOICE_BYTES, MAX_INVOICES, UploadedInvoice } from '../cash/cash.service';
 import { BranchStatementDetailsService } from './branch-statement-details.service';
 import { BranchStatementService } from './branch-statement.service';
+import { CashActivityService } from './cash-activity.service';
 import { FinancialIndicatorsService } from './financial-indicators.service';
 import { FixedExpensesService } from './fixed-expenses.service';
 import { RemittancesService } from './remittances.service';
@@ -14,9 +15,12 @@ import {
   BranchDetailQuery,
   BranchDrawerQuery,
   BranchStatementQuery,
+  CashActivityQuery,
+  CityFilterQuery,
   ConfirmRemittanceDto,
   CreateRemittanceDto,
   FinancialIndicatorsQuery,
+  FixedScheduleQuery,
   MatchRemittanceDto,
   MonthQuery,
   PaymentsQuery,
@@ -26,6 +30,7 @@ import {
   RejectRemittanceDto,
   RemittancesQuery,
   SaveFixedExpenseDto,
+  SettlementMonthQuery,
   StopFixedExpenseDto,
 } from './settlement.dto';
 import { SettlementService } from './settlement.service';
@@ -47,8 +52,8 @@ export class SettlementController {
   @RequirePermission('closings.view', 'owner.confirm')
   @Throttle({ default: { limit: 30, ttl: 60_000 } })
   @ApiOperation({ summary: "A month's settlement: its figures, the branch statement, where the cash went and the eight checks" })
-  monthly(@Req() req, @Query() query: MonthQuery) {
-    return this.settlement.monthly(query.month, req.user);
+  monthly(@Req() req, @Query() query: SettlementMonthQuery) {
+    return this.settlement.monthly(query.month, req.user, query.cityId);
   }
 
   @Post('approve')
@@ -71,7 +76,7 @@ export class SettlementController {
   @Throttle({ default: { limit: 20, ttl: 60_000 } })
   @ApiOperation({ summary: "Each branch's revenue, costs and profit for a month, quarter or year, against the period before and last year" })
   performance(@Req() req, @Query() query: PerformanceQuery) {
-    return this.settlement.performance(query.period, query.month, req.user);
+    return this.settlement.performance(query.period, query.month, req.user, { cityId: query.cityId, groupBy: query.groupBy });
   }
 
   @Get('financial-indicators')
@@ -79,7 +84,7 @@ export class SettlementController {
   @Throttle({ default: { limit: 20, ttl: 60_000 } })
   @ApiOperation({ summary: 'The financial indicators report: income statement, operating ratios and break-even for a period' })
   financialIndicators(@Req() req, @Query() query: FinancialIndicatorsQuery) {
-    return this.indicators.report(query.from, query.to, req.user);
+    return this.indicators.report(query.from, query.to, req.user, query.cityId);
   }
 
   @Get('owner')
@@ -187,26 +192,26 @@ export class FixedExpensesController {
   @Get()
   @RequirePermission('fixed_expenses.view', 'fixed_expenses.manage', 'fixed_expenses.pay')
   @ApiOperation({ summary: 'Rents and recurring expenses, with the monthly total, dues soon and contracts ending soon' })
-  list(@Req() req) {
-    return this.fixed.list(req.user);
+  list(@Req() req, @Query() query: CityFilterQuery) {
+    return this.fixed.list(req.user, query.cityId);
   }
 
   @Get('dues')
   @RequirePermission('fixed_expenses.view', 'fixed_expenses.manage', 'fixed_expenses.pay')
-  dues(@Req() req) {
-    return this.fixed.dues(req.user);
+  dues(@Req() req, @Query() query: CityFilterQuery) {
+    return this.fixed.dues(req.user, query.cityId);
   }
 
   @Get('schedule')
   @RequirePermission('fixed_expenses.view', 'fixed_expenses.manage', 'fixed_expenses.pay')
-  schedule(@Req() req, @Query() query: MonthQuery) {
-    return this.fixed.schedule(query.month, req.user);
+  schedule(@Req() req, @Query() query: FixedScheduleQuery) {
+    return this.fixed.schedule(query.month, req.user, query.cityId);
   }
 
   @Get('payments')
   @RequirePermission('fixed_expenses.view', 'fixed_expenses.manage', 'fixed_expenses.pay')
   payments(@Req() req, @Query() query: PaymentsQuery) {
-    return this.fixed.payments(query.page, req.user);
+    return this.fixed.payments(query.page, req.user, query.cityId);
   }
 
   @Post('payments')
@@ -271,8 +276,8 @@ export class BranchStatementController {
   @Get('branches')
   @RequirePermission('closings.view', 'performance.view', 'owner.confirm', 'cash.all_branches')
   @ApiOperation({ summary: 'The branches the user may open a statement for' })
-  branches(@Req() req) {
-    return this.statements.branches(req.user);
+  branches(@Req() req, @Query() query: CityFilterQuery) {
+    return this.statements.branches(req.user, query.cityId);
   }
 
   @Get('drawer')
@@ -306,13 +311,32 @@ export class CashBoxLogController {
   constructor(
     private cash: CashService,
     private details: BranchStatementDetailsService,
+    private activity: CashActivityService,
   ) {}
+
+  /** سجل الكاشير والصناديق للطباعة: the period's boxes with each movement's source and reason, and each employee's bookings, payments and expenses. */
+  @Get('activity-report/options')
+  @RequirePermission('cash.view')
+  @ApiOperation({ summary: "The cashiers' log filters: branches with their cities, and each branch's booking employees" })
+  activityOptions(@Req() req, @Query() query: CityFilterQuery) {
+    return this.activity.options(req.user, query.cityId);
+  }
+
+  @Get('activity-report')
+  @RequirePermission('cash.view')
+  @Throttle({ default: { limit: 20, ttl: 60_000 } })
+  @ApiOperation({ summary: "Cashiers' and boxes' log for a period, by branch, city or cashier, for printing" })
+  activityReport(@Req() req, @Query() query: CashActivityQuery) {
+    return this.activity.report(req.user, query);
+  }
 
   @Get('sessions/:id/movements')
   @RequirePermission('cash.view')
   @ApiOperation({ summary: "One box's movements, oldest first, each with the running balance" })
   async movements(@Req() req, @Param('id') id: string) {
     await this.cash.assertMayReadBox(req.user, id);
-    return this.details.box(id);
+    // Beside the cash: the bookings, card and transfer payments and expenses its employee made while it was open.
+    const [box, activity] = await Promise.all([this.details.box(id), this.activity.ofBox(id)]);
+    return { ...box, activity };
   }
 }

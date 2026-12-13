@@ -122,6 +122,12 @@ export class AdminStaysQuery {
   @MaxLength(60)
   branchId?: string;
 
+  /** One city's branches (checked against the employee's cities). */
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  cityId?: string;
+
   /** Only stays with money still owed on them. */
   @IsOptional()
   @Transform(({ value }) => value === true || value === 'true' || value === '1')

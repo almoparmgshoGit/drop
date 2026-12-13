@@ -1,6 +1,6 @@
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { ComplaintMessageKind, CustomerComplaintCategory, Prisma, SupportTicketPriority } from '@prisma/client';
-import { permissionsOf } from '../../common/permissions';
+import { EXTRA_RANKS_SELECT, holdsPermissionWhere, permissionsOf } from '../../common/permissions';
 import { NotificationsService } from '../../common/services/notifications.service';
 import { PrismaService } from '../../common/services/prisma.service';
 import { RealtimeService } from '../../common/services/realtime.service';
@@ -489,10 +489,10 @@ export class ComplaintsService {
         role: { not: 'PASSENGER' },
         blockedAt: null,
         NOT: { driverProfile: { is: { isActive: false } } },
-        OR: [{ role: 'ADMIN' }, { rank: { permissions: { has: 'complaints.manage' } } }, { rank: { job: { permissions: { has: 'complaints.manage' } } } }, { extraPermissions: { has: 'complaints.manage' } }],
+        ...holdsPermissionWhere(['complaints.manage']),
       },
       orderBy: { name: 'asc' },
-      select: { id: true, name: true, phone: true, role: true, extraPermissions: true, revokedPermissions: true, rank: { select: { name: true, permissions: true, canSupervise: true, canDrive: true, job: { select: { permissions: true } } } } },
+      select: { id: true, name: true, phone: true, role: true, extraPermissions: true, revokedPermissions: true, rank: { select: { name: true, permissions: true, canSupervise: true, canDrive: true, job: { select: { permissions: true } } } }, extraRanks: EXTRA_RANKS_SELECT },
     });
     const open = await this.prisma.customerComplaint.groupBy({ by: ['assignedToId'], where: { status: 'OPEN', assignedToId: { in: staff.map((user) => user.id) } }, _count: { _all: true } });
     const load = new Map(open.map((row) => [row.assignedToId, row._count._all]));

@@ -1,4 +1,4 @@
-import { Role } from '@prisma/client';
+import { Prisma, Role } from '@prisma/client';
 
 const NOTIFICATIONS_GROUP_TITLE = 'الإشعارات';
 
@@ -95,7 +95,26 @@ export const PERMISSION_GROUPS = [
       { key: 'collections.view', label: 'عرض الحجوزات التي عليها متبقٍ وأرقام التحصيل' },
       { key: 'collections.collect', label: 'تسجيل دفعات التحصيل على الحجوزات' },
       { key: 'collections.assign', label: 'إسناد التحصيل لموظف' },
-      { key: 'cash.all_branches', label: 'الوصول إلى صناديق وتحصيلات وفواتير كل الفروع واستلام تنبيهات فروقات الصندوق' },
+      { key: 'cash.all_branches', label: 'الوصول إلى صناديق وتحصيلات وفواتير كل الفروع ضمن مدينته ما لم يملك كل المدن، واستلام تنبيهات فروقات الصندوق' },
+    ],
+  },
+  {
+    title: 'المدن وصناديقها',
+    items: [
+      { key: 'cities.view', label: 'عرض المدن وفروعها وصناديقها ضمن نطاقه' },
+      { key: 'cities.manage', label: 'إدارة المدن: الإضافة والتعديل والإيقاف وتعيين مدراء وأمناء صناديقها وشروط الفرنشايز وعمولة البيع بين المدن' },
+      { key: 'cities.all', label: 'الوصول إلى كل المدن (المالك والإدارة العامة)؛ بدونها مدينته فقط حتى مع صلاحيات «كل الفروع»' },
+      { key: 'city_box.view', label: 'عرض صندوق المدينة ورصيده وحركاته وتحويلاته' },
+      { key: 'city_box.operate', label: 'تشغيل صندوق المدينة: استلام توريدات الفروع وعدّها، تمويل الفروع، الجرد، والتوريد للمالك أو البنك' },
+      { key: 'city_box.expenses', label: 'تسجيل مصروفات صندوق المدينة (المصاريف المشتركة للمدينة)' },
+      { key: 'cash.overview', label: 'شجرة كل الصناديق وأرصدتها الحية والتحويلات المعلقة والصناديق المتجاوزة للسقف' },
+      { key: 'cash.reverse', label: 'تسجيل قيد عكسي على تحويل مستلَم مع ذكر السبب' },
+      { key: 'expenses.approve_city', label: 'اعتماد مصروفات الفروع التي تتجاوز حد الصرف أو رفضها (مدير المدينة)' },
+      { key: 'expenses.approve_owner', label: 'اعتماد مصروفات صناديق المدن التي تتجاوز الحد أو رفضها (المالك)' },
+      { key: 'expense_settings.manage', label: '«إعدادات المصاريف والصناديق»: بنود المصاريف، حدود الصرف، سقوف الصناديق، ومن يعتمد فوق الحد' },
+      { key: 'intercity.view', label: 'عرض المستحقات بين المدن من بيع رحلات مدينة أخرى' },
+      { key: 'city_closing.view', label: 'عرض التصفية الشهرية للمدينة' },
+      { key: 'city_closing.approve', label: 'اعتماد التصفية الشهرية للمدينة (الإقفال النهائي واعتماد التسويات بصلاحية المالك)' },
     ],
   },
   {
@@ -165,8 +184,8 @@ export const PERMISSION_GROUPS = [
   {
     title: 'التصفية الشهرية والتوريدات والمصاريف الثابتة',
     items: [
-      { key: 'remittances.view', label: 'عرض التوريدات من صناديق الفروع إلى المالك أو البنك' },
-      { key: 'remittances.create', label: 'إنشاء توريد من صناديق فرعه المقفلة وسحبه قبل تأكيده' },
+      { key: 'remittances.view', label: 'عرض التحويلات والتوريدات (الفرع ↔ المدينة ↔ المالك والبنك)' },
+      { key: 'remittances.create', label: 'إنشاء توريد من صناديق فرعه المقفلة إلى صندوق المدينة أو إيداعه في البنك، وسحبه قبل استلامه' },
       { key: 'remittances.match', label: 'مطابقة الإيداعات مع كشف البنك وتسجيل الفروقات وتبريرها' },
       { key: 'owner.confirm', label: 'المالك: تأكيد استلام التوريدات والاعتماد النهائي للتصفية وإقفال الشهر وإعادة فتح حساب رحلة رُحّل ربحها' },
       { key: 'performance.view', label: 'عرض أداء الفروع وكشف ربح كل فرع' },
@@ -301,24 +320,110 @@ export const PERMISSION_GROUPS = [
 
 export type Permission = (typeof PERMISSION_GROUPS)[number]['items'][number]['key'];
 
-/** The program each permission group is used in, so the jobs screen can show them app by app. */
-export const PERMISSION_APPS = {
-  team: 'تطبيق الفريق (المشرفون والسائقون)',
-  counter: 'الكاونتر: اللوحة وبرنامج الكاشير',
+/**
+ * The programs an employee works in. Each has its own permissions: what a job, a rank or one employee is given in the
+ * panel does not open the same thing in the cashier program or the team app. A key is stored as it is for the panel
+ * and with the program's prefix for the others ("cashier:bookings.create", "team:crew.board").
+ */
+export const PROGRAMS = ['panel', 'cashier', 'team'] as const;
+export type Program = (typeof PROGRAMS)[number];
+export const PROGRAM_LABELS: Record<Program, string> = {
   panel: 'لوحة التحكم',
-} as const;
-export type PermissionApp = keyof typeof PERMISSION_APPS;
+  cashier: 'برنامج الكاشير',
+  team: 'تطبيق الفريق (المشرفون والسائقون)',
+};
+const PROGRAM_PREFIX: Record<Program, string> = { panel: '', cashier: 'cashier:', team: 'team:' };
 
-const GROUP_APPS: Record<string, PermissionApp> = {
-  'طاقم الرحلة (التطبيق)': 'team',
-  'اللاسلكي': 'team',
-  'الحجوزات': 'counter',
-  'الصندوق والعهد': 'counter',
-  'المسوّقون': 'counter',
+/** A permission as stored for one program. */
+export const scopedKey = (program: Program, key: string) => PROGRAM_PREFIX[program] + key;
+/** The program a stored key belongs to, and the permission itself. */
+export function splitScoped(stored: string): { program: Program; key: string } {
+  const colon = stored.indexOf(':');
+  if (colon < 0) return { program: 'panel', key: stored };
+  const program = stored.slice(0, colon) as Program;
+  return PROGRAMS.includes(program) ? { program, key: stored.slice(colon + 1) } : { program: 'panel', key: stored };
+}
+/** The same permissions in every program: for database lookups of "who holds X anywhere", and for keys given to all programs. */
+export const inEveryProgram = (keys: readonly string[]) => keys.flatMap((key) => PROGRAMS.map((program) => scopedKey(program, key)));
+
+/**
+ * The program a request came from: the header each client sends, or the cashier program's own origin. Unknown (an old
+ * build that sends nothing): undefined, and the employee keeps what they hold in any program, as before the split.
+ */
+export function programOfRequest(req: { headers?: Record<string, string | string[] | undefined> } | undefined): Program | undefined {
+  const raw = req?.headers?.['x-durob-app'];
+  const named = (Array.isArray(raw) ? raw[0] : raw)?.trim().toLowerCase();
+  if (named && (PROGRAMS as readonly string[]).includes(named)) return named as Program;
+  const origin = req?.headers?.origin;
+  if ((Array.isArray(origin) ? origin[0] : origin) === 'app://cashier') return 'cashier';
+  return undefined;
+}
+
+/**
+ * What each program really has: its own screens, and the actions on them the server checks. Taken from each program's
+ * code (the pages it opens, the buttons it shows, the requests it sends and what the server asks of them), not copied
+ * from the panel. A new permission must be placed here too.
+ *
+ * The crew group only works in the team app; of the rest, the team app has only these screens and actions.
+ */
+const CREW_GROUP_TITLE = 'طاقم الرحلة (التطبيق)';
+const TEAM_APP_KEYS = new Set<string>([
+  // Operations board and trip running
+  'trips.view', 'trips.manage', 'trips.start', 'trips.crew',
+  // Crew reports
+  'reports.view', 'reports.manage',
+  // Marketers' seat-hold requests
+  'marketers.view',
+  // Crew withdrawal requests and penalties
+  'employees.discipline',
+  // Radio and urgent broadcast
+  'radio.use', 'radio.manage', 'alerts.send',
+]);
+/**
+ * The panel's screens and actions the cashier program does not have. Everything else the panel has is also in the
+ * cashier (it carries the panel's screens), with the actions the server checks inside them: direct booking, printing
+ * and collecting for marketers (who work in the cashier), every branch, exporting, wallet and points limits.
+ */
+const NOT_IN_CASHIER = new Set<string>([
+  // Bookings: web edit requests, hiding from the app, deleting, export file
+  'bookings.edit_requests', 'bookings.manage_records', 'bookings.delete', 'bookings.export',
+  // Hotels and packages management
+  'hotels.accounts', 'hotels.delete', 'packages.manage',
+  // The cities and their boxes, branch→city transfers and branch view are used in the cashier too (user decision 2026-12-13):
+  // a city treasurer can run the whole city box from the cashier program.
+  // Branches management
+  'branches.staff', 'branches.delete',
+  // Reports, closings, branch performance, fixed expenses, statement designs
+  'analytics.view', 'closings.view', 'closings.approve', 'statements.design',
+  'performance.view',
+  'fixed_expenses.view', 'fixed_expenses.manage', 'fixed_expenses.pay',
+  // Deleting and promotions
+  'customers.delete', 'employees.delete', 'coupons.delete', 'offers.manage', 'offers.delete',
+  'marketers.commissions',
+  // Website, audit, system reset
+  'website.faq', 'website.messages', 'website.content', 'audit.view', 'system.reset',
+  // HR and payroll (the cashier has only the employee's own HR page, which needs no permission)
+  'hr.view', 'hr.salaries', 'hr.manage', 'hr.all_branches', 'leaves.approve', 'leaves.manage', 'attendance.view',
+  'attendance.manage', 'advances.approve', 'deductions.manage', 'payroll.prepare', 'payroll.approve', 'payroll.pay',
+  'settlements.manage', 'hr.delete',
+]);
+const programsOf = (groupTitle: string, key: string): Program[] => {
+  if (groupTitle === CREW_GROUP_TITLE) return ['team'];
+  return [
+    'panel' as const,
+    ...(NOT_IN_CASHIER.has(key) ? [] : ['cashier' as const]),
+    ...(TEAM_APP_KEYS.has(key) ? ['team' as const] : []),
+  ];
 };
 
-/** PERMISSION_GROUPS with the app each belongs to, as the panel draws them. */
-export const PERMISSION_GROUPS_BY_APP = PERMISSION_GROUPS.map((group) => ({ ...group, app: GROUP_APPS[group.title] ?? ('panel' as PermissionApp) }));
+/** PERMISSION_GROUPS with the programs each permission is used in, so the jobs, ranks and employee screens show them program by program. */
+export const PERMISSION_GROUPS_BY_APP = PERMISSION_GROUPS.map((group) => ({
+  title: group.title as string,
+  items: group.items.map((item) => ({ key: item.key as string, label: item.label as string, programs: programsOf(group.title, item.key) })),
+}));
+
+/** The ready-made cashier job: what a counter employee needs in the cashier program, edited like any job from the jobs screen. */
+export const CASHIER_JOB_ID = 'job-cashier';
 
 /** The jobs whose permissions an employee marked as a supervisor or a driver takes, whatever their own job. */
 export const SUPERVISOR_JOB_ID = 'job-supervisor';
@@ -335,16 +440,56 @@ export const DRIVER_CREW_PERMISSIONS: Permission[] = ['crew.trips', 'crew.manife
  * What the supervisor and driver jobs hold, kept in memory so permissionsOf stays synchronous. The ranks module loads it
  * at start, after every job edit, and every minute (another server instance may have changed it).
  */
-const crewJobPermissions = { supervisor: [...SUPERVISOR_CREW_PERMISSIONS] as string[], driver: [...DRIVER_CREW_PERMISSIONS] as string[] };
+const crewJobPermissions = { supervisor: inEveryProgram(SUPERVISOR_CREW_PERMISSIONS), driver: inEveryProgram(DRIVER_CREW_PERMISSIONS) };
 export function setCrewJobPermissions(next: { supervisor?: string[] | null; driver?: string[] | null }) {
   if (next.supervisor) crewJobPermissions.supervisor = next.supervisor;
   if (next.driver) crewJobPermissions.driver = next.driver;
 }
 
-/** What to select on a user's rank for permissionsOf: the rank's own permissions and its job's. */
-export const RANK_PERMISSIONS_SELECT = { permissions: true, job: { select: { permissions: true } } } as const;
+/** What to select on each of a user's ranks for permissionsOf: the rank's own permissions, its crew marks and its job's permissions. */
+export const RANK_FIELDS = { permissions: true, canSupervise: true, canDrive: true, job: { select: { permissions: true } } } as const;
+/** Kept for older callers: the same as RANK_FIELDS. */
+export const RANK_PERMISSIONS_SELECT = RANK_FIELDS;
+/** The additional ranks (UserRank) of a user, as permissionsOf reads them. */
+export const EXTRA_RANKS_SELECT = { select: { rank: { select: RANK_FIELDS } } } as const;
+/** Everything permissionsOf needs from a user: their role, personal grants, the primary rank and the additional ranks. */
+export const PERMISSION_USER_SELECT = {
+  role: true,
+  extraPermissions: true,
+  revokedPermissions: true,
+  canSupervise: true,
+  canDrive: true,
+  rank: { select: RANK_FIELDS },
+  extraRanks: EXTRA_RANKS_SELECT,
+} as const;
 
-export const ALL_PERMISSIONS =PERMISSION_GROUPS.flatMap((group) => group.items.map((item) => item.key)) as Permission[];
+/**
+ * A database pre-filter for staff who may hold any of these permissions: admins, and staff whose primary or additional
+ * ranks (or their jobs), or personal grants, include one. Revocations are not seen here, so filter with permissionsOf after.
+ */
+export function holdsPermissionWhere(wanted: string[]): Prisma.UserWhereInput {
+  // Held in any program: stored as is for the panel and with each program's prefix for the others.
+  const permissions = inEveryProgram(wanted);
+  return {
+    OR: [
+      { role: 'ADMIN' },
+      {
+        role: { not: 'PASSENGER' },
+        OR: [
+          { rank: { permissions: { hasSome: permissions } } },
+          { rank: { job: { permissions: { hasSome: permissions } } } },
+          { extraRanks: { some: { rank: { permissions: { hasSome: permissions } } } } },
+          { extraRanks: { some: { rank: { job: { permissions: { hasSome: permissions } } } } } },
+          { extraPermissions: { hasSome: permissions } },
+        ],
+      },
+    ],
+  };
+}
+
+export const ALL_PERMISSIONS = PERMISSION_GROUPS.flatMap((group) => group.items.map((item) => item.key)) as Permission[];
+/** Every key a job, a rank or an employee can be given: each permission once per program. */
+export const ALL_SCOPED_PERMISSIONS = inEveryProgram(ALL_PERMISSIONS);
 
 /** Holding the right to send must not itself make someone a member of a section, so the notifications group is not one. */
 export const NOTIFICATION_SECTIONS = PERMISSION_GROUPS.filter((group) => group.title !== NOTIFICATIONS_GROUP_TITLE).map((group) => ({
@@ -356,22 +501,50 @@ export const NOTIFICATION_SECTIONS = PERMISSION_GROUPS.filter((group) => group.t
  * Admins hold everything, so a new permission can never lock the owner out. Anyone else holds their job's and their rank's
  * permissions, adjusted by what was added or removed for them personally; a staff account without a rank holds only what was added.
  */
-export function permissionsOf(user: {
+type RankPermissions = { permissions: string[]; canSupervise?: boolean; canDrive?: boolean; job?: { permissions: string[] } | null };
+
+type PermissionHolder = {
   role: Role | string;
-  rank?: { permissions: string[]; canSupervise?: boolean; canDrive?: boolean; job?: { permissions: string[] } | null } | null;
+  rank?: RankPermissions | null;
+  /** Additional ranks: their permissions (and their jobs') add to the primary rank's. */
+  extraRanks?: { rank: RankPermissions | null }[] | null;
   extraPermissions?: string[];
   revokedPermissions?: string[];
   canSupervise?: boolean;
   canDrive?: boolean;
-}): string[] {
+};
+
+/**
+ * Each program has its own permissions. With a program: what the employee holds in it. Without one: what they hold in
+ * any program (for "who can do X" lookups, and for a client build that does not say which program it is).
+ */
+export function permissionsOf(user: PermissionHolder, program?: Program): string[] {
   if (user.role === 'ADMIN') return ALL_PERMISSIONS;
   if (user.role === 'PASSENGER') return [];
+  const keys = scopedPermissionsOf(user).map(splitScoped).filter((entry) => !program || entry.program === program).map((entry) => entry.key);
+  return [...new Set(keys)];
+}
+
+/**
+ * Nobody hands out, or takes over an account holding, access beyond their own: every key (of any program) must be a
+ * permission the actor holds in one program or another.
+ */
+export function holdsEvery(actor: { permissions: string[]; allPermissions?: string[] }, keys: readonly string[]) {
+  const held = actor.allPermissions ?? actor.permissions;
+  return keys.every((stored) => held.includes(splitScoped(stored).key));
+}
+
+/** What an employee holds, as stored: each key with its program's prefix ("cashier:…", "team:…", or none for the panel). */
+export function scopedPermissionsOf(user: PermissionHolder): string[] {
+  if (user.role === 'ADMIN') return ALL_SCOPED_PERMISSIONS;
+  if (user.role === 'PASSENGER') return [];
   const revoked = new Set(user.revokedPermissions ?? []);
+  const ranks = [user.rank, ...(user.extraRanks ?? []).map((held) => held.rank)].filter((rank): rank is RankPermissions => !!rank);
   // An employee marked as a supervisor or a driver works their trips from the crew app, whatever their rank.
-  // Marked on the account, or by a rank set to be put on trips.
-  const supervises = user.canSupervise || !!user.rank?.canSupervise;
-  const drives = user.canDrive || !!user.rank?.canDrive;
+  // Marked on the account, or by any of their ranks set to be put on trips.
+  const supervises = user.canSupervise || ranks.some((rank) => !!rank.canSupervise);
+  const drives = user.canDrive || ranks.some((rank) => !!rank.canDrive);
   const crew = [...(supervises ? crewJobPermissions.supervisor : []), ...(drives ? crewJobPermissions.driver : [])];
-  const job = user.rank?.job?.permissions ?? [];
-  return [...new Set([...job, ...(user.rank?.permissions ?? []), ...crew, ...(user.extraPermissions ?? [])])].filter((permission) => !revoked.has(permission));
+  const held = ranks.flatMap((rank) => [...(rank.job?.permissions ?? []), ...rank.permissions]);
+  return [...new Set([...held, ...crew, ...(user.extraPermissions ?? [])])].filter((permission) => !revoked.has(permission));
 }

@@ -57,7 +57,8 @@ const EXPENSE_LINES_SELECT = {
   },
   /** Expenses recorded with this trip named on the expenses page or by a posted payment voucher. */
   generalExpenses: {
-    where: { voidedAt: null },
+    // Approved only: one still waiting for approval (or refused) moved no money.
+    where: { voidedAt: null, status: 'APPROVED' },
     orderBy: { spentOn: 'asc' },
     select: { id: true, number: true, amount: true, category: true, method: true, spentOn: true, description: true, supplierName: true, createdByName: true, branch: { select: { name: true } } },
   },

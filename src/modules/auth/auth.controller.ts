@@ -1,4 +1,5 @@
-import { Controller, Post, Body, Req, Get } from '@nestjs/common';
+import { Controller, Post, Body, Req, Get, UseInterceptors } from '@nestjs/common';
+import { ProgramPermissionsInterceptor } from './program-permissions.interceptor';
 import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
 import { IsString, IsNotEmpty, IsOptional, Matches, MaxLength, IsBoolean, Length } from 'class-validator';
@@ -133,6 +134,7 @@ class LogoutDto {
 
 @ApiTags('Authentication')
 @Controller('auth')
+@UseInterceptors(ProgramPermissionsInterceptor)
 export class AuthController {
   constructor(private authService: AuthService) {}
 

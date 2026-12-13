@@ -1,6 +1,6 @@
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { Prisma, RemittanceMethod, RemittanceStatus } from '@prisma/client';
+import { CashTransferKind, Prisma, RemittanceMethod, RemittanceStatus } from '@prisma/client';
 import * as crypto from 'crypto';
 import { formatSar, NotificationsService } from '../../common/services/notifications.service';
 import { PrismaService } from '../../common/services/prisma.service';
@@ -10,6 +10,9 @@ import { halalas } from '../../common/utils/payment.util';
 import { riyadhDate, riyadhMonthRange } from '../../common/utils/time.util';
 import { toHalalas, toSar } from '../bookings/bookings.service';
 import { CashActor, CashService, readInvoiceFiles, UploadedInvoice } from '../cash/cash.service';
+import { cityBoxBalance, cityBoxOf } from '../cash/cash-box.util';
+import { CashTransfersService } from '../cash/cash-transfers.service';
+import { CityBoxService } from '../cash/city-box.service';
 import { CreateRemittanceDto, RemittancesQuery } from './settlement.dto';
 
 const PAGE_SIZE = 30;
@@ -28,17 +31,36 @@ export const REMITTANCE_STATUS_LABELS: Record<RemittanceStatus, string> = {
   REJECTED: 'لم يُستلم',
   CANCELLED: 'مسحوب',
 };
+/** From where to where a transfer moves cash (التحويلات). */
+export const TRANSFER_KIND_LABELS: Record<CashTransferKind, string> = {
+  BRANCH_TO_OWNER: 'من الفرع إلى المالك',
+  BRANCH_TO_CITY: 'من الفرع إلى صندوق المدينة',
+  BRANCH_TO_BANK: 'من الفرع إلى البنك',
+  CITY_TO_OWNER: 'من صندوق المدينة إلى المالك',
+  CITY_TO_BANK: 'من صندوق المدينة إلى البنك',
+  CITY_TO_BRANCH: 'تمويل من صندوق المدينة إلى الفرع',
+};
 
 /** Statuses whose money left the drawers: everything but a withdrawn remittance. */
 const LIVE: RemittanceStatus[] = ['PENDING', 'RECEIVED', 'MATCHED', 'DIFFERENCE', 'REJECTED'];
 /** Statuses where the owner or the bank has the money in hand. */
 const CONFIRMED: RemittanceStatus[] = ['RECEIVED', 'MATCHED', 'DIFFERENCE'];
+/** Transfers that end with the owner or the bank: the owner confirms the cash ones, the accountant matches the deposits. */
+const TO_OWNER_KINDS: CashTransferKind[] = ['BRANCH_TO_OWNER', 'CITY_TO_OWNER', 'BRANCH_TO_BANK', 'CITY_TO_BANK'];
+/** Transfers between a branch and its city box (counted and received by the other side). */
+const CITY_KINDS: CashTransferKind[] = ['BRANCH_TO_CITY', 'CITY_TO_BRANCH'];
+/** The owner confirms or refuses these from his page (older branch remittances still waiting, and the city boxes' cash). */
+const OWNER_CONFIRMS: CashTransferKind[] = ['BRANCH_TO_OWNER', 'CITY_TO_OWNER'];
+const NOT_OWNERS = 'يؤكد المالك التوريدات إليه فقط؛ تحويلات الفروع تُستلم في صندوق المدينة والإيداعات تُطابَق مع البنك';
 
 const ROW_SELECT = {
   id: true,
   number: true,
   branchId: true,
   branch: { select: { name: true } },
+  kind: true,
+  serial: true,
+  cityId: true,
   method: true,
   amount: true,
   fromDate: true,
@@ -68,11 +90,14 @@ type Row = Prisma.CashRemittanceGetPayload<{ select: typeof ROW_SELECT }>;
 const shape = (row: Row) => ({
   id: row.id,
   number: row.number,
-  code: remittanceCode(row.number),
+  code: row.serial ?? remittanceCode(row.number),
+  kind: row.kind,
+  kindLabel: TRANSFER_KIND_LABELS[row.kind],
+  cityId: row.cityId,
   branchId: row.branchId,
-  branchName: row.branch.name,
+  branchName: row.branch?.name ?? 'صندوق المدينة',
   method: row.method,
-  methodLabel: REMITTANCE_METHOD_LABELS[row.method],
+  methodLabel: row.kind === 'BRANCH_TO_CITY' && row.method === 'CASH_HANDOVER' ? 'تسليم نقدي لصندوق المدينة' : REMITTANCE_METHOD_LABELS[row.method],
   amount: Number(row.amount),
   fromDate: row.fromDate.toISOString().slice(0, 10),
   toDate: row.toDate.toISOString().slice(0, 10),
@@ -113,23 +138,25 @@ export class RemittancesService {
     private redis: RedisService,
     private whatsapp: WhatsAppService,
     private config: ConfigService,
+    private transfers: CashTransfersService,
+    private cityBox: CityBoxService,
   ) {}
 
   // ───────────────────────────── reading ─────────────────────────────
 
-  /** The branches whose remittances the caller may see: every branch for the owner and the accounts, otherwise their own. */
+  /**
+   * The branches whose remittances the caller may see: the owner, the accounts and those over every branch or a city box see
+   * their cities' (every city with cities.all), otherwise their own branch. null: every branch.
+   */
   private async visibleBranchIds(actor: CashActor): Promise<string[] | null> {
-    if (['cash.all_branches', 'owner.confirm', 'remittances.match'].some((permission) => actor.permissions.includes(permission))) return null;
-    const me = await this.prisma.user.findUnique({ where: { id: actor.userId }, select: { branchId: true } });
-    return me?.branchId ? [me.branchId] : [];
+    return (await this.transfers.scope(actor)).branchIds;
   }
 
   async list(actor: CashActor, query: RemittancesQuery) {
-    const visible = await this.visibleBranchIds(actor);
-    if (query.branchId && visible && !visible.includes(query.branchId)) throw new ForbiddenException('هذا الفرع خارج نطاق صلاحيتك');
+    const scope = await this.transfers.scope(actor);
+    if (query.branchId && scope.branchIds && !scope.branchIds.includes(query.branchId)) throw new ForbiddenException('هذا الفرع خارج نطاق صلاحيتك');
     const where: Prisma.CashRemittanceWhereInput = {
-      ...(query.branchId ? { branchId: query.branchId } : visible ? { branchId: { in: visible } } : {}),
-      ...(query.status && { status: query.status }),
+      AND: [scope.where, { ...(query.branchId && { OR: [{ branchId: query.branchId }, { toBranchId: query.branchId }] }), ...(query.status && { status: query.status }) }],
     };
     const page = query.page ?? 1;
     const [rows, total] = await Promise.all([
@@ -142,8 +169,7 @@ export class RemittancesService {
   async get(actor: CashActor, id: string) {
     const row = await this.prisma.cashRemittance.findUnique({ where: { id }, select: { ...ROW_SELECT, sessions: { select: { amount: true, session: { select: { businessDate: true } } } } } });
     if (!row) throw new NotFoundException('التوريد غير موجود');
-    const visible = await this.visibleBranchIds(actor);
-    if (visible && !visible.includes(row.branchId)) throw new ForbiddenException('هذا الفرع خارج نطاق صلاحيتك');
+    await this.assertVisible(actor, id);
     return {
       ...shape(row),
       drawers: row.sessions
@@ -162,16 +188,27 @@ export class RemittancesService {
     };
   }
 
-  /** The numbers above the remittances register: cash waiting in drawers, waiting for the owner, received, and what went to the bank directly. */
+  /** Refuses a transfer outside the caller's scope. */
+  private async assertVisible(actor: CashActor, id: string) {
+    const scope = await this.transfers.scope(actor);
+    if (!(await this.prisma.cashRemittance.count({ where: { AND: [{ id }, scope.where] } }))) throw new ForbiddenException('هذا الفرع خارج نطاق صلاحيتك');
+  }
+
+  /**
+   * The numbers above the remittances register: cash waiting in closed drawers to go to the city box, waiting for the owner
+   * (or the bank), received by them, what went to the bank directly, and each city box with what waits on it.
+   */
   async summary(actor: CashActor, month = riyadhDate(new Date()).slice(0, 7)) {
-    const visible = await this.visibleBranchIds(actor);
+    const scope = await this.transfers.scope(actor);
+    const visible = scope.branchIds;
     const branches = await this.prisma.branch.findMany({ where: { ...(visible && { id: { in: visible } }) }, select: { id: true, name: true, isActive: true }, orderBy: { name: 'asc' } });
     const range = riyadhMonthRange(month);
     const branchFilter = visible ? { branchId: { in: visible } } : {};
-    const [waiting, pending, received, staffBank, online] = await Promise.all([
+    const [waiting, pending, pendingCity, received, staffBank, online] = await Promise.all([
       Promise.all(branches.map(async (branch) => ({ branch, sessions: await this.cash.unremittedSessions(this.prisma, branch.id) }))),
-      this.prisma.cashRemittance.aggregate({ where: { ...branchFilter, status: 'PENDING' }, _sum: { amount: true }, _count: true }),
-      this.prisma.cashRemittance.groupBy({ by: ['method'], where: { ...branchFilter, status: { in: CONFIRMED }, confirmedAt: range }, _sum: { receivedAmount: true } }),
+      this.prisma.cashRemittance.aggregate({ where: { AND: [scope.where, { kind: { in: TO_OWNER_KINDS }, status: 'PENDING' }] }, _sum: { amount: true }, _count: true }),
+      this.prisma.cashRemittance.aggregate({ where: { AND: [scope.where, { kind: { in: CITY_KINDS }, status: 'PENDING' }] }, _sum: { amount: true }, _count: true }),
+      this.prisma.cashRemittance.groupBy({ by: ['method'], where: { AND: [scope.where, { kind: { in: TO_OWNER_KINDS }, status: { in: CONFIRMED }, confirmedAt: range }] }, _sum: { receivedAmount: true } }),
       this.prisma.bookingCollection.aggregate({ where: { ...branchFilter, method: { in: ['NETWORK', 'TRANSFER'] }, createdAt: range }, _sum: { amount: true } }),
       visible ? null : this.prisma.paymentTransaction.aggregate({ where: { type: 'CHARGE', status: 'SUCCEEDED', processedById: null, createdAt: range }, _sum: { amount: true } }),
     ]);
@@ -185,10 +222,34 @@ export class RemittancesService {
       }))
       .filter((row) => row.drawers > 0);
     const receivedOf = (method: RemittanceMethod) => halalas(received.find((row) => row.method === method)?._sum.receivedAmount ?? 0);
+    const cities = await this.prisma.city.findMany({ where: scope.cityIds ? { id: { in: scope.cityIds } } : {}, select: { id: true, name: true, code: true }, orderBy: { name: 'asc' } });
+    const cityBoxes = [];
+    for (const city of cities) {
+      const box = await cityBoxOf(this.prisma, city.id);
+      const [fromBranches, toOwner] = await Promise.all([
+        this.prisma.cashRemittance.aggregate({ where: { cityId: city.id, kind: 'BRANCH_TO_CITY', status: 'PENDING' }, _sum: { amount: true }, _count: true }),
+        this.prisma.cashRemittance.aggregate({ where: { cityId: city.id, kind: { in: ['CITY_TO_OWNER', 'CITY_TO_BANK'] }, status: 'PENDING' }, _sum: { amount: true }, _count: true }),
+      ]);
+      cityBoxes.push({
+        cityId: city.id,
+        cityName: city.name,
+        cityCode: city.code,
+        boxId: box.id,
+        boxName: box.name,
+        balance: toSar(await cityBoxBalance(this.prisma, box.id)),
+        pendingFromBranches: { amount: Number(fromBranches._sum.amount ?? 0), count: fromBranches._count },
+        pendingToOwner: { amount: Number(toOwner._sum.amount ?? 0), count: toOwner._count },
+      });
+    }
     return {
       month,
+      /** Closed drawers not yet sent to the city box (or the bank). */
       unremitted: { amount: sar(byBranch.reduce((sum, row) => sum + toHalalas(row.amount), 0)), branches: byBranch.sort((a, b) => b.amount - a.amount) },
+      /** Waiting for the owner's confirmation or the bank match. */
       pending: { amount: Number(pending._sum.amount ?? 0), count: pending._count },
+      /** Between branches and their city box, waiting to be counted by the other side. */
+      pendingCity: { amount: Number(pendingCity._sum.amount ?? 0), count: pendingCity._count },
+      cityBoxes,
       received: { amount: sar(receivedOf('CASH_HANDOVER') + receivedOf('BANK_DEPOSIT')), cash: sar(receivedOf('CASH_HANDOVER')), bank: sar(receivedOf('BANK_DEPOSIT')) },
       bankDirect: {
         amount: sar(halalas(staffBank._sum.amount ?? 0) + halalas(online?._sum.amount ?? 0)),
@@ -206,102 +267,45 @@ export class RemittancesService {
   }
 
   async attachment(actor: CashActor, id: string) {
-    const file = await this.prisma.cashRemittanceAttachment.findUnique({ where: { id }, include: { remittance: { select: { branchId: true } } } });
+    const file = await this.prisma.cashRemittanceAttachment.findUnique({ where: { id }, include: { remittance: { select: { id: true } } } });
     if (!file) throw new NotFoundException('الملف غير موجود');
-    const visible = await this.visibleBranchIds(actor);
-    if (visible && !visible.includes(file.remittance.branchId)) throw new ForbiddenException('هذا الفرع خارج نطاق صلاحيتك');
+    await this.assertVisible(actor, file.remittance.id);
     return file;
   }
 
   // ───────────────────────────── creating and withdrawing ─────────────────────────────
 
+  /**
+   * The older remittance form (POST /remittances), kept for current pages: a branch's closed drawers now go to its city box
+   * (cash, BRANCH_TO_CITY, counted and received there) or to the bank (BRANCH_TO_BANK, matched by the accountant).
+   */
   async create(actor: CashActor, dto: CreateRemittanceDto, files: UploadedInvoice[] = []) {
     await this.cash.assertBranchAccess(actor, dto.branchId);
     const idempotencyKey = `${actor.userId}:${dto.idempotencyKey}`;
     const repeated = await this.prisma.cashRemittance.findUnique({ where: { idempotencyKey }, select: ROW_SELECT });
     if (repeated) return shape(repeated);
-    // A deposit is proven by its slip; cash in hand is proven by the owner's confirmation.
+    // A deposit is proven by its slip; cash in hand is proven by its receiver's count.
     if (dto.method === 'BANK_DEPOSIT' && files.length === 0) throw new BadRequestException('ارفع صورة إيصال الإيداع');
     const receipts = readInvoiceFiles(files, actor.userId);
 
-    const saved = await this.prisma.$transaction(async (tx) => {
+    const id = await this.prisma.$transaction(async (tx) => {
       const branch = await this.cash.lockBranchFor(tx, dto.branchId);
-      const waiting = await this.cash.unremittedSessions(tx, dto.branchId);
-      const chosen = dto.sessionIds ? waiting.filter((session) => dto.sessionIds!.includes(session.id)) : waiting;
-      if (dto.sessionIds && chosen.length !== new Set(dto.sessionIds).size) throw new ConflictException('بعض الصناديق المختارة وُرّدت أو لم تُقفل بعد، حدّث الصفحة');
-      if (chosen.length === 0) throw new ConflictException('لا توجد صناديق مقفلة لم تُورَّد في هذا الفرع');
-      const amount = chosen.reduce((sum, session) => sum + session.net, 0);
-      if (amount <= 0) throw new ConflictException('صافي الصناديق المختارة لا يكفي لتوريد');
-
-      const row = await tx.cashRemittance.create({
-        data: {
-          branchId: dto.branchId,
-          method: dto.method,
-          amount: toSar(amount),
-          fromDate: new Date(`${chosen[0].businessDate}T00:00:00Z`),
-          toDate: new Date(`${chosen[chosen.length - 1].businessDate}T00:00:00Z`),
-          note: dto.note || null,
-          idempotencyKey,
-          createdById: actor.userId,
-          createdByName: actor.name ?? null,
-          sessions: { create: chosen.map((session) => ({ sessionId: session.id, amount: toSar(session.net) })) },
-          ...(receipts.length && { attachments: { create: receipts } }),
-        },
-        select: ROW_SELECT,
-      });
-      // Earlier days' cash sits in today's open drawer, so it leaves through it; with no drawer open it simply leaves the
-      // safe, and the next opening balance is expected without it.
-      const drawer = await this.cash.todaysDrawer(tx, dto.branchId);
-      if (drawer) await this.cash.ledgerMovement(tx, actor, dto.branchId, 'REMITTANCE_OUT', toSar(amount), { remittanceId: row.id }, drawer);
-
-      await this.notifications.toStaff(tx, 'REMITTANCE_SUBMITTED', ['owner.confirm'], {
-        senderName: actor.name ?? 'موظف',
-        branchName: branch.name,
-        remittanceNumber: remittanceCode(row.number),
-        remittanceMethod: REMITTANCE_METHOD_LABELS[dto.method],
-        amount: formatSar(toSar(amount)),
-      }, { exceptUserId: actor.userId });
-      return row;
-    }, TX_OPTIONS).catch((err) => {
+      return this.transfers.drawerTransfer(tx, actor, branch, { method: dto.method, sessionIds: dto.sessionIds, note: dto.note, idempotencyKey, receipts });
+    }, TX_OPTIONS).catch(async (err) => {
       // Two identical submits raced; the winner's remittance is the answer to both.
       if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
-        return this.prisma.cashRemittance.findUnique({ where: { idempotencyKey }, select: ROW_SELECT }).then((winner) => {
-          if (winner) return winner;
-          throw new ConflictException('أحد الصناديق المختارة وُرّد للتو، حدّث الصفحة');
-        });
+        const winner = await this.prisma.cashRemittance.findUnique({ where: { idempotencyKey }, select: { id: true } });
+        if (winner) return winner.id;
+        throw new ConflictException('أحد الصناديق المختارة وُرّد للتو، حدّث الصفحة');
       }
       throw err;
     });
-    return shape(saved);
+    return shape(await this.prisma.cashRemittance.findUniqueOrThrow({ where: { id }, select: ROW_SELECT }));
   }
 
-  /** Withdrawn before anyone confirmed it: its drawers are free to remit again and its cash goes back where it came from. */
-  async cancel(actor: CashActor, id: string, reason: string) {
-    const found = await this.prisma.cashRemittance.findUnique({ where: { id }, select: { branchId: true, createdById: true } });
-    if (!found) throw new NotFoundException('التوريد غير موجود');
-    if (found.createdById !== actor.userId && !actor.permissions.includes('remittances.match')) throw new ForbiddenException('يسحب التوريد من أنشأه أو المحاسب');
-    await this.cash.assertBranchAccess(actor, found.branchId).catch((err) => {
-      if (!actor.permissions.includes('remittances.match')) throw err;
-    });
-
-    return this.prisma.$transaction(async (tx) => {
-      await this.cash.lockBranchFor(tx, found.branchId);
-      const row = await tx.cashRemittance.findUniqueOrThrow({ where: { id }, select: { status: true, amount: true, createdAt: true } });
-      if (row.status !== 'PENDING') throw new ConflictException('لا يُسحب توريد بعد تأكيده أو رفضه');
-      const [movedOut, drawerSince] = await Promise.all([
-        tx.cashMovement.count({ where: { remittanceId: id, type: 'REMITTANCE_OUT' } }),
-        tx.cashSession.count({ where: { branchId: found.branchId, kind: 'MAIN', openedAt: { gt: row.createdAt } } }),
-      ]);
-      // Once a drawer counted it gone, the cash has to come back through a drawer too.
-      if (movedOut || drawerSince) {
-        const drawer = await this.cash.todaysDrawer(tx, found.branchId);
-        if (!drawer) throw new ConflictException('افتح صندوق اليوم ليعود مبلغ التوريد إليه');
-        await this.cash.ledgerMovement(tx, actor, found.branchId, 'REMITTANCE_RETURN', Number(row.amount), { remittanceId: id }, drawer);
-      }
-      await tx.remittedSession.deleteMany({ where: { remittanceId: id } });
-      await tx.cashRemittance.update({ where: { id }, data: { status: 'CANCELLED', cancelledByName: actor.name ?? null, cancelReason: reason } });
-      return { success: true };
-    }, TX_OPTIONS);
+  /** Withdrawn before anyone received or confirmed it: its cash goes back where it came from (see CashTransfersService.cancel). */
+  cancel(actor: CashActor, id: string, reason: string) {
+    return this.transfers.cancel(actor, id, reason);
   }
 
   // ───────────────────────────── the owner ─────────────────────────────
@@ -322,9 +326,10 @@ export class RemittancesService {
 
   /** Sends the owner a code on WhatsApp to confirm or refuse this remittance. */
   async sendCode(actor: CashActor, id: string) {
-    const row = await this.prisma.cashRemittance.findUnique({ where: { id }, select: { status: true } });
+    const row = await this.prisma.cashRemittance.findUnique({ where: { id }, select: { status: true, kind: true } });
     if (!row) throw new NotFoundException('التوريد غير موجود');
     if (row.status !== 'PENDING') throw new ConflictException('هذا التوريد ليس بانتظار التأكيد');
+    if (!OWNER_CONFIRMS.includes(row.kind)) throw new ConflictException(NOT_OWNERS);
     if (!(await this.codeRequired())) return { sent: false, required: false };
     const me = await this.prisma.user.findUnique({ where: { id: actor.userId }, select: { phone: true } });
     if (!me?.phone) throw new ConflictException('لا يوجد رقم جوال في حسابك لإرسال الرمز');
@@ -358,49 +363,60 @@ export class RemittancesService {
   async confirm(actor: CashActor, id: string, dto: { receivedAmount?: number; code?: string }) {
     const via = await this.proveOwner(actor, id, dto.code);
     return this.prisma.$transaction(async (tx) => {
-      const row = await tx.cashRemittance.findUnique({ where: { id }, select: { status: true, amount: true, number: true, createdById: true, branch: { select: { name: true } } } });
-      if (!row) throw new NotFoundException('التوريد غير موجود');
+      const row = await this.lockedRow(tx, id);
       if (row.status !== 'PENDING') throw new ConflictException('هذا التوريد ليس بانتظار التأكيد');
+      if (!OWNER_CONFIRMS.includes(row.kind)) throw new ConflictException(NOT_OWNERS);
       const received = toHalalas(dto.receivedAmount ?? Number(row.amount));
       const difference = received - toHalalas(row.amount);
-      await tx.cashRemittance.update({
-        where: { id },
-        data: {
-          status: difference === 0 ? 'RECEIVED' : 'DIFFERENCE',
-          receivedAmount: toSar(received),
-          difference: toSar(difference),
-          confirmedVia: via,
-          confirmedById: actor.userId,
-          confirmedByName: actor.name ?? null,
-          confirmedAt: new Date(),
-        },
+      await this.updatePending(tx, id, ['PENDING'], {
+        status: difference === 0 ? 'RECEIVED' : 'DIFFERENCE',
+        receivedAmount: toSar(received),
+        difference: toSar(difference),
+        confirmedVia: via,
+        confirmedById: actor.userId,
+        confirmedByName: actor.name ?? null,
+        confirmedAt: new Date(),
       });
       if (difference !== 0) await this.notifyDifference(tx, row, difference);
       return { success: true };
     }, TX_OPTIONS);
   }
 
+  /**
+   * Reads a remittance for the owner's or the accountant's decision; a city box's transfer takes the City lock first, the
+   * lock its withdrawal takes, so the two cannot interleave.
+   */
+  private async lockedRow(tx: Prisma.TransactionClient, id: string) {
+    const head = await tx.cashRemittance.findUnique({ where: { id }, select: { kind: true, cityId: true } });
+    if (!head) throw new NotFoundException('التوريد غير موجود');
+    if (head.cityId && (head.kind === 'CITY_TO_OWNER' || head.kind === 'CITY_TO_BANK')) await this.cityBox.lockCity(tx, head.cityId);
+    return tx.cashRemittance.findUniqueOrThrow({ where: { id }, select: { status: true, kind: true, serial: true, method: true, amount: true, number: true, createdById: true, branch: { select: { name: true } } } });
+  }
+
+  /** Updates the remittance only while it is still in one of `from`; a withdrawal or another decision that won is a 409. */
+  private async updatePending(tx: Prisma.TransactionClient, id: string, from: RemittanceStatus[], data: Prisma.CashRemittanceUpdateManyMutationInput) {
+    const updated = await tx.cashRemittance.updateMany({ where: { id, status: { in: from } }, data });
+    if (updated.count === 0) throw new ConflictException('تغيّرت حالة هذا التوريد للتو (سُحب أو أُكّد)، حدّث الصفحة');
+  }
+
   /** The owner says nothing reached him: the whole amount stays on whoever made the remittance until explained. */
   async reject(actor: CashActor, id: string, dto: { reason: string; code?: string }) {
     const via = await this.proveOwner(actor, id, dto.code);
     return this.prisma.$transaction(async (tx) => {
-      const row = await tx.cashRemittance.findUnique({ where: { id }, select: { status: true, amount: true, number: true, createdById: true, branch: { select: { name: true } } } });
-      if (!row) throw new NotFoundException('التوريد غير موجود');
+      const row = await this.lockedRow(tx, id);
       if (row.status !== 'PENDING') throw new ConflictException('هذا التوريد ليس بانتظار التأكيد');
-      await tx.cashRemittance.update({
-        where: { id },
-        data: {
-          status: 'REJECTED',
-          receivedAmount: 0,
-          difference: toSar(-toHalalas(row.amount)),
-          rejectReason: dto.reason,
-          confirmedVia: via,
-          confirmedById: actor.userId,
-          confirmedByName: actor.name ?? null,
-          confirmedAt: new Date(),
-        },
+      if (!OWNER_CONFIRMS.includes(row.kind)) throw new ConflictException(NOT_OWNERS);
+      await this.updatePending(tx, id, ['PENDING'], {
+        status: 'REJECTED',
+        receivedAmount: 0,
+        difference: toSar(-toHalalas(row.amount)),
+        rejectReason: dto.reason,
+        confirmedVia: via,
+        confirmedById: actor.userId,
+        confirmedByName: actor.name ?? null,
+        confirmedAt: new Date(),
       });
-      const values = { senderName: actor.name ?? 'المالك', branchName: row.branch.name, remittanceNumber: remittanceCode(row.number), amount: formatSar(Number(row.amount)), rejectReason: dto.reason };
+      const values = { senderName: actor.name ?? 'المالك', branchName: row.branch?.name ?? 'صندوق المدينة', remittanceNumber: row.serial ?? remittanceCode(row.number), amount: formatSar(Number(row.amount)), rejectReason: dto.reason };
       await this.notifications.toUser(tx, 'REMITTANCE_REJECTED', row.createdById, values);
       await this.notifications.toStaff(tx, 'REMITTANCE_REJECTED', ['remittances.match'], values, { exceptUserId: row.createdById });
       return { success: true };
@@ -412,22 +428,18 @@ export class RemittancesService {
   /** A deposit checked against the bank statement: the amount the bank shows settles it, and any gap is a difference. */
   async match(actor: CashActor, id: string, bankAmount: number) {
     return this.prisma.$transaction(async (tx) => {
-      const row = await tx.cashRemittance.findUnique({ where: { id }, select: { status: true, method: true, amount: true, number: true, createdById: true, branch: { select: { name: true } } } });
-      if (!row) throw new NotFoundException('التوريد غير موجود');
-      if (row.method !== 'BANK_DEPOSIT') throw new ConflictException('المطابقة مع البنك للإيداعات البنكية فقط');
+      const row = await this.lockedRow(tx, id);
+      if (row.method !== 'BANK_DEPOSIT' || CITY_KINDS.includes(row.kind)) throw new ConflictException('المطابقة مع البنك للإيداعات البنكية فقط');
       if (row.status !== 'PENDING' && row.status !== 'RECEIVED') throw new ConflictException('هذا التوريد طوبق أو أُغلق مسبقًا');
       const difference = toHalalas(bankAmount) - toHalalas(row.amount);
-      await tx.cashRemittance.update({
-        where: { id },
-        data: {
-          status: difference === 0 ? 'MATCHED' : 'DIFFERENCE',
-          receivedAmount: bankAmount,
-          difference: toSar(difference),
-          confirmedVia: 'BANK',
-          confirmedById: actor.userId,
-          confirmedByName: actor.name ?? null,
-          confirmedAt: new Date(),
-        },
+      await this.updatePending(tx, id, ['PENDING', 'RECEIVED'], {
+        status: difference === 0 ? 'MATCHED' : 'DIFFERENCE',
+        receivedAmount: bankAmount,
+        difference: toSar(difference),
+        confirmedVia: 'BANK',
+        confirmedById: actor.userId,
+        confirmedByName: actor.name ?? null,
+        confirmedAt: new Date(),
       });
       if (difference !== 0) await this.notifyDifference(tx, row, difference);
       return { success: true };
@@ -447,10 +459,10 @@ export class RemittancesService {
     return { success: true };
   }
 
-  private async notifyDifference(tx: Prisma.TransactionClient, row: { number: number; amount: Prisma.Decimal; createdById: string; branch: { name: string } }, difference: number) {
+  private async notifyDifference(tx: Prisma.TransactionClient, row: { number: number; serial?: string | null; amount: Prisma.Decimal; createdById: string; branch: { name: string } | null }, difference: number) {
     const values = {
-      branchName: row.branch.name,
-      remittanceNumber: remittanceCode(row.number),
+      branchName: row.branch?.name ?? 'صندوق المدينة',
+      remittanceNumber: row.serial ?? remittanceCode(row.number),
       amount: formatSar(Number(row.amount)),
       differenceAmount: `${difference > 0 ? '+' : '-'}${formatSar(toSar(Math.abs(difference)))}`,
     };
@@ -460,16 +472,28 @@ export class RemittancesService {
 
   // ───────────────────────────── for the settlement ─────────────────────────────
 
-  /** Each branch's remittances made in a period (halalas), whatever came of them, and those still unexplained. */
+  /**
+   * Each branch's remittances made in a period (halalas), whatever came of them (cash that left the branch: to its city box,
+   * the owner or the bank), each city box's sent to the owner or the bank, and those still waiting or unexplained.
+   */
   async periodFigures(range: { gte: Date; lt: Date }) {
-    const [made, open, unexplained] = await Promise.all([
-      this.prisma.cashRemittance.groupBy({ by: ['branchId'], where: { status: { in: LIVE }, createdAt: range }, _sum: { amount: true } }),
+    const [made, byCity, open, openOwner, openCity, unexplained] = await Promise.all([
+      this.prisma.cashRemittance.groupBy({ by: ['branchId'], where: { branchId: { not: null }, status: { in: LIVE }, createdAt: range }, _sum: { amount: true } }),
+      this.prisma.cashRemittance.groupBy({ by: ['cityId'], where: { kind: { in: ['CITY_TO_OWNER', 'CITY_TO_BANK'] }, status: { in: LIVE }, createdAt: range }, _sum: { amount: true } }),
       this.prisma.cashRemittance.aggregate({ where: { status: 'PENDING' }, _sum: { amount: true }, _count: true }),
+      this.prisma.cashRemittance.aggregate({ where: { status: 'PENDING', kind: { in: TO_OWNER_KINDS } }, _sum: { amount: true }, _count: true }),
+      this.prisma.cashRemittance.aggregate({ where: { status: 'PENDING', kind: { in: CITY_KINDS } }, _sum: { amount: true }, _count: true }),
       this.prisma.cashRemittance.count({ where: { status: { in: ['DIFFERENCE', 'REJECTED'] }, justifiedAt: null } }),
     ]);
     return {
       byBranch: new Map(made.map((row) => [row.branchId, halalas(row._sum.amount ?? 0)])),
+      byCity: new Map(byCity.map((row) => [row.cityId, halalas(row._sum.amount ?? 0)])),
+      /** Every transfer still on its way. */
       pending: { count: open._count, amount: halalas(open._sum.amount ?? 0) },
+      /** Waiting for the owner or the bank. */
+      pendingOwner: { count: openOwner._count, amount: halalas(openOwner._sum.amount ?? 0) },
+      /** Between branches and their city box. */
+      pendingCity: { count: openCity._count, amount: halalas(openCity._sum.amount ?? 0) },
       unexplained,
     };
   }

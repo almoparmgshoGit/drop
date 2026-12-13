@@ -33,7 +33,7 @@ export const MOVEMENT_LABELS: Record<CashMovementType, string> = {
   SALARY_PAYMENT: 'صرف راتب أو مستحقات',
   EXPENSE_PAYMENT: 'صرف مصروف (ثابت أو تشغيلي)',
   EXPENSE_REVERSAL: 'إلغاء سداد مصروف',
-  REMITTANCE_OUT: 'توريد للمالك أو البنك',
+  REMITTANCE_OUT: 'توريد لصندوق المدينة أو البنك',
   REMITTANCE_RETURN: 'إرجاع توريد ملغى',
   CASHIER_FLOAT: 'عهدة افتتاح لصندوق كاشير',
   CASHIER_HANDOVER: 'مستلم من صندوق كاشير',
@@ -41,6 +41,8 @@ export const MOVEMENT_LABELS: Record<CashMovementType, string> = {
   VOUCHER_IN: 'سند قبض نقدي (أو إلغاء سند صرف)',
   VOUCHER_OUT: 'سند صرف نقدي (أو إلغاء سند قبض)',
   TRIP_INCOME: 'إيراد رحلة نقدي من عهدة',
+  CITY_FUNDING_IN: 'تمويل من صندوق المدينة',
+  CITY_TRANSFER_OUT: 'تحويل لصندوق المدينة',
 };
 /** Which way a movement moves its drawer. */
 export const MOVEMENT_SIGN: Record<CashMovementType, 1 | -1> = {
@@ -61,6 +63,8 @@ export const MOVEMENT_SIGN: Record<CashMovementType, 1 | -1> = {
   VOUCHER_IN: 1,
   VOUCHER_OUT: -1,
   TRIP_INCOME: 1,
+  CITY_FUNDING_IN: 1,
+  CITY_TRANSFER_OUT: -1,
 };
 const BOOKING_STATUS: Record<string, [string, Variant]> = {
   PENDING: ['بانتظار الدفع', 'warning'],
@@ -120,10 +124,13 @@ export class BranchStatementDetailsService {
    * Every branch for whoever holds the drawers or the finance of every branch (and the owner and an admin); anyone else
    * only records of their own branch. Viewing closings or performance alone no longer opens other branches.
    */
-  private async assertBranch(actor: CashActor, branchId: string | null | undefined) {
+  private async assertBranch(actor: CashActor, branchId: string | null | undefined, cityId?: string | null) {
     const limit = await branchLimitOf(this.prisma, actor, ['cash.all_branches', FINANCE_ALL_BRANCHES]);
     if (limit.all) return;
-    if (!branchId || limit.branchId !== branchId) throw new ForbiddenException('هذا السجل خارج نطاق صلاحيتك');
+    // A branch of their cities (with an all-branches permission), or their own; a city box's record: one of their cities with every branch of it.
+    if (branchId && (limit.branchId === branchId || limit.branchIds.includes(branchId))) return;
+    if (!branchId && cityId && limit.cityIds.includes(cityId) && limit.branchIds.length > 1) return;
+    throw new ForbiddenException('هذا السجل خارج نطاق صلاحيتك');
   }
 
   async detail(actor: CashActor, kind: DetailKind, id: string): Promise<Detail> {
@@ -241,7 +248,7 @@ export class BranchStatementDetailsService {
     if (!row) throw new NotFoundException('الحركة غير موجودة');
     await this.assertBranch(actor, row.session.branchId);
     const [remittance, fixedPayment, employee, cashier] = await Promise.all([
-      row.remittanceId ? this.prisma.cashRemittance.findUnique({ where: { id: row.remittanceId }, select: { id: true, number: true, status: true, amount: true } }) : null,
+      row.remittanceId ? this.prisma.cashRemittance.findUnique({ where: { id: row.remittanceId }, select: { id: true, number: true, serial: true, status: true, amount: true } }) : null,
       row.fixedPaymentId ? this.prisma.fixedExpensePayment.findUnique({ where: { id: row.fixedPaymentId }, select: { id: true, number: true, period: true, expense: { select: { title: true } } } }) : null,
       row.employeeId ? this.prisma.user.findUnique({ where: { id: row.employeeId }, select: { name: true } }) : null,
       row.cashierSessionId ? this.prisma.cashSession.findUnique({ where: { id: row.cashierSessionId }, select: { id: true, holderName: true, kind: true } }) : null,
@@ -250,7 +257,7 @@ export class BranchStatementDetailsService {
     if (row.booking) related.push({ cells: ['حجز', row.booking.bookingReference, `${row.booking.user?.name ?? '—'} · باعه ${row.booking.createdByName ?? '—'}`, money(row.booking.totalPrice)], open: { kind: 'booking', id: row.booking.id } });
     if (row.custody) related.push({ cells: ['عهدة', custodyCode(row.custody.number), `${row.custody.recipientName ?? '—'} · ${row.custody.purpose}`, money(row.custody.amount)], open: { kind: 'custody', id: row.custody.id } });
     if (row.advance) related.push({ cells: ['سلفة', `ADV-${row.advance.number}`, `${row.advance.user.name ?? '—'} · ${row.advance.reason}`, money(row.advance.amount)] });
-    if (remittance) related.push({ cells: ['توريد', remittanceCode(remittance.number), REMITTANCE_STATUS[remittance.status]?.[0] ?? remittance.status, money(remittance.amount)], open: { kind: 'remittance', id: remittance.id } });
+    if (remittance) related.push({ cells: ['توريد', remittance.serial ?? remittanceCode(remittance.number), REMITTANCE_STATUS[remittance.status]?.[0] ?? remittance.status, money(remittance.amount)], open: { kind: 'remittance', id: remittance.id } });
     if (fixedPayment) related.push({ cells: ['مصروف ثابت', `FP-${String(fixedPayment.number).padStart(3, '0')}`, `${fixedPayment.expense.title} · عن ${fixedPayment.period}`, null], open: { kind: 'fixed', id: fixedPayment.id } });
     if (cashier) related.push({ cells: ['صندوق كاشير', null, boxName(cashier), null], open: { kind: 'session', id: cashier.id } });
     const sign = MOVEMENT_SIGN[row.type];
@@ -312,15 +319,15 @@ export class BranchStatementDetailsService {
       },
     });
     if (!row) throw new NotFoundException('التوريد غير موجود');
-    await this.assertBranch(actor, row.branchId);
+    await this.assertBranch(actor, row.branchId, row.cityId);
     const drawers = await Promise.all(
       row.sessions
         .sort((a, b) => a.session.businessDate.getTime() - b.session.businessDate.getTime())
         .map(async (link) => ({ session: link.session, net: sar(await this.cash.sessionNet(this.prisma, link.session)) })),
     );
     return {
-      title: `التوريد ${remittanceCode(row.number)}`,
-      subtitle: `${row.branch.name} · عن ${day(row.fromDate)}${row.toDate.getTime() !== row.fromDate.getTime() ? ` إلى ${day(row.toDate)}` : ''}`,
+      title: `التوريد ${row.serial ?? remittanceCode(row.number)}`,
+      subtitle: `${row.branch?.name ?? 'صندوق المدينة'} · عن ${day(row.fromDate)}${row.toDate.getTime() !== row.fromDate.getTime() ? ` إلى ${day(row.toDate)}` : ''}`,
       badge: badge(REMITTANCE_STATUS, row.status),
       fields: [
         { label: 'المبلغ المعلن', value: money(row.amount), kind: 'money' },
@@ -358,11 +365,17 @@ export class BranchStatementDetailsService {
       include: { branch: { select: { name: true } }, trip: { select: { tripCode: true } }, attachments: { select: { fileName: true } } },
     });
     if (!row) throw new NotFoundException('المصروف غير موجود');
-    await this.assertBranch(actor, row.branchId);
+    await this.assertBranch(actor, row.branchId, row.cityId);
     return {
       title: `المصروف EX-${String(row.number).padStart(3, '0')}`,
       subtitle: `${CATEGORY[row.category] ?? row.category} · ${row.branch?.name ?? 'الإدارة العامة'}`,
-      badge: row.voidedAt ? { label: 'ملغى', variant: 'danger' } : { label: 'مسجّل', variant: 'success' },
+      badge: row.voidedAt
+        ? { label: 'ملغى', variant: 'danger' }
+        : row.status === 'PENDING_APPROVAL'
+          ? { label: 'بانتظار الاعتماد', variant: 'warning' }
+          : row.status === 'REJECTED'
+            ? { label: 'مرفوض', variant: 'danger' }
+            : { label: 'مسجّل', variant: 'success' },
       fields: [
         { label: 'المبلغ', value: money(row.amount), kind: 'money' },
         { label: 'منها ضريبة', value: money(row.vat), kind: 'money' },
@@ -537,6 +550,98 @@ export class BranchStatementDetailsService {
     };
   }
 
+  /**
+   * For each drawer movement: where its cash came from or went to (the customer, the supplier, the employee…) and why
+   * (the booking and its trip, the expense and its item, the voucher's description), so a box's log reads on its own.
+   */
+  async movementSources(ids: string[]): Promise<Map<string, { source: string | null; reason: string | null }>> {
+    const result = new Map<string, { source: string | null; reason: string | null }>();
+    if (ids.length === 0) return result;
+    const rows = await this.prisma.cashMovement.findMany({
+      where: { id: { in: ids } },
+      select: {
+        id: true,
+        type: true,
+        employeeId: true,
+        generalExpenseId: true,
+        tripAccountEntryId: true,
+        fixedPaymentId: true,
+        voucherId: true,
+        marketerSettlementId: true,
+        cashierSessionId: true,
+        remittanceId: true,
+        handoverId: true,
+        booking: { select: { bookingReference: true, user: { select: { name: true, phone: true } }, trip: { select: { tripCode: true, origin: true, destination: true } } } },
+        stayBooking: { select: { reference: true, user: { select: { name: true, phone: true } }, hotel: { select: { name: true } } } },
+        custody: { select: { number: true, recipientName: true, purpose: true, trip: { select: { tripCode: true } } } },
+        advance: { select: { number: true, reason: true, user: { select: { name: true } } } },
+      },
+    });
+    const ofIds = (pick: (row: (typeof rows)[number]) => string | null) => [...new Set(rows.map(pick).filter((value): value is string => !!value))];
+    const [generals, entries, fixeds, vouchers, settlements, employees, cashierBoxes] = await Promise.all([
+      this.prisma.generalExpense.findMany({ where: { id: { in: ofIds((r) => r.generalExpenseId) } }, select: { id: true, number: true, category: true, description: true, supplierName: true, trip: { select: { tripCode: true } } } }),
+      this.prisma.tripAccountEntry.findMany({ where: { id: { in: ofIds((r) => r.tripAccountEntryId) } }, select: { id: true, supplierName: true, notes: true, category: { select: { name: true } }, trip: { select: { tripCode: true } } } }),
+      this.prisma.fixedExpensePayment.findMany({ where: { id: { in: ofIds((r) => r.fixedPaymentId) } }, select: { id: true, period: true, expense: { select: { title: true, lessorName: true } } } }),
+      this.prisma.financeVoucher.findMany({ where: { id: { in: ofIds((r) => r.voucherId) } }, select: { id: true, code: true, partyName: true, description: true } }),
+      this.prisma.marketerSettlement.findMany({ where: { id: { in: ofIds((r) => r.marketerSettlementId) } }, select: { id: true, number: true, marketer: { select: { name: true, code: true } } } }),
+      this.prisma.user.findMany({ where: { id: { in: ofIds((r) => r.employeeId) } }, select: { id: true, name: true } }),
+      this.prisma.cashSession.findMany({ where: { id: { in: ofIds((r) => r.cashierSessionId) } }, select: { id: true, holderName: true } }),
+    ]);
+    const customer = (user: { name: string | null; phone: string } | null | undefined) => (user ? [user.name, user.phone].filter(Boolean).join(' · ') : null);
+    const join = (...parts: (string | null | undefined)[]) => parts.filter(Boolean).join(' · ') || null;
+    for (const m of rows) {
+      let source: string | null = null;
+      let reason: string | null = null;
+      if (m.booking) {
+        source = customer(m.booking.user);
+        const trip = m.booking.trip ? `رحلة ${m.booking.trip.tripCode} (${m.booking.trip.origin} ← ${m.booking.trip.destination})` : null;
+        reason = join(`${m.type === 'BOOKING_REFUND' ? 'استرجاع حجز' : 'تحصيل حجز'} ${m.booking.bookingReference}`, trip, m.custody ? `عبر عهدة ${custodyCode(m.custody.number)} (${m.custody.recipientName ?? '—'})` : null);
+      } else if (m.stayBooking) {
+        source = customer(m.stayBooking.user);
+        reason = join(`${m.type === 'BOOKING_REFUND' ? 'استرجاع سكن' : 'تحصيل سكن'} ${m.stayBooking.reference}`, m.stayBooking.hotel?.name);
+      } else if (m.generalExpenseId) {
+        const e = generals.find((row) => row.id === m.generalExpenseId);
+        source = e?.supplierName ?? null;
+        reason = e ? join(`مصروف عام #${e.number}`, CATEGORY[e.category] ?? e.category, e.description, e.trip ? `رحلة ${e.trip.tripCode}` : null) : 'مصروف عام';
+      } else if (m.tripAccountEntryId) {
+        const e = entries.find((row) => row.id === m.tripAccountEntryId);
+        source = e?.supplierName ?? null;
+        reason = e ? join('مصروف رحلة', e.category.name, e.trip ? `رحلة ${e.trip.tripCode}` : null, e.notes) : 'مصروف رحلة';
+      } else if (m.fixedPaymentId) {
+        const e = fixeds.find((row) => row.id === m.fixedPaymentId);
+        source = e?.expense.lessorName ?? null;
+        reason = e ? join('مصروف ثابت', e.expense.title, `عن ${e.period}`) : 'مصروف ثابت';
+      } else if (m.voucherId) {
+        const v = vouchers.find((row) => row.id === m.voucherId);
+        source = v?.partyName ?? null;
+        reason = v ? join(`سند ${v.code}`, v.description) : 'سند';
+      } else if (m.marketerSettlementId) {
+        const s = settlements.find((row) => row.id === m.marketerSettlementId);
+        source = s ? `${s.marketer.name} (${s.marketer.code})` : null;
+        reason = 'تسليم عهدة مسوّق';
+      } else if (m.advance) {
+        source = m.advance.user?.name ?? null;
+        reason = join(m.type === 'ADVANCE_REPAYMENT' ? 'سداد سلفة' : 'سلفة', m.advance.reason);
+      } else if (m.custody) {
+        source = m.custody.recipientName;
+        reason = join(`${m.type === 'TRIP_INCOME' ? 'إيراد رحلة من عهدة' : 'عهدة'} ${custodyCode(m.custody.number)}`, m.custody.purpose, m.custody.trip ? `رحلة ${m.custody.trip.tripCode}` : null);
+      } else if (m.employeeId) {
+        source = employees.find((row) => row.id === m.employeeId)?.name ?? null;
+        reason = 'صرف راتب أو مستحقات';
+      } else if (m.cashierSessionId) {
+        const box = cashierBoxes.find((row) => row.id === m.cashierSessionId);
+        source = box ? `صندوق ${box.holderName ?? 'كاشير'}` : null;
+        reason = m.type === 'CASHIER_FLOAT' ? 'رصيد افتتاح صندوق الكاشير' : 'نقد مستلم من الكاشير';
+      } else if (m.handoverId) {
+        reason = m.type === 'CASHIER_HANDOVER_OUT' ? 'تسليم للصندوق الأساسي' : 'تسليم من الكاشير';
+      } else if (m.remittanceId) {
+        reason = m.type === 'REMITTANCE_RETURN' ? 'إرجاع توريد ملغى' : 'توريد للمالك أو البنك';
+      }
+      result.set(m.id, { source, reason });
+    }
+    return result;
+  }
+
   /** One drawer with its running balance from its opening, every movement, and the totals it closes on. */
   async box(id: string) {
     const session = await this.prisma.cashSession.findUnique({
@@ -549,9 +654,10 @@ export class BranchStatementDetailsService {
       },
     });
     if (!session) throw new NotFoundException('الصندوق غير موجود');
+    const sources = await this.movementSources(session.movements.map((m) => m.id));
     const remittances = await this.prisma.cashRemittance.findMany({
       where: { id: { in: session.movements.map((m) => m.remittanceId).filter((value): value is string => !!value) } },
-      select: { id: true, number: true },
+      select: { id: true, number: true, serial: true },
     });
     const cashiers = await this.prisma.cashSession.findMany({
       where: { id: { in: session.movements.map((m) => m.cashierSessionId).filter((value): value is string => !!value) } },
@@ -584,8 +690,11 @@ export class BranchStatementDetailsService {
         at: m.createdAt.toISOString(),
         type: m.type,
         label: MOVEMENT_LABELS[m.type],
-        reference: m.booking?.bookingReference ?? (m.custody ? custodyCode(m.custody.number) : remittance ? remittanceCode(remittance.number) : handover ? handoverCode(handover.number) : null),
-        party: m.custody?.recipientName ?? (handover ? handoverParty(handover) : cashier ? `صندوق ${cashier.holderName ?? 'كاشير'}` : null),
+        reference: m.booking?.bookingReference ?? (m.custody ? custodyCode(m.custody.number) : remittance ? (remittance.serial ?? remittanceCode(remittance.number)) : handover ? handoverCode(handover.number) : null),
+        party: m.custody?.recipientName ?? (handover ? handoverParty(handover) : cashier ? `صندوق ${cashier.holderName ?? 'كاشير'}` : (sources.get(m.id)?.source ?? null)),
+        /** Where the cash came from or went to, and why: the booking and its customer, the expense, the voucher… */
+        source: sources.get(m.id)?.source ?? null,
+        reason: sources.get(m.id)?.reason ?? null,
         amountIn: sign > 0 ? sar(amount) : 0,
         amountOut: sign < 0 ? sar(amount) : 0,
         balance: sar(running),
@@ -612,6 +721,7 @@ export class BranchStatementDetailsService {
       kind: session.kind,
       name: boxName(session),
       holder: session.holderName,
+      holderId: session.holderId,
       status: session.status,
       businessDate: day(session.businessDate)!,
       openedAt: iso(session.openedAt),

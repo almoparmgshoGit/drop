@@ -8,10 +8,11 @@ import { PrismaService } from '../../common/services/prisma.service';
 import { WalletService } from '../../common/services/wallet.service';
 import { applicableRule, daysUntil, parseCancellationRules } from '../../common/utils/cancellation-policy.util';
 import { halalas, paymentFigures } from '../../common/utils/payment.util';
+import { recordIntercityDue } from '../../common/utils/intercity.util';
 import { startOfRiyadhMonth } from '../../common/utils/time.util';
 import { bookingTypeLabel } from '../../common/utils/booking-kinds.util';
 import { cityBookingsWhere, loadCityScope } from '../../common/utils/branch-city.util';
-import { FINANCE_ALL_BRANCHES, ScopedActor, branchLimitOf } from '../../common/utils/branch-scope.util';
+import { FINANCE_ALL_BRANCHES, ScopedActor, branchLimitOf, scopedBranchIds } from '../../common/utils/branch-scope.util';
 import { CashActor, CashService } from '../cash/cash.service';
 import { CancellationsQuery, CancellationTab, ExecuteRefundDto, MoveRefundToWalletDto, PAGE_SIZE } from './payments.dto';
 
@@ -88,12 +89,21 @@ export class CancellationsService {
    * the bookings on their cities' trips. An employee of the head office (no branch) handles the bookings with no branch,
    * the app's among them. No actor (an internal caller): no limit.
    */
-  private async reach(actor?: ScopedActor | null): Promise<Prisma.BookingWhereInput> {
-    const limit = await branchLimitOf(this.prisma, actor, [FINANCE_ALL_BRANCHES, 'bookings.all_branches']);
-    if (limit.all || !actor) return {};
+  private async reach(actor?: ScopedActor | null, cityId?: string): Promise<Prisma.BookingWhereInput> {
+    const keys = [FINANCE_ALL_BRANCHES, 'bookings.all_branches'];
+    // One city (checked against the employee's cities): the bookings its branches or its app sold.
+    const city: Prisma.BookingWhereInput[] = [];
+    if (cityId) {
+      const ids = (await scopedBranchIds(this.prisma, actor, { cityId }, keys)) ?? [];
+      city.push({ OR: [{ branchId: { in: ids } }, { branchId: null, sellingCityId: cityId }] });
+    }
+    const limit = await branchLimitOf(this.prisma, actor, keys);
+    if (limit.all || !actor) return city.length ? { AND: city } : {};
     const scope = await loadCityScope(this.prisma, actor.userId);
     const marketers: Prisma.BookingWhereInput = { branchId: null, marketerId: { not: null } };
-    return { AND: [{ OR: [{ branchId: limit.branchId }, marketers, ...cityBookingsWhere(scope)] }] };
+    // Every branch of the employee's cities with an «all branches» permission, otherwise their own.
+    const branches: Prisma.BookingWhereInput = limit.branchIds.length ? { branchId: { in: limit.branchIds } } : { branchId: limit.branchId };
+    return { AND: [{ OR: [branches, marketers, ...cityBookingsWhere(scope)] }, ...city] };
   }
 
   /** One booking's request, refused when it lies outside the employee's reach (a missing booking stays not found). */
@@ -104,8 +114,8 @@ export class CancellationsService {
     if (await this.prisma.booking.count({ where: { id: bookingId } })) throw new ForbiddenException('هذا الحجز خارج نطاق فرعك');
   }
 
-  async counts(actor?: ScopedActor | null) {
-    const reach = await this.reach(actor);
+  async counts(actor?: ScopedActor | null, cityId?: string) {
+    const reach = await this.reach(actor, cityId);
     const [review, refunding, finished, reviewedThisMonth] = await Promise.all([
       this.prisma.booking.count({ where: { AND: [reach, TAB_WHERE.review] } }),
       this.prisma.booking.count({ where: { AND: [reach, TAB_WHERE.refunding] } }),
@@ -118,7 +128,7 @@ export class CancellationsService {
   async list(query: CancellationsQuery, actor?: ScopedActor | null) {
     const tab = query.tab ?? 'review';
     const page = query.page ?? 1;
-    const where: Prisma.BookingWhereInput = { AND: [await this.reach(actor), TAB_WHERE[tab]] };
+    const where: Prisma.BookingWhereInput = { AND: [await this.reach(actor, query.cityId), TAB_WHERE[tab]] };
     const [rows, total, counts] = await Promise.all([
       this.prisma.booking.findMany({
         where,
@@ -262,6 +272,8 @@ export class CancellationsService {
         after: { amount: Number(found.amount), method: found.method, reference: dto.gatewayReference ?? null },
         ip,
       });
+      // The money a refund took back no longer counts in what one city owes another for the trip.
+      await recordIntercityDue(tx, found.bookingId, 'استرداد');
       await this.notifications.toBookingOwners(tx, 'REFUND_COMPLETED', [found.bookingId], { amount: formatSar(found.amount), refundMethod: refundMethodLabel(found.method) });
       return toRefund(row);
     }, TX_OPTIONS);
@@ -295,6 +307,8 @@ export class CancellationsService {
       await tx.booking.update({ where: { id: found.bookingId }, data: { refundAmount: { increment: amount } } });
       await this.invoices.credit(tx, { bookingId: found.bookingId, amount: halalas(amount), reason: 'استرداد إلى المحفظة', actorId: actor.userId });
       await this.events.record(tx, { bookingId: found.bookingId, action: 'REFUND_MOVED_TO_WALLET', actorId: actor.userId, reason: dto.reason, after: { amount, method: found.method }, ip });
+      // The money a refund took back no longer counts in what one city owes another for the trip.
+      await recordIntercityDue(tx, found.bookingId, 'استرداد');
       await this.notifications.toBookingOwners(tx, 'REFUND_COMPLETED', [found.bookingId], { amount: formatSar(amount), refundMethod: 'محفظتك' });
       return { success: true };
     }, TX_OPTIONS);

@@ -20,6 +20,12 @@ export class ReportRangeQuery {
   @MaxLength(64)
   branchId?: string;
 
+  /** A city: the bookings of its branches (and its app sales); for trip reports, the trips it owns. Checked against the employee's cities. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  cityId?: string;
+
   @IsOptional()
   @IsEnum(BookingSource)
   source?: BookingSource;
@@ -56,6 +62,18 @@ export class ReportRangeQuery {
    * bookings (no branch either) count as the head office's. undefined: no limit.
    */
   limitBranchId?: string | null;
+
+  /**
+   * Set by the controller only: the branches the report is held to (an employee's city branches, or the city/branch the
+   * filter names). null is the head office's own bookings; undefined: no limit. Replaces limitBranchId.
+   */
+  limitBranchIds?: string[] | null;
+
+  /** Set by the controller only: cities whose app and online sales (no branch) also count (Booking.sellingCityId). */
+  limitCityIds?: string[];
+
+  /** Set by the controller only: the cities whose own trips the trip reports keep (Trip.ownerCityId). */
+  tripCityIds?: string[];
 }
 
 export const RECORD_KINDS = ['bookings', 'trips', 'payments'] as const;

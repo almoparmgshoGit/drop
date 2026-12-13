@@ -362,6 +362,15 @@ export class CreateTripDto {
   @MaxLength(30)
   tripCode?: string;
 
+  /**
+   * The city that owns the trip («مدينة الرحلة»): its profit, closing and inter-city dues. Only an employee with every
+   * city (cities.all) may choose it; otherwise it is the city of the employee's branch.
+   */
+  @IsOptional()
+  @IsString()
+  @MaxLength(60)
+  ownerCityId?: string;
+
   @IsOptional()
   @IsString()
   @MaxLength(150)
@@ -831,6 +840,12 @@ export class AdminTripsQuery {
   @IsOptional()
   @IsIn(['only'])
   hidden?: 'only';
+
+  /** The city that owns the trips (Trip.ownerCityId); checked against the employee's cities. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(60)
+  cityId?: string;
 }
 
 export class AdminOccupancyQuery {

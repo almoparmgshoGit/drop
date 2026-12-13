@@ -2,7 +2,8 @@ import { Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { customerValues, customerWording, MessageLanguage, NOTIFICATION_CATALOG, NotificationEvent, NotificationValues, renderTemplate, toWhatsAppParam } from '../notification-catalog';
 import { readWordings, Wording } from '../message-languages';
-import { Permission, permissionsOf } from '../permissions';
+import { EXTRA_RANKS_SELECT, Permission, holdsPermissionWhere, permissionsOf } from '../permissions';
+import { CITIES_ALL } from '../utils/city-scope.util';
 import { formatRiyadhDate, formatRiyadhTime } from '../utils/time.util';
 import { randomUUID } from 'crypto';
 import { PushService } from './push.service';
@@ -250,17 +251,37 @@ export class NotificationsService {
     );
   }
 
-  /** Staff holding any of these permissions, except whoever caused the event. */
-  private async holders(db: Db, permissions: Permission[], exceptUserId?: string) {
+  /**
+   * Staff holding any of these permissions, except whoever caused the event. With cityId: only that city's staff (its
+   * branches' employees and its managers and treasurers) and whoever reaches every city (admins, cities.all).
+   */
+  private async holders(db: Db, permissions: Permission[], exceptUserId?: string, cityId?: string) {
     const staff = await db.user.findMany({
       where: {
         // Admins hold every permission without it being listed on a rank.
-        OR: [{ role: 'ADMIN' }, { role: { not: 'PASSENGER' }, OR: [{ rank: { permissions: { hasSome: permissions } } }, { rank: { job: { permissions: { hasSome: permissions } } } }, { extraPermissions: { hasSome: permissions } }] }],
+        ...holdsPermissionWhere(permissions),
         NOT: [...(exceptUserId ? [{ id: exceptUserId }] : []), { driverProfile: { is: { isActive: false } } }],
       },
-      select: { id: true, name: true, role: true, extraPermissions: true, revokedPermissions: true, rank: { select: { permissions: true, canSupervise: true, canDrive: true, job: { select: { permissions: true } } } } },
+      select: {
+        id: true,
+        name: true,
+        role: true,
+        extraPermissions: true,
+        revokedPermissions: true,
+        rank: { select: { permissions: true, canSupervise: true, canDrive: true, job: { select: { permissions: true } } } },
+        extraRanks: EXTRA_RANKS_SELECT,
+        ...(cityId ? { branch: { select: { cityId: true } }, cityRoles: { where: { cityId }, select: { cityId: true } } } : {}),
+      },
     });
-    return staff.filter((user) => permissions.some((permission) => permissionsOf(user).includes(permission))).map(({ id, name }) => ({ id, name }));
+    return staff
+      .filter((user) => {
+        const held = permissionsOf(user);
+        if (!permissions.some((permission) => held.includes(permission))) return false;
+        if (!cityId || held.includes(CITIES_ALL)) return true;
+        const inCity = user as { branch?: { cityId: string } | null; cityRoles?: { cityId: string }[] };
+        return inCity.branch?.cityId === cityId || !!inCity.cityRoles?.length;
+      })
+      .map(({ id, name }) => ({ id, name }));
   }
 
   /** Whoever watches every branch, plus the employees of the branch this happened in. */
@@ -287,8 +308,15 @@ export class NotificationsService {
     await this.send(db, event, staff.map((user) => ({ user, values, bookingId, tripId: booking.tripId })));
   }
 
-  async toStaff(db: Db, event: NotificationEvent, permissions: Permission[], values: NotificationValues, options: { exceptUserId?: string; tripId?: string; reportId?: string } = {}) {
-    const staff = await this.holders(db, permissions, options.exceptUserId);
+  /** cityId: only that city's staff and whoever reaches every city (a city box's transfers, a city's expenses). */
+  async toStaff(
+    db: Db,
+    event: NotificationEvent,
+    permissions: Permission[],
+    values: NotificationValues,
+    options: { exceptUserId?: string; tripId?: string; reportId?: string; cityId?: string } = {},
+  ) {
+    const staff = await this.holders(db, permissions, options.exceptUserId, options.cityId);
     const trip = options.tripId ? await db.trip.findUniqueOrThrow({ where: { id: options.tripId }, select: TRIP_CONTEXT }) : null;
     const all = { ...(trip && tripValues(trip)), ...values };
     await this.send(db, event, staff.map((user) => ({ user, values: all, tripId: options.tripId, reportId: options.reportId })));

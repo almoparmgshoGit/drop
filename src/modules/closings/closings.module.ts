@@ -10,6 +10,10 @@ import { FinancialIndicatorsService } from './financial-indicators.service';
 import { FixedExpensesService } from './fixed-expenses.service';
 import { GeneralExpensesService } from './general-expenses.service';
 import { RemittancesService } from './remittances.service';
+import { CashActivityService } from './cash-activity.service';
+import { ExpenseItemsController } from './expense-items.controller';
+import { ExpenseItemsService } from './expense-items.service';
+import { ExpensePolicyService } from './expense-policy.service';
 import { BranchStatementController, CashBoxLogController, FixedExpensesController, RemittancesController, SettlementController } from './settlement.controller';
 import { SettlementService } from './settlement.service';
 
@@ -19,8 +23,9 @@ import { SettlementService } from './settlement.service';
  */
 @Module({
   imports: [CashModule],
-  controllers: [ClosingsController, GeneralExpensesController, SettlementController, RemittancesController, FixedExpensesController, BranchStatementController, CashBoxLogController],
+  controllers: [ClosingsController, GeneralExpensesController, SettlementController, RemittancesController, FixedExpensesController, BranchStatementController, CashBoxLogController, ExpenseItemsController],
   // Both depend only on the shared services, so they are provided here rather than exported from their own modules.
-  providers: [ClosingsService, GeneralExpensesService, TripAccountsService, BusAccountsService, FixedExpensesService, RemittancesService, SettlementService, FinancialIndicatorsService, BranchStatementService, BranchStatementDetailsService],
+  providers: [ClosingsService, GeneralExpensesService, TripAccountsService, BusAccountsService, FixedExpensesService, RemittancesService, SettlementService, FinancialIndicatorsService, BranchStatementService, BranchStatementDetailsService, CashActivityService, ExpenseItemsService, ExpensePolicyService],
+  exports: [ExpenseItemsService, ExpensePolicyService],
 })
 export class ClosingsModule {}

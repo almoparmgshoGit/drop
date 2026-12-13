@@ -1,7 +1,7 @@
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { FixedExpenseCycle, FixedPaymentSource, GeneralExpenseCategory, Prisma } from '@prisma/client';
 import { PrismaService } from '../../common/services/prisma.service';
-import { assertBranchRecord, branchLimitOf, FINANCE_ALL_BRANCHES, ScopedActor } from '../../common/utils/branch-scope.util';
+import { assertBranchRecord, FINANCE_ALL_BRANCHES, ScopedActor, scopedBranchIds } from '../../common/utils/branch-scope.util';
 import { halalas } from '../../common/utils/payment.util';
 import { riyadhDate } from '../../common/utils/time.util';
 import { toHalalas, toSar } from '../bookings/bookings.service';
@@ -106,10 +106,13 @@ export class FixedExpensesService {
 
   // ───────────────────────────── contracts ─────────────────────────────
 
-  /** The contracts an employee may see: every one, or only their branch's (the head office's: those without a branch). */
-  private async contractScope(actor?: ScopedActor): Promise<Prisma.FixedExpenseWhereInput> {
-    const limit = await branchLimitOf(this.prisma, actor, FINANCE_ALL_BRANCHES);
-    return limit.all ? {} : { branchId: limit.branchId };
+  /**
+   * The contracts an employee may see: every one, every branch of their cities, or only their branch's (the head office's:
+   * those without a branch); narrowed to one city's branches when asked.
+   */
+  private async contractScope(actor?: ScopedActor, cityId?: string | null): Promise<Prisma.FixedExpenseWhereInput> {
+    const ids = await scopedBranchIds(this.prisma, actor, { cityId: cityId || undefined }, FINANCE_ALL_BRANCHES);
+    return ids === undefined ? {} : ids === null ? { branchId: null } : { branchId: { in: ids } };
   }
 
   /** Refuses a contract of another branch to an employee held to their own. */
@@ -120,10 +123,10 @@ export class FixedExpensesService {
     return found;
   }
 
-  async list(actor?: ScopedActor) {
+  async list(actor?: ScopedActor, cityId?: string | null) {
     const today = riyadhDate(new Date());
     await this.ensurePostings();
-    const scope = await this.contractScope(actor);
+    const scope = await this.contractScope(actor, cityId);
     const limited = Object.keys(scope).length > 0;
     const [contracts, payments, ownerDebt] = await Promise.all([
       this.prisma.fixedExpense.findMany({
@@ -314,10 +317,10 @@ export class FixedExpensesService {
    * What falls due, contract by contract: each cycle's payment on its due day, from the month the contract was entered up to
    * 90 days ahead, less what was already paid against it, and a contract's renewal once its end is near.
    */
-  async dues(actor?: ScopedActor) {
+  async dues(actor?: ScopedActor, cityId?: string | null) {
     const today = riyadhDate(new Date());
     const horizon = riyadhDate(new Date(Date.now() + 90 * DAY_MS));
-    const scope = await this.contractScope(actor);
+    const scope = await this.contractScope(actor, cityId);
     const [contracts, payments] = await Promise.all([
       this.prisma.fixedExpense.findMany({ where: { ...scope, OR: [{ stoppedAt: null }, { stoppedAt: { gte: new Date(`${today}T00:00:00Z`) } }] }, include: { branch: { select: { name: true } } } }),
       this.prisma.fixedExpensePayment.findMany({ where: { voidedAt: null }, select: { expenseId: true, period: true, amount: true } }),
@@ -406,10 +409,10 @@ export class FixedExpensesService {
   }
 
   /** Posting and paying side by side for the office rents, this month and the two after it. */
-  async schedule(from = riyadhDate(new Date()).slice(0, 7), actor?: ScopedActor) {
+  async schedule(from = riyadhDate(new Date()).slice(0, 7), actor?: ScopedActor, cityId?: string | null) {
     await this.ensurePostings();
     const months = [from, addMonths(from, 1), addMonths(from, 2)];
-    const scope = await this.contractScope(actor);
+    const scope = await this.contractScope(actor, cityId);
     const contracts = await this.prisma.fixedExpense.findMany({
       where: { ...scope, category: 'OFFICE_RENT', stoppedAt: null },
       orderBy: { number: 'asc' },
@@ -453,8 +456,8 @@ export class FixedExpensesService {
 
   // ───────────────────────────── payments ─────────────────────────────
 
-  async payments(page = 1, actor?: ScopedActor) {
-    const scope = await this.contractScope(actor);
+  async payments(page = 1, actor?: ScopedActor, cityId?: string | null) {
+    const scope = await this.contractScope(actor, cityId);
     const where: Prisma.FixedExpensePaymentWhereInput = Object.keys(scope).length ? { expense: scope } : {};
     const [rows, total] = await Promise.all([
       this.prisma.fixedExpensePayment.findMany({

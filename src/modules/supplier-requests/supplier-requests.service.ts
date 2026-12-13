@@ -6,7 +6,7 @@ import { PrismaService } from '../../common/services/prisma.service';
 import { amountInWords } from '../../common/utils/invoice.util';
 import { formatRiyadhTime, riyadhDate, riyadhDaysRange } from '../../common/utils/time.util';
 import { CashActor } from '../cash/cash.service';
-import { assertBranchRecord, branchLimitOf, FINANCE_ALL_BRANCHES, ScopedActor } from '../../common/utils/branch-scope.util';
+import { assertBranchRecord, branchLimitOf, FINANCE_ALL_BRANCHES, NO_BRANCH, ScopedActor, scopedBranchIds } from '../../common/utils/branch-scope.util';
 import { CompaniesService } from '../finance-vouchers/companies.service';
 import { nextCode, peekCode } from '../finance-vouchers/vouchers.util';
 import { ConfirmRequestDto, GenerateRequestsDto, NextRequestCodeQuery, RequestLineDto, RequestsQuery, SupplierRequestDto, TripLinesQuery } from './supplier-requests.dto';
@@ -110,8 +110,9 @@ export class SupplierRequestsService {
   private async branchFor(actor: ScopedActor | null | undefined, dto: SupplierRequestDto) {
     const limit = await branchLimitOf(this.prisma, actor, FINANCE_ALL_BRANCHES);
     if (limit.all) return;
-    if (dto.branchId && dto.branchId !== limit.branchId) throw new ForbiddenException('هذا الفرع خارج نطاق صلاحيتك');
-    dto.branchId = limit.branchId ?? undefined;
+    // Any branch of their cities with finance.all_branches; otherwise always their own.
+    if (dto.branchId && dto.branchId !== limit.branchId && !limit.branchIds.includes(dto.branchId)) throw new ForbiddenException('هذا الفرع خارج نطاق صلاحيتك');
+    dto.branchId = dto.branchId ?? (limit.branchId && limit.branchId !== NO_BRANCH ? limit.branchId : undefined);
   }
 
   // ---------------------------------------------------------------- the form
@@ -119,7 +120,11 @@ export class SupplierRequestsService {
   async options(actor: CashActor) {
     const limit = await branchLimitOf(this.prisma, actor, FINANCE_ALL_BRANCHES);
     const [branches, hotels, busOffices, companies, trips, vatRate, types, me] = await Promise.all([
-      this.prisma.branch.findMany({ where: { isActive: true, ...(!limit.all && { id: limit.branchId ?? '__none__' }) }, orderBy: { createdAt: 'asc' }, select: { id: true, name: true, city: true } }),
+      this.prisma.branch.findMany({
+        where: { isActive: true, ...(!limit.all && { id: { in: limit.branchIds.length ? limit.branchIds : [limit.branchId ?? '__none__'] } }) },
+        orderBy: { createdAt: 'asc' },
+        select: { id: true, name: true, city: true },
+      }),
       this.prisma.hotel.findMany({ where: { isActive: true }, orderBy: { name: 'asc' }, select: { id: true, name: true, city: true, contactName: true, phone: true } }),
       this.prisma.busOffice.findMany({ where: { isActive: true }, orderBy: { name: 'asc' }, select: { id: true, name: true, phone: true, contactName: true } }),
       this.prisma.clientCompany.findMany({ where: { isActive: true }, orderBy: { name: 'asc' }, select: { id: true, name: true, vatNumber: true, phone: true, contactName: true, city: true } }),
@@ -228,8 +233,9 @@ export class SupplierRequestsService {
 
   async list(query: RequestsQuery, actor?: ScopedActor) {
     const where: Prisma.SupplierRequestWhereInput = {};
-    const limit = await branchLimitOf(this.prisma, actor, FINANCE_ALL_BRANCHES);
-    if (!limit.all) where.branchId = limit.branchId;
+    // The branches in reach (every branch of the employee's cities with finance.all_branches), or one city's (checked).
+    const ids = await scopedBranchIds(this.prisma, actor, { cityId: query.cityId }, FINANCE_ALL_BRANCHES);
+    if (ids !== undefined) where.branchId = ids === null ? null : { in: ids };
     const today = riyadhDate(new Date());
     if (query.kind) where.kind = query.kind;
     if (query.status === 'EXPIRED') Object.assign(where, { kind: 'QUOTATION', status: 'SENT', replyBy: { lt: toDate(today) } });

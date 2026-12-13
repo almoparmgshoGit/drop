@@ -21,8 +21,8 @@ export class BranchesController {
   @Post()
   @RequirePermission('branches.manage')
   @ApiOperation({ summary: 'Add a branch' })
-  create(@Body() dto: SaveBranchDto) {
-    return this.branches.create(dto);
+  create(@Req() req, @Body() dto: SaveBranchDto) {
+    return this.branches.create(req.user, dto);
   }
 
   @Get(':id/performance')
@@ -42,8 +42,8 @@ export class BranchesController {
   @Patch(':id')
   @RequirePermission('branches.manage')
   @ApiOperation({ summary: "Edit a branch's details or deactivate it" })
-  update(@Param('id') id: string, @Body() dto: UpdateBranchDto) {
-    return this.branches.update(id, dto);
+  update(@Req() req, @Param('id') id: string, @Body() dto: UpdateBranchDto) {
+    return this.branches.update(req.user, id, dto);
   }
 
   @Put(':id/manager')

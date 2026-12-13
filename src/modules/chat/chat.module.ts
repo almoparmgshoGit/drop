@@ -6,7 +6,7 @@ import { Transform, Type } from 'class-transformer';
 import { IsBoolean, IsDateString, IsIn, IsInt, IsOptional, IsString, Length, Matches, Max, MaxLength, Min } from 'class-validator';
 import { RequirePermission, SkipAudit } from '../../common/decorators/auth.decorators';
 import { NotificationsService } from '../../common/services/notifications.service';
-import { permissionsOf } from '../../common/permissions';
+import { EXTRA_RANKS_SELECT, holdsPermissionWhere, permissionsOf } from '../../common/permissions';
 import { PrismaService } from '../../common/services/prisma.service';
 import { RealtimeService } from '../../common/services/realtime.service';
 import { paymentFigures } from '../../common/utils/payment.util';
@@ -522,10 +522,10 @@ export class ChatService {
         role: { not: 'PASSENGER' },
         blockedAt: null,
         NOT: { driverProfile: { is: { isActive: false } } },
-        OR: [{ role: 'ADMIN' }, { rank: { permissions: { has: 'chat.reply' } } }, { rank: { job: { permissions: { has: 'chat.reply' } } } }, { extraPermissions: { has: 'chat.reply' } }],
+        ...holdsPermissionWhere(['chat.reply']),
       },
       orderBy: { name: 'asc' },
-      select: { id: true, name: true, phone: true, role: true, extraPermissions: true, revokedPermissions: true, rank: { select: { name: true, permissions: true, canSupervise: true, canDrive: true, job: { select: { permissions: true } } } } },
+      select: { id: true, name: true, phone: true, role: true, extraPermissions: true, revokedPermissions: true, rank: { select: { name: true, permissions: true, canSupervise: true, canDrive: true, job: { select: { permissions: true } } } }, extraRanks: EXTRA_RANKS_SELECT },
     });
     return staff
       .filter((user) => permissionsOf(user).includes('chat.reply'))

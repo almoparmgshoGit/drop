@@ -3,7 +3,7 @@ import { Prisma } from '@prisma/client';
 import { transactionCode } from '../../common/services/payment-ledger.service';
 import { PrismaService } from '../../common/services/prisma.service';
 import { csvFile } from '../../common/utils/csv.util';
-import { FINANCE_ALL_BRANCHES, ScopedActor, branchLimitOf } from '../../common/utils/branch-scope.util';
+import { FINANCE_ALL_BRANCHES, ScopedActor, branchLimitOf, scopedBranchIds } from '../../common/utils/branch-scope.util';
 import { halalas } from '../../common/utils/payment.util';
 import { riyadhDaysRange, riyadhMonth, riyadhMonthRange } from '../../common/utils/time.util';
 import { PAGE_SIZE, PaymentState, PaymentsQuery } from './payments.dto';
@@ -61,9 +61,15 @@ export class PaymentsService {
    * Without finance.all_branches the register holds only the operations of the employee's own branch's bookings; an
    * employee without a branch (the head office) sees the bookings with no branch, the app's and online ones among them.
    */
-  private async reach(actor?: ScopedActor | null): Promise<Prisma.PaymentTransactionWhereInput> {
-    const limit = await branchLimitOf(this.prisma, actor, FINANCE_ALL_BRANCHES);
-    return limit.all ? {} : { booking: { branchId: limit.branchId } };
+  private async reach(actor?: ScopedActor | null, cityId?: string): Promise<Prisma.PaymentTransactionWhereInput> {
+    // The branches in reach: every branch of the employee's cities with finance.all_branches, or one city's (checked).
+    const [limit, ids] = await Promise.all([branchLimitOf(this.prisma, actor, FINANCE_ALL_BRANCHES), scopedBranchIds(this.prisma, actor, { cityId }, FINANCE_ALL_BRANCHES)]);
+    if (ids === undefined) return {};
+    if (ids === null) return { booking: { branchId: null } };
+    // A city's app and online sales (no branch) go with the city that sold them.
+    const cities = cityId ? [cityId] : !limit.all && (actor?.permissions ?? []).some((key) => key === FINANCE_ALL_BRANCHES || key === 'owner.confirm') ? limit.cityIds : [];
+    const branches: Prisma.BookingWhereInput = { branchId: { in: ids } };
+    return { booking: cities.length ? { OR: [branches, { branchId: null, sellingCityId: { in: cities } }] } : branches };
   }
 
   private buildWhere(query: PaymentsQuery, range: { gte: Date; lt: Date }, reach: Prisma.PaymentTransactionWhereInput = {}): Prisma.PaymentTransactionWhereInput {
@@ -87,7 +93,7 @@ export class PaymentsService {
   async list(query: PaymentsQuery, actor?: ScopedActor | null) {
     const { month, range } = this.period(query);
     const page = query.page ?? 1;
-    const reach = await this.reach(actor);
+    const reach = await this.reach(actor, query.cityId);
     const where = this.buildWhere(query, range, reach);
     const succeededFrom = (source: 'APP' | 'BRANCH') =>
       this.prisma.paymentTransaction.aggregate({ where: { createdAt: range, ...STATE_FILTER.SUCCEEDED, booking: { source }, AND: [reach] }, _count: true, _sum: { amount: true } });
@@ -143,7 +149,7 @@ export class PaymentsService {
 
   async exportCsv(actorId: string, query: PaymentsQuery, ip?: string, actor?: ScopedActor | null) {
     const { range } = this.period(query);
-    const rows = await this.prisma.paymentTransaction.findMany({ where: this.buildWhere(query, range, await this.reach(actor)), include: ROW_INCLUDE, orderBy: { number: 'desc' }, take: EXPORT_LIMIT });
+    const rows = await this.prisma.paymentTransaction.findMany({ where: this.buildWhere(query, range, await this.reach(actor, query.cityId)), include: ROW_INCLUDE, orderBy: { number: 'desc' }, take: EXPORT_LIMIT });
     // Exports carry customer data out of the system, and the audit interceptor only covers writes.
     await this.prisma.auditLog.create({
       data: { userId: actorId, action: 'GET /payments/export', entity: 'PaymentTransaction', ip, details: { filters: { ...query }, rows: rows.length } as Prisma.InputJsonValue },

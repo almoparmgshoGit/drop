@@ -1,7 +1,7 @@
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import * as argon2 from 'argon2';
-import { permissionsOf } from '../../common/permissions';
+import { EXTRA_RANKS_SELECT, holdsEvery, permissionsOf } from '../../common/permissions';
 import { PrismaService } from '../../common/services/prisma.service';
 import { normalizeSaudiPhone } from '../../common/utils/phone.util';
 import { legacyIdentity, staffIdentityData } from '../../common/utils/staff-identity.util';
@@ -12,6 +12,7 @@ import { openTripsWhere, setFixedDriver, splitOpenTrips } from './buses.service'
 export interface DriverActor {
   userId: string;
   permissions: string[];
+  allPermissions?: string[];
 }
 
 const toDate = (value: string, message = 'تاريخ انتهاء الرخصة غير صحيح') => {
@@ -48,6 +49,7 @@ export class DriversService {
         canDrive: true,
         canSupervise: true,
         rank: { select: { name: true, canSupervise: true, job: { select: { tripRole: true } } } },
+        extraRanks: { select: { rank: { select: { canSupervise: true, canDrive: true, job: { select: { tripRole: true } } } } } },
         driverProfile: true,
         gender: true,
         birthDate: true,
@@ -59,11 +61,11 @@ export class DriversService {
         tripDrivers: { where: { trip: openTripsWhere() }, select: { trip: { select: { tripCode: true, departureTime: true, tripStatus: true } } } },
       },
     });
-    return drivers.map(({ driverProfile, tripDrivers, rank, fixedBus, canDrive, canSupervise, ...driver }) => ({
+    return drivers.map(({ driverProfile, tripDrivers, rank, extraRanks, fixedBus, canDrive, canSupervise, ...driver }) => ({
       ...driver,
       // Marked from their account rather than by their rank's job; such a person can be taken off the list again.
-      addedAsDriver: canDrive && rank?.job.tripRole !== 'DRIVER',
-      alsoSupervises: canSupervise || !!rank?.canSupervise || rank?.job.tripRole === 'SUPERVISOR',
+      addedAsDriver: canDrive && rank?.job.tripRole !== 'DRIVER' && !extraRanks.some((held) => held.rank.job.tripRole === 'DRIVER'),
+      alsoSupervises: canSupervise || !!rank?.canSupervise || rank?.job.tripRole === 'SUPERVISOR' || extraRanks.some((held) => held.rank.canSupervise || held.rank.job.tripRole === 'SUPERVISOR'),
       fixedBus,
       fixedBusId: fixedBus?.id ?? null,
       rankName: rank?.name ?? null,
@@ -77,14 +79,14 @@ export class DriversService {
 
   /** Same rule as the employees screen: nobody hands out, or takes over an account holding, access beyond their own. */
   private assertWithinOwnAccess(actor: DriverActor, permissions: string[]) {
-    if (!permissions.every((permission) => actor.permissions.includes(permission))) {
+    if (!holdsEvery(actor, permissions)) {
       throw new ForbiddenException('لا يمكنك إدارة حساب يتجاوز صلاحياتك');
     }
   }
 
   async create(actor: DriverActor, dto: CreateDriverDto) {
     const rank = await this.prisma.rank.findFirst({
-      where: { job: { tripRole: 'DRIVER' }, OR: [{ permissions: { has: 'crew.trips' } }, { job: { permissions: { has: 'crew.trips' } } }] },
+      where: { job: { tripRole: 'DRIVER' }, OR: [{ permissions: { has: 'team:crew.trips' } }, { job: { permissions: { has: 'team:crew.trips' } } }] },
       include: { job: { select: { permissions: true } } },
       orderBy: { createdAt: 'asc' },
     });
@@ -114,7 +116,7 @@ export class DriversService {
   }
 
   async update(actor: DriverActor, id: string, dto: UpdateDriverDto) {
-    const driver = await this.prisma.user.findFirst({ where: { id, ...DRIVER_WHERE }, include: { rank: true, driverProfile: { select: { nationality: true } } } });
+    const driver = await this.prisma.user.findFirst({ where: { id, ...DRIVER_WHERE }, include: { rank: true, extraRanks: EXTRA_RANKS_SELECT, driverProfile: { select: { nationality: true } } } });
     if (!driver) throw new NotFoundException('السائق غير موجود');
     this.assertWithinOwnAccess(actor, permissionsOf(driver));
 

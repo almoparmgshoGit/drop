@@ -1,7 +1,7 @@
 import { Controller, Get, Injectable, Module, Query, Req } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { cityTripWhere, loadCityScope } from '../../common/utils/branch-city.util';
-import { FINANCE_ALL_BRANCHES, branchLimitOf } from '../../common/utils/branch-scope.util';
+import { FINANCE_ALL_BRANCHES, branchLimitOf, scopedBranchIds } from '../../common/utils/branch-scope.util';
 import { BOOKING_TYPE_LABELS } from '../../common/booking-type-labels';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
@@ -48,17 +48,25 @@ class AuditQuery {
   record?: string;
 }
 
+/** The dashboard of one city: the bookings its branches (and its app) sold and the trips it owns. */
+class DashboardCityQuery {
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  cityId?: string;
+}
+
 const TREND_WEEKS = [4, 8, 12, 26];
 const WEEK_SECONDS = 7 * 24 * 60 * 60;
 
-class TrendQuery {
+class TrendQuery extends DashboardCityQuery {
   @IsOptional()
   @Type(() => Number)
   @IsIn(TREND_WEEKS)
   weeks?: number;
 }
 
-type DashboardActor = { userId: string; permissions?: string[] };
+type DashboardActor = { userId: string; permissions?: string[]; cityIds?: string[] | null; cityBranchIds?: string[] | null };
 
 /** What one employee's dashboard may count. `all` is true only for someone who sees every branch's bookings. */
 type DashboardScope = {
@@ -87,12 +95,27 @@ class DashboardService {
    * bookings.all_branches counts only their branch's bookings and the trips of their branch's city. An employee with
    * no branch counts nothing, rather than every branch.
    */
-  async scope(actor: DashboardActor): Promise<DashboardScope> {
-    const [bookings, limit] = await Promise.all([this.bookingScope(actor), branchLimitOf(this.prisma, actor, FINANCE_ALL_BRANCHES)]);
-    if (limit.all) return { ...bookings, money: bookings.bookings, moneySql: bookings.sql };
-    // A branch's own money only; the head office's (no branch) also holds the app's bookings.
-    const own: Prisma.BookingWhereInput = { branchId: limit.branchId };
-    const ownSql = limit.branchId ? Prisma.sql`b."branchId" = ${limit.branchId}` : Prisma.sql`b."branchId" IS NULL`;
+  async scope(actor: DashboardActor, cityId?: string): Promise<DashboardScope> {
+    const [found, ids] = await Promise.all([this.bookingScope(actor), scopedBranchIds(this.prisma, actor, { cityId }, FINANCE_ALL_BRANCHES)]);
+    let bookings = found;
+    if (cityId) {
+      // One city: the bookings its branches sold (its app sales too) and the trips it owns.
+      const branchIds = ids ?? [];
+      const cityBookings: Prisma.BookingWhereInput = { OR: [{ branchId: { in: branchIds } }, { branchId: null, sellingCityId: cityId }] };
+      const inBranches = branchIds.length ? Prisma.sql`b."branchId" IN (${Prisma.join(branchIds)})` : Prisma.sql`FALSE`;
+      bookings = {
+        all: false,
+        bookings: { AND: [found.bookings, cityBookings] },
+        trips: { AND: [found.trips, { ownerCityId: cityId }] },
+        sql: Prisma.sql`(${found.sql} AND (${inBranches} OR (b."branchId" IS NULL AND b."sellingCityId" = ${cityId})))`,
+      };
+      return { ...bookings, money: bookings.bookings, moneySql: bookings.sql };
+    }
+    if (ids === undefined) return { ...bookings, money: bookings.bookings, moneySql: bookings.sql };
+    // The money of the branches in reach (every branch of the employee's cities with finance.all_branches); the head
+    // office's (null: no branch) also holds the app's bookings.
+    const own: Prisma.BookingWhereInput = ids === null ? { branchId: null } : { branchId: { in: ids } };
+    const ownSql = ids === null ? Prisma.sql`b."branchId" IS NULL` : ids.length ? Prisma.sql`b."branchId" IN (${Prisma.join(ids)})` : Prisma.sql`FALSE`;
     return { ...bookings, money: { AND: [bookings.bookings, own] }, moneySql: Prisma.sql`(${bookings.sql} AND ${ownSql})` };
   }
 
@@ -126,8 +149,8 @@ class DashboardService {
    * collection counts on its own day and the rest of a paid booking on the day its payment was made. Over all time this
    * adds up to the collected figure in getStats, without simulated payments.
    */
-  async getTrend(actor: DashboardActor, weeks = 12) {
-    const scope = await this.scope(actor);
+  async getTrend(actor: DashboardActor, weeks = 12, cityId?: string) {
+    const scope = await this.scope(actor, cityId);
     const today = startOfRiyadhDay();
     const weekday = new Date(riyadhDate(today)).getUTCDay();
     const firstWeek = addDays(today, -weekday - (weeks - 1) * 7);
@@ -174,8 +197,8 @@ class DashboardService {
     };
   }
 
-  async getStats(actor: DashboardActor) {
-    const scope = await this.scope(actor);
+  async getStats(actor: DashboardActor, cityId?: string) {
+    const scope = await this.scope(actor, cityId);
     const now = new Date();
     const todayStart = startOfRiyadhDay(now);
     const tomorrow = addDays(todayStart, 1);
@@ -267,7 +290,9 @@ class DashboardService {
     const reach = await branchLimitOf(this.prisma, actor, [FINANCE_ALL_BRANCHES, 'hr.all_branches']);
     const rows = await this.prisma.auditLog.findMany({
       where: {
-        ...(reach.all ? {} : { AND: [{ user: { branchId: reach.branchId, role: { not: 'PASSENGER' } } }] }),
+        ...(reach.all
+          ? {}
+          : { AND: [{ user: { branchId: reach.branchIds.length ? { in: reach.branchIds } : reach.branchId, role: { not: 'PASSENGER' } } }] }),
         action: section ? { in: auditActionsInSection(section) } : { notIn: HIDDEN_AUDIT_ACTIONS },
         ...(search ? { user: { OR: [{ name: { contains: search, mode: 'insensitive' as const } }, { phone: { contains: search } }] } } : {}),
         ...(recordType ? { recordType } : {}),
@@ -329,15 +354,15 @@ class DashboardController {
   @Get('stats')
   @RequirePermission('dashboard.view')
   @ApiOperation({ summary: 'Live operational statistics' })
-  getStats(@Req() req) {
-    return this.dashboard.getStats(req.user);
+  getStats(@Req() req, @Query() query: DashboardCityQuery) {
+    return this.dashboard.getStats(req.user, query.cityId);
   }
 
   @Get('trend')
   @RequirePermission('dashboard.view')
   @ApiOperation({ summary: 'Collected revenue and new bookings for each recent week' })
   getTrend(@Req() req, @Query() query: TrendQuery) {
-    return this.dashboard.getTrend(req.user, query.weeks);
+    return this.dashboard.getTrend(req.user, query.weeks, query.cityId);
   }
 
   @Get('audit-log')

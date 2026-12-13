@@ -4,7 +4,7 @@ import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
 import { RequirePermission } from '../../common/decorators/auth.decorators';
 import { MAX_INVOICE_BYTES, MAX_INVOICES, UploadedInvoice } from '../cash/cash.service';
-import { ApproveClosingDto, ClosingQuery, ClosingsListQuery, CreateGeneralExpenseDto, GeneralExpensesQuery, VoidClosingDto, VoidGeneralExpenseDto } from './closings.dto';
+import { ApproveClosingDto, ClosingQuery, ClosingsListQuery, CreateGeneralExpenseDto, GeneralExpensesQuery, PendingExpensesQuery, RejectGeneralExpenseDto, VoidClosingDto, VoidGeneralExpenseDto } from './closings.dto';
 import { ClosingsService } from './closings.service';
 import { GeneralExpensesService } from './general-expenses.service';
 
@@ -41,8 +41,8 @@ export class ClosingsController {
   @Get(':id')
   @RequirePermission('closings.view')
   @ApiOperation({ summary: 'An approved closing as it was saved' })
-  get(@Req() req, @Param('id') id: string) {
-    return this.closings.get(id, req.user);
+  get(@Req() req, @Param('id') id: string, @Query() query: ClosingsListQuery) {
+    return this.closings.get(id, req.user, query.cityId);
   }
 
   @Post(':id/void')
@@ -60,30 +60,52 @@ export class GeneralExpensesController {
   constructor(private expenses: GeneralExpensesService) {}
 
   @Get()
-  @RequirePermission('expenses.view', 'expenses.manage')
-  @ApiOperation({ summary: 'Premises rents and office expenses in a period, with their totals by category' })
+  @RequirePermission('expenses.view', 'expenses.manage', 'city_box.view', 'city_box.expenses')
+  @ApiOperation({ summary: 'Premises rents and office expenses in a period, with their totals by category (approved only)' })
   list(@Req() req, @Query() query: GeneralExpensesQuery) {
     return this.expenses.list(query, req.user);
   }
 
+  @Get('pending')
+  @RequirePermission('expenses.approve_city', 'expenses.approve_owner', 'cash.operate')
+  @ApiOperation({ summary: 'Expenses above a box limit waiting for this person to approve or reject them' })
+  pending(@Req() req, @Query() query: PendingExpensesQuery) {
+    return this.expenses.pending(req.user, query);
+  }
+
+  // A cashier pays trip expenses from their own box (cash.operate); a city's staff pay from the city box (city_box.expenses).
   @Post()
-  @RequirePermission('expenses.manage')
+  @RequirePermission('expenses.manage', 'cash.operate', 'city_box.expenses')
   @Throttle({ default: { limit: 20, ttl: 60_000 } })
   @UseInterceptors(FilesInterceptor('invoices', MAX_INVOICES, { limits: { fileSize: MAX_INVOICE_BYTES } }))
-  @ApiOperation({ summary: 'Record a premises rent or an office expense, with its invoices' })
+  @ApiOperation({ summary: 'Record an expense, with its invoices, paid from the cashier, branch or city box; above the box limit it waits for approval' })
   create(@Req() req, @Body() dto: CreateGeneralExpenseDto, @UploadedFiles() files?: UploadedInvoice[]) {
     return this.expenses.create(req.user, dto, files);
   }
 
+  @Post(':id/approve')
+  @RequirePermission('expenses.approve_city', 'expenses.approve_owner', 'cash.operate')
+  @ApiOperation({ summary: 'Approve an expense waiting for approval: its cash leaves the box now' })
+  approve(@Req() req, @Param('id') id: string) {
+    return this.expenses.approve(req.user, id);
+  }
+
+  @Post(':id/reject')
+  @RequirePermission('expenses.approve_city', 'expenses.approve_owner', 'cash.operate')
+  @ApiOperation({ summary: 'Reject an expense waiting for approval: nothing moves' })
+  reject(@Req() req, @Param('id') id: string, @Body() dto: RejectGeneralExpenseDto) {
+    return this.expenses.reject(req.user, id, dto.reason);
+  }
+
   @Post(':id/void')
-  @RequirePermission('expenses.manage')
-  @ApiOperation({ summary: 'Void an expense; it stays on record with the reason' })
+  @RequirePermission('expenses.manage', 'city_box.expenses')
+  @ApiOperation({ summary: 'Void an expense; a paid one is reversed into its box, and it stays on record with the reason' })
   void(@Req() req, @Param('id') id: string, @Body() dto: VoidGeneralExpenseDto) {
     return this.expenses.void(req.user, id, dto.reason);
   }
 
   @Get('attachments/:id')
-  @RequirePermission('expenses.view', 'expenses.manage')
+  @RequirePermission('expenses.view', 'expenses.manage', 'city_box.view', 'city_box.expenses', 'expenses.approve_city', 'expenses.approve_owner')
   @ApiOperation({ summary: 'Download an invoice attached to an expense' })
   async attachment(@Req() req, @Param('id') id: string) {
     const file = await this.expenses.attachment(id, req.user);

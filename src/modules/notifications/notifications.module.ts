@@ -8,7 +8,7 @@ import { RequirePermission, SkipAudit } from '../../common/decorators/auth.decor
 import { customerValues, customerWording, describeEntry, describeVariables, findMissingRequired, findTemplateProblem, isNotificationEvent, MESSAGE_LANGUAGES, MessageLanguage, NOTIFICATION_CATALOG, NotificationEvent, NotificationValues, renderTemplate, TEAM_APP_EVENTS, toWhatsAppParam } from '../../common/notification-catalog';
 import { Prisma } from '@prisma/client';
 import { isEveryLanguage, LANGUAGE_NAMES, LanguageWordings, normalizeLanguages, readWordings, typedWordings, Wording } from '../../common/message-languages';
-import { NOTIFICATION_SECTIONS, permissionsOf } from '../../common/permissions';
+import { EXTRA_RANKS_SELECT, NOTIFICATION_SECTIONS, permissionsOf } from '../../common/permissions';
 import { PrismaService } from '../../common/services/prisma.service';
 import { RealtimeService } from '../../common/services/realtime.service';
 import { EXPO_TOKEN_PATTERN, PushService } from '../../common/services/push.service';
@@ -158,7 +158,7 @@ class NotificationsCenterService {
   async sendableSections(sender: Sender) {
     const staff = await this.prisma.user.findMany({
       where: { role: { not: 'PASSENGER' }, id: { not: sender.userId }, NOT: { driverProfile: { is: { isActive: false } } } },
-      select: { id: true, name: true, role: true, extraPermissions: true, revokedPermissions: true, rank: { select: { name: true, permissions: true, canSupervise: true, canDrive: true, job: { select: { permissions: true } } } } },
+      select: { id: true, name: true, role: true, extraPermissions: true, revokedPermissions: true, rank: { select: { name: true, permissions: true, canSupervise: true, canDrive: true, job: { select: { permissions: true } } } }, extraRanks: EXTRA_RANKS_SELECT },
       orderBy: { name: 'asc' },
     });
     const withPermissions = staff.map((user) => ({ user, held: permissionsOf(user) }));

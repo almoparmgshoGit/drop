@@ -2,7 +2,7 @@ import { Body, Controller, Get, Header, Param, Post, Query, Req } from '@nestjs/
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { RequireExportPermission, RequirePermission } from '../../common/decorators/auth.decorators';
 import { CancellationsService } from './cancellations.service';
-import { CancellationsQuery, ExecuteRefundDto, MoveRefundToWalletDto, PaymentsQuery } from './payments.dto';
+import { CancellationCountsQuery, CancellationsQuery, ExecuteRefundDto, MoveRefundToWalletDto, PaymentsQuery } from './payments.dto';
 import { PaymentsService } from './payments.service';
 
 @ApiTags('Payments')
@@ -38,8 +38,8 @@ export class CancellationsController {
   @Get('counts')
   @RequirePermission('cancellations.review', 'cancellations.approve', 'refunds.execute')
   @ApiOperation({ summary: 'How many requests each tab holds' })
-  counts(@Req() req) {
-    return this.cancellations.counts(req.user);
+  counts(@Req() req, @Query() query: CancellationCountsQuery) {
+    return this.cancellations.counts(req.user, query.cityId);
   }
 
   @Get()

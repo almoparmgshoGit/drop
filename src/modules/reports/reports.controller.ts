@@ -41,29 +41,30 @@ export class ReportsController {
   @Get('trips')
   @RequirePermission('analytics.view')
   @ApiOperation({ summary: 'Trips departing in a period and their occupancy' })
-  trips(@Query() query: ReportRangeQuery) {
-    return this.reports.withComparison(query, (q) => this.reports.trips(q));
+  async trips(@Req() req, @Query() query: ReportRangeQuery) {
+    return this.reports.withComparison(await this.reports.scopedTrips(query, req.user), (q) => this.reports.trips(q));
   }
 
   @Get('ended-trips')
   @RequirePermission('analytics.view')
   @ApiOperation({ summary: 'Trips that are over (arrival passed), departing in a period, latest first' })
-  endedTrips(@Query() query: ReportRangeQuery) {
-    return this.reports.endedTrips(query);
+  async endedTrips(@Req() req, @Query() query: ReportRangeQuery) {
+    return this.reports.endedTrips(await this.reports.scopedTrips(query, req.user));
   }
 
   @Get('occupancy')
   @RequirePermission('analytics.view')
   @ApiOperation({ summary: 'Seats sold against seats offered by Riyadh weekday, by departure hour, and weekday by two-hour band' })
-  occupancy(@Query() query: TripReportQuery) {
-    return this.patterns.occupancyMatrix(query);
+  async occupancy(@Req() req, @Query() query: TripReportQuery) {
+    // ?cityId is checked against the caller's cities; a city-restricted caller sees only the trips their cities own.
+    return this.patterns.occupancyMatrix(await this.reports.scopedTrips(query, req.user));
   }
 
   @Get('reliability')
   @RequirePermission('analytics.view')
   @ApiOperation({ summary: 'Per route: cancellations by who cancelled, and no-shows on executed trips, worst first' })
-  reliability(@Query() query: TripReportQuery) {
-    return this.patterns.routeReliability(query);
+  async reliability(@Req() req, @Query() query: TripReportQuery) {
+    return this.patterns.routeReliability(await this.reports.scopedTrips(query, req.user));
   }
 
   @Get('payments')

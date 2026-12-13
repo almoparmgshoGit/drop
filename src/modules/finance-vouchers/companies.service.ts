@@ -4,7 +4,7 @@ import { InvoiceLedgerService } from '../../common/services/invoice-ledger.servi
 import { PrismaService } from '../../common/services/prisma.service';
 import { amountInWords } from '../../common/utils/invoice.util';
 import { riyadhDate } from '../../common/utils/time.util';
-import { assertBranchRecord, branchLimitOf, FINANCE_ALL_BRANCHES, ScopedActor } from '../../common/utils/branch-scope.util';
+import { assertBranchRecord, branchLimitOf, FINANCE_ALL_BRANCHES, NO_BRANCH, ScopedActor, scopedBranchIds } from '../../common/utils/branch-scope.util';
 import { CompanyDto, CompanyInvoiceDto, CompanyInvoicesQuery, SupplierDto } from './finance-vouchers.dto';
 import { companyBalance, dayOf, halalas, invoiceRemaining, METHOD_LABELS, nextCode, sar, STANDING, supplierBalance } from './vouchers.util';
 
@@ -26,14 +26,18 @@ export class CompaniesService {
 
   // ---------------------------------------------------------------- branch reach
 
-  /** The branch filter for company money: none for whoever sees every branch, otherwise { branchId } of their own. */
-  private async branchWhere(actor?: ScopedActor | null): Promise<{ branchId?: string | null }> {
-    const limit = await branchLimitOf(this.prisma, actor, COMPANIES_ALL_BRANCHES);
-    return limit.all ? {} : { branchId: limit.branchId };
+  /**
+   * The branch filter for company money: none for whoever sees every branch, otherwise the branches in reach (every branch
+   * of the employee's cities with an «all branches» permission, else their own); with cityId, that city's (checked).
+   */
+  private async branchWhere(actor?: ScopedActor | null, cityId?: string): Promise<{ branchId?: string | null | { in: string[] } }> {
+    const ids = await scopedBranchIds(this.prisma, actor, { cityId }, COMPANIES_ALL_BRANCHES);
+    if (ids === undefined) return {};
+    return ids === null ? { branchId: null } : { branchId: { in: ids } };
   }
 
   /** A company's balance, over the actor's branch only when they are held to one (the shared companyBalance otherwise). */
-  private async balanceOf(companyId: string, scope: { branchId?: string | null }) {
+  private async balanceOf(companyId: string, scope: { branchId?: string | null | { in: string[] } }) {
     if (!('branchId' in scope)) return companyBalance(this.prisma, companyId);
     const [invoiced, received] = await Promise.all([
       this.prisma.companyInvoice.aggregate({ where: { companyId, voidedAt: null, ...scope }, _sum: { total: true } }),
@@ -48,7 +52,11 @@ export class CompaniesService {
   async meta(actor?: ScopedActor) {
     const limit = await branchLimitOf(this.prisma, actor, COMPANIES_ALL_BRANCHES);
     const [branches, vatRate] = await Promise.all([
-      this.prisma.branch.findMany({ where: { isActive: true, ...(!limit.all && { id: limit.branchId ?? '__none__' }) }, orderBy: { createdAt: 'asc' }, select: { id: true, name: true } }),
+      this.prisma.branch.findMany({
+        where: { isActive: true, ...(!limit.all && { id: { in: limit.branchIds.length ? limit.branchIds : [limit.branchId ?? '__none__'] } }) },
+        orderBy: { createdAt: 'asc' },
+        select: { id: true, name: true },
+      }),
       this.ledger.vatRate(this.prisma),
     ]);
     return { branches, vatRate };
@@ -133,7 +141,7 @@ export class CompaniesService {
   // ---------------------------------------------------------------- company invoices
 
   async listInvoices(query: CompanyInvoicesQuery, actor?: ScopedActor) {
-    const where: Prisma.CompanyInvoiceWhereInput = { ...(await this.branchWhere(actor)) };
+    const where: Prisma.CompanyInvoiceWhereInput = { ...(await this.branchWhere(actor, query.cityId)) };
     if (query.companyId) where.companyId = query.companyId;
     if (query.from || query.to) where.issueDate = { ...(query.from && { gte: new Date(`${query.from}T00:00:00Z`) }), ...(query.to && { lte: new Date(`${query.to}T00:00:00Z`) }) };
     if (query.q) where.OR = [{ code: { contains: query.q.toUpperCase() } }, { description: { contains: query.q, mode: 'insensitive' } }, { company: { name: { contains: query.q, mode: 'insensitive' } } }];
@@ -189,8 +197,9 @@ export class CompaniesService {
     // Held to one branch: the invoice is always theirs; another branch named is refused.
     const limit = await branchLimitOf(this.prisma, actor, COMPANIES_ALL_BRANCHES);
     if (!limit.all) {
-      if (dto.branchId && dto.branchId !== limit.branchId) throw new ForbiddenException('هذا الفرع خارج نطاق صلاحيتك');
-      dto = { ...dto, branchId: limit.branchId ?? undefined };
+      // Any branch of their cities with an «all branches» permission; otherwise always their own.
+      if (dto.branchId && dto.branchId !== limit.branchId && !limit.branchIds.includes(dto.branchId)) throw new ForbiddenException('هذا الفرع خارج نطاق صلاحيتك');
+      dto = { ...dto, branchId: dto.branchId ?? (limit.branchId && limit.branchId !== NO_BRANCH ? limit.branchId : undefined) };
     }
     const lines: InvoiceLine[] = dto.lines.map((line) => ({ description: line.description, quantity: line.quantity, unitPrice: line.unitPrice }));
     const subtotal = lines.reduce((sum, line) => sum + Math.round(line.quantity * line.unitPrice * 100), 0);

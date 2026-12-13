@@ -69,6 +69,8 @@ import { ClosingsModule } from './modules/closings/closings.module';
 import { BulkModule } from './modules/bulk/bulk.module';
 import { StaysModule } from './modules/stays/stays.module';
 import { WebsiteModule } from './modules/website/website.module';
+import { CitiesModule } from './modules/cities/cities.module';
+import { IntercityModule } from './modules/intercity/intercity.module';
 
 @Module({
   imports: [
@@ -139,6 +141,8 @@ import { WebsiteModule } from './modules/website/website.module';
     BulkModule,
     StaysModule,
     WebsiteModule,
+    CitiesModule,
+    IntercityModule,
   ],
   providers: [
     { provide: APP_GUARD, useClass: ThrottlerGuard },
