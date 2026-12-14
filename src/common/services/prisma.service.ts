@@ -22,6 +22,11 @@ const SILENT_MODELS = new Set([
   'TripReminderLog',
 ]);
 
+/** Models whose id is a plain String field the app fills (generate25CharId), read from the generated schema. */
+const MODELS_WITH_STRING_ID = new Set(
+  Prisma.dmmf.datamodel.models.filter((model) => model.fields.some((field) => field.name === 'id' && field.type === 'String')).map((model) => model.name),
+);
+
 type TxOptions ={ maxWait?: number; timeout?: number; isolationLevel?: Prisma.TransactionIsolationLevel };
 
 @Injectable()
@@ -105,7 +110,11 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
 
   async onModuleInit() {
     this.$use(async (params, next) => {
-      if (params.action === 'create') {
+      // Only models with a string id get one made here: a row keyed otherwise (RemittedSession by its session, a log by its
+      // key) refuses an unknown `id`, and the whole write would fail.
+      if (!params.model || !MODELS_WITH_STRING_ID.has(params.model)) {
+        // Nothing to fill.
+      } else if (params.action === 'create') {
         if (params.args.data && !params.args.data.id) {
           params.args.data.id = generate25CharId();
         }
