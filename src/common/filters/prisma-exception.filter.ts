@@ -18,6 +18,11 @@ export class PrismaExceptionFilter implements ExceptionFilter {
     const response = host.switchToHttp().getResponse();
     const known = exception instanceof Prisma.PrismaClientKnownRequestError ? KNOWN_ERRORS[exception.code] : isRestrictViolation(exception) ? KNOWN_ERRORS.P2003 : undefined;
     const status = known?.status ?? (exception instanceof Prisma.PrismaClientValidationError ? HttpStatus.BAD_REQUEST : HttpStatus.INTERNAL_SERVER_ERROR);
+    // A malformed query is a bug in the code, not the user's input: keep its detail in the server log to find it.
+    if (exception instanceof Prisma.PrismaClientValidationError) {
+      const req = host.switchToHttp().getRequest?.();
+      console.error(`Prisma validation error on ${req?.method ?? ''} ${req?.route?.path ?? req?.url ?? ''}:`, exception.message);
+    }
     if (status === HttpStatus.INTERNAL_SERVER_ERROR) {
       console.error(exception);
       // The request is read only for its route and account id; the reporter strips everything personal.
