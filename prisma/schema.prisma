@@ -424,6 +424,8 @@ model User {
   marketerHoldRequests    MarketerHoldRequest[] @relation("MarketerHoldRequester")
   /// The marketing company employee this sign-in belongs to.
   marketerEmployeeProfile MarketerEmployee?     @relation("MarketerEmployeeAccount")
+  marketerChatMessages    MarketerChatMessage[] @relation("MarketerChatSender")
+  marketerWithdrawals     MarketerWithdrawal[]  @relation("MarketerWithdrawalRequester")
   managedBranches         Branch[]              @relation("BranchManager")
   /// Permissions this employee holds beyond their rank.
   extraPermissions        String[]              @default([])
@@ -1502,6 +1504,9 @@ model Booking {
   seatBasePrice            Decimal?              @db.Decimal(10, 2)
   /// The secret in the public tracking link the customer shares with family. Made on first share, and only opens the trip's live position until it ends.
   trackingToken            String?               @unique
+  /// The customer's payment link a marketer sent (/pay/TOKEN on the website); made on first send.
+  payToken                 String?               @unique
+  payLinkSentAt            DateTime?
   /// One per leg it rode: the outbound, and on a round trip the way back on its reverse.
   ratings                  TripRating[]
   /// The customer's requests from the website to move this booking to another date; staff complete them with the rebook.
@@ -2374,6 +2379,9 @@ model Branch {
   cityId               String                @default("city-yanbu")
   cityRef              City                  @relation(fields: [cityId], references: [id], onDelete: Restrict)
   boxes                CashBox[]
+  /// Marketers this branch follows up: it chats with them and prepares seat holds for them.
+  followedMarketers    Marketer[]            @relation("MarketerFollowBranch")
+  marketerChats        MarketerChatMessage[]
 
   @@index([managerId])
   @@index([cityId])
@@ -5100,8 +5108,20 @@ model Marketer {
   employees           MarketerEmployee[]
   commissions         MarketerCommission[]
   payouts             MarketerPayout[]
+  /// «الفرع المتابع»: the branch the marketer chats with in the team app, and which prepares seat holds for them.
+  /// Their bookings still carry no branch.
+  followBranchId      String?
+  followBranch        Branch?                @relation("MarketerFollowBranch", fields: [followBranchId], references: [id], onDelete: SetNull)
+  /// Where their commission withdrawals are transferred (shown masked to the marketer).
+  iban                String?
+  bankName            String?
+  /// Visits to their referral link (/r/CODE on the website).
+  linkVisits          Int                    @default(0)
+  chatMessages        MarketerChatMessage[]
+  withdrawals         MarketerWithdrawal[]
 
   @@index([phone])
+  @@index([followBranchId])
 }
 
 enum MarketerKind {
@@ -5137,6 +5157,8 @@ model MarketerEmployee {
   stayBookings StayBooking[]
   holdRequests MarketerHoldRequest[]
   commissions  MarketerCommission[]
+  chatMessages MarketerChatMessage[]
+  withdrawals  MarketerWithdrawal[]
 
   @@index([marketerId])
 }
@@ -5199,6 +5221,8 @@ model MarketerPayout {
   voidedByName     String?
   voidReason       String?
   commissions      MarketerCommission[]
+  /// The withdrawal request this payout settled, when it came from the marketer's app.
+  withdrawal       MarketerWithdrawal?
 
   @@index([marketerId, paidOn])
 }
@@ -5300,24 +5324,24 @@ enum MarketerHoldStatus {
 
 /// A marketer asking the counter to keep seats for their customer. Approving holds real seats (Seat.heldUntil) for 15 minutes.
 model MarketerHoldRequest {
-  id                 String             @id @default(uuid())
+  id                 String                @id @default(uuid())
   marketerId         String
-  marketer           Marketer           @relation(fields: [marketerId], references: [id], onDelete: Cascade)
+  marketer           Marketer              @relation(fields: [marketerId], references: [id], onDelete: Cascade)
   requestedById      String
-  requestedBy        User               @relation("MarketerHoldRequester", fields: [requestedById], references: [id], onDelete: Cascade)
+  requestedBy        User                  @relation("MarketerHoldRequester", fields: [requestedById], references: [id], onDelete: Cascade)
   /// Set when a marketing company's employee sent it; the booking that completes it carries them.
   marketerEmployeeId String?
-  marketerEmployee   MarketerEmployee?  @relation(fields: [marketerEmployeeId], references: [id], onDelete: SetNull)
+  marketerEmployee   MarketerEmployee?     @relation(fields: [marketerEmployeeId], references: [id], onDelete: SetNull)
   tripId             String
-  trip               Trip               @relation(fields: [tripId], references: [id], onDelete: Cascade)
+  trip               Trip                  @relation(fields: [tripId], references: [id], onDelete: Cascade)
   seatCount          Int
-  category           BookingCategory    @default(FAMILY)
+  category           BookingCategory       @default(FAMILY)
   customerName       String?
   customerPhone      String?
   note               String?
-  status             MarketerHoldStatus @default(PENDING)
+  status             MarketerHoldStatus    @default(PENDING)
   /// The seats held on approval; may be fewer than asked when the trip had fewer free.
-  seats              String[]           @default([])
+  seats              String[]              @default([])
   heldUntil          DateTime?
   decidedById        String?
   decidedByName      String?
@@ -5325,12 +5349,85 @@ model MarketerHoldRequest {
   declineReason      String?
   /// The first leg of the booking that completed the hold.
   bookingId          String?
-  createdAt          DateTime           @default(now())
-  updatedAt          DateTime           @updatedAt
+  /// Prepared by the follow-up branch for the marketer (from the chat), not asked for by the marketer: it starts HELD.
+  offeredByBranch    Boolean               @default(false)
+  /// The branch that held the seats (the follow-up branch for an offered hold).
+  branchId           String?
+  chatMessages       MarketerChatMessage[]
+  createdAt          DateTime              @default(now())
+  updatedAt          DateTime              @updatedAt
 
   @@index([status, createdAt])
   @@index([marketerId, createdAt])
   @@index([tripId])
+}
+
+/// The marketer ↔ follow-up branch chat in the team app («تواصل»). One thread per marketer, or per company employee.
+model MarketerChatMessage {
+  id                 String               @id @default(uuid())
+  marketerId         String
+  marketer           Marketer             @relation(fields: [marketerId], references: [id], onDelete: Cascade)
+  /// A marketing company employee's own thread; null for an individual marketer (or the company's own sign-in).
+  marketerEmployeeId String?
+  marketerEmployee   MarketerEmployee?    @relation(fields: [marketerEmployeeId], references: [id], onDelete: SetNull)
+  /// The follow-up branch at the time of the message.
+  branchId           String?
+  branch             Branch?              @relation(fields: [branchId], references: [id], onDelete: SetNull)
+  senderId           String?
+  sender             User?                @relation("MarketerChatSender", fields: [senderId], references: [id], onDelete: SetNull)
+  senderName         String?
+  /// true: written by the marketer; false: by the branch.
+  fromMarketer       Boolean
+  body               String?
+  /// A seat hold the branch prepared, shown as a card the marketer completes.
+  holdRequestId      String?
+  holdRequest        MarketerHoldRequest? @relation(fields: [holdRequestId], references: [id], onDelete: SetNull)
+  /// Lets the sending device replace its pending copy.
+  clientId           String?
+  /// When the other side read it.
+  readAt             DateTime?
+  createdAt          DateTime             @default(now())
+
+  @@index([marketerId, marketerEmployeeId, createdAt])
+  @@index([branchId, createdAt])
+}
+
+enum MarketerWithdrawalStatus {
+  PENDING
+  PAID
+  REJECTED
+  CANCELLED
+}
+
+/// «طلب سحب»: the marketer asks for their earned commission by bank transfer; the accountant pays it (a MarketerPayout) or declines.
+model MarketerWithdrawal {
+  id                 String                   @id @default(uuid())
+  /// Shown to both sides as WD-<number>.
+  number             Int                      @unique @default(autoincrement())
+  marketerId         String
+  marketer           Marketer                 @relation(fields: [marketerId], references: [id], onDelete: Restrict)
+  marketerEmployeeId String?
+  marketerEmployee   MarketerEmployee?        @relation(fields: [marketerEmployeeId], references: [id], onDelete: SetNull)
+  requestedById      String
+  requestedBy        User                     @relation("MarketerWithdrawalRequester", fields: [requestedById], references: [id], onDelete: Restrict)
+  amount             Decimal                  @db.Decimal(12, 2)
+  /// The account it goes to, as it was when asked.
+  iban               String
+  bankName           String?
+  note               String?
+  status             MarketerWithdrawalStatus @default(PENDING)
+  decidedById        String?
+  decidedByName      String?
+  decidedAt          DateTime?
+  rejectReason       String?
+  /// The payout that settled it (its commissions and expense).
+  payoutId           String?                  @unique
+  payout             MarketerPayout?          @relation(fields: [payoutId], references: [id], onDelete: SetNull)
+  createdAt          DateTime                 @default(now())
+  updatedAt          DateTime                 @updatedAt
+
+  @@index([marketerId, createdAt])
+  @@index([status, createdAt])
 }
 
 enum UrgentBroadcastScope {

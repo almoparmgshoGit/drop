@@ -107,6 +107,7 @@ const VARIABLES = {
   decisionLabel: { label: 'القرار', example: 'اعتُمد' },
   checkInDate: { label: 'تاريخ الدخول إلى الفندق', example: '2026-12-01' },
   nights: { label: 'عدد الليالي', example: '3' },
+  marketerName: { label: 'اسم المسوّق وكوده', example: 'ناصر (DRB-NAS)' },
 } as const;
 
 export type NotificationVariable = keyof typeof VARIABLES;
@@ -814,6 +815,84 @@ export const NOTIFICATION_CATALOG = {
     translations: {
       en: { title: 'Leave request from {{employeeName}}', body: '{{employeeName}} requested {{leaveType}} {{leavePeriod}} ({{leaveDays}} days).' },
       ur: { title: '{{employeeName}} کی چھٹی کی درخواست', body: '{{employeeName}} نے {{leaveType}} کی درخواست دی ہے، {{leavePeriod}} ({{leaveDays}} دن)۔' },
+    },
+  },
+  MARKETER_CHAT_MESSAGE: {
+    audience: 'STAFF',
+    group: 'المسوّقون',
+    label: 'رسالة من الفرع للمسوّق',
+    trigger: 'عند رد الفرع المتابع على المسوّق في «تواصل» بتطبيق الفريق',
+    title: 'رسالة من {{branchName}}',
+    body: '{{senderName}}: {{message}}',
+    variables: ['userName', 'branchName', 'senderName', 'message'],
+    translations: {
+      en: { title: 'Message from {{branchName}}', body: '{{senderName}}: {{message}}' },
+      ur: { title: '{{branchName}} کی طرف سے پیغام', body: '{{senderName}}: {{message}}' },
+    },
+  },
+  MARKETER_CHAT_FROM_MARKETER: {
+    audience: 'STAFF',
+    group: 'المسوّقون',
+    label: 'رسالة من مسوّق للفرع',
+    trigger: 'عند كتابة مسوّق يتابعه الفرع رسالة في «تواصل»',
+    title: 'رسالة من المسوّق {{marketerName}}',
+    body: '{{message}}',
+    variables: ['userName', 'marketerName', 'message', 'branchName'],
+    translations: {
+      en: { title: 'Message from marketer {{marketerName}}', body: '{{message}}' },
+      ur: { title: 'مارکیٹر {{marketerName}} کا پیغام', body: '{{message}}' },
+    },
+  },
+  MARKETER_HOLD_OFFERED: {
+    audience: 'STAFF',
+    group: 'المسوّقون',
+    label: 'حجز مؤقت جهّزه الفرع للمسوّق',
+    trigger: 'عند تثبيت الفرع المتابع مقاعد باسم المسوّق',
+    title: 'ثُبّتت لك {{passengerCount}} مقاعد',
+    body: '{{origin}} ← {{destination}} · {{departureDate}} {{departureTime}}. أكمل الحجز خلال {{minutes}} دقيقة.',
+    variables: ['userName', 'passengerCount', 'origin', 'destination', 'departureDate', 'departureTime', 'minutes', 'branchName'],
+    translations: {
+      en: { title: '{{passengerCount}} seats held for you', body: '{{origin}} → {{destination}} · {{departureDate}} {{departureTime}}. Complete the booking within {{minutes}} minutes.' },
+      ur: { title: 'آپ کے لیے {{passengerCount}} نشستیں روکی گئیں', body: '{{origin}} ← {{destination}} · {{departureDate}} {{departureTime}}۔ {{minutes}} منٹ میں بکنگ مکمل کریں۔' },
+    },
+  },
+  MARKETER_WITHDRAWAL_REQUESTED: {
+    audience: 'STAFF',
+    group: 'المسوّقون',
+    label: 'طلب سحب عمولة من مسوّق',
+    trigger: 'عند طلب مسوّق صرف عمولته المستحقة من تطبيق الفريق',
+    title: 'طلب سحب عمولة {{amount}}',
+    body: 'طلب المسوّق {{marketerName}} سحب {{amount}} بتحويل بنكي.',
+    variables: ['userName', 'marketerName', 'amount'],
+    translations: {
+      en: { title: 'Commission withdrawal request {{amount}}', body: 'Marketer {{marketerName}} asked to withdraw {{amount}} by bank transfer.' },
+      ur: { title: 'کمیشن نکلوانے کی درخواست {{amount}}', body: 'مارکیٹر {{marketerName}} نے بینک ٹرانسفر سے {{amount}} نکلوانے کی درخواست کی۔' },
+    },
+  },
+  MARKETER_WITHDRAWAL_PAID: {
+    audience: 'STAFF',
+    group: 'المسوّقون',
+    label: 'صرف طلب سحب المسوّق',
+    trigger: 'عند صرف المحاسب طلب سحب المسوّق',
+    title: 'تم تحويل {{amount}}',
+    body: 'حُوّلت عمولتك {{amount}} على الآيبان المسجّل.',
+    variables: ['userName', 'amount'],
+    translations: {
+      en: { title: '{{amount}} transferred', body: 'Your commission of {{amount}} was transferred to your registered IBAN.' },
+      ur: { title: '{{amount}} منتقل کر دیے گئے', body: 'آپ کا کمیشن {{amount}} آپ کے رجسٹرڈ آئی بی اے این پر منتقل کر دیا گیا۔' },
+    },
+  },
+  MARKETER_WITHDRAWAL_REJECTED: {
+    audience: 'STAFF',
+    group: 'المسوّقون',
+    label: 'رفض طلب سحب المسوّق',
+    trigger: 'عند رفض المحاسب طلب سحب المسوّق',
+    title: 'لم يُعتمد طلب السحب',
+    body: 'طلب سحب {{amount}} لم يُعتمد. السبب: {{rejectReason}}.',
+    variables: ['userName', 'amount', 'rejectReason'],
+    translations: {
+      en: { title: 'Withdrawal not approved', body: 'Your withdrawal of {{amount}} was not approved. Reason: {{rejectReason}}.' },
+      ur: { title: 'نکلوانے کی درخواست منظور نہیں ہوئی', body: '{{amount}} کی درخواست منظور نہیں ہوئی۔ وجہ: {{rejectReason}}۔' },
     },
   },
   LEAVE_APPROVED: {
@@ -2168,6 +2247,10 @@ export const isNotificationEvent = (value: string): value is NotificationEvent =
  * are not catalog events but reach the team app too.
  */
 const TEAM_APP_NAMED = new Set<string>([
+  'MARKETER_CHAT_MESSAGE',
+  'MARKETER_HOLD_OFFERED',
+  'MARKETER_WITHDRAWAL_PAID',
+  'MARKETER_WITHDRAWAL_REJECTED',
   'OFFICE_CREW_NOTICE',
   'TRIP_CHAT_PASSENGER_MESSAGE',
   'STAFF_RADIO_INVITE',

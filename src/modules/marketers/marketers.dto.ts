@@ -55,6 +55,12 @@ export class MarketerDto {
   @IsOptional() @Type(() => Number) @IsInt() @Min(0) @Max(365) custodyMaxDays?: number | null;
   /** Past the cap, booking stops too (collecting always stops). */
   @IsOptional() @IsBoolean() blockBookingOverCap?: boolean;
+
+  /** «الفرع المتابع»: chats with the marketer in the team app and prepares their seat holds; null clears it. */
+  @IsOptional() @IsString() @MaxLength(60) followBranchId?: string | null;
+  /** The account their commission withdrawals are transferred to. */
+  @IsOptional() @trimmed() @Matches(/^(SA\d{22})?$/, { message: 'رقم الآيبان يبدأ بـ SA ويتبعه 22 رقمًا' }) iban?: string | null;
+  @IsOptional() @trimmed() @IsString() @MaxLength(60) bankName?: string | null;
 }
 
 export class UpdateMarketerDto {
@@ -81,6 +87,12 @@ export class UpdateMarketerDto {
   @IsOptional() @Type(() => Number) @IsInt() @Min(0) @Max(365) custodyMaxDays?: number | null;
   /** Past the cap, booking stops too (collecting always stops). */
   @IsOptional() @IsBoolean() blockBookingOverCap?: boolean;
+
+  /** «الفرع المتابع»: chats with the marketer in the team app and prepares their seat holds; null clears it. */
+  @IsOptional() @IsString() @MaxLength(60) followBranchId?: string | null;
+  /** The account their commission withdrawals are transferred to. */
+  @IsOptional() @trimmed() @Matches(/^(SA\d{22})?$/, { message: 'رقم الآيبان يبدأ بـ SA ويتبعه 22 رقمًا' }) iban?: string | null;
+  @IsOptional() @trimmed() @IsString() @MaxLength(60) bankName?: string | null;
 }
 
 export class CommissionTierDto {

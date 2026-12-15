@@ -209,7 +209,7 @@ export const PERMISSION_GROUPS = [
       { key: 'marketers.view', label: 'عرض المسوّقين وحجوزاتهم وعمولاتهم، والرد على طلبات الحجز المؤقت (تثبيت المقاعد 15 دقيقة أو الاعتذار)، والموافقة على حجوزات المسوّقين أو رفضها' },
       { key: 'marketers.manage', label: 'إضافة المسوّقين (شركات وأفراد) وموظفي الشركات وتعديلهم وإيقافهم وإنشاء حساباتهم، وتعديل عقد العمولة وشرائحها' },
       { key: 'marketers.commissions', label: 'كشوف حساب المسوّقين وتقريرهم، وصرف عمولاتهم المستحقة وإلغاء الصرف (يُرحَّل مصروفًا عامًا، لا يخرج من صندوق)' },
-      { key: 'marketers.request', label: 'المسوّق: الحجز من برنامج الكاشير بموافقة الكاشير (غير مدفوع، يحصّله الفرع)، وطلب تثبيت المقاعد، وعرض حجوزاته وعمولته' },
+      { key: 'marketers.request', label: 'المسوّق: الحجز من برنامج الكاشير وتطبيق الفريق بموافقة الكاشير (غير مدفوع، يحصّله الفرع)، وطلب تثبيت المقاعد، وعرض حجوزاته وعمولته' },
       { key: 'marketers.book_direct', label: 'المسوّق: حجز مؤكد مباشرة دون انتظار موافقة الكاشير (يُغيَّر لكل مسوّق من ملفه)' },
       { key: 'marketers.print', label: 'المسوّق: طباعة فاتورة حجوزاته وتذاكرها (يُغيَّر لكل مسوّق من ملفه)' },
       { key: 'marketers.collect', label: 'المسوّق: تحصيل النقد من عملائه في عهدته، وتسجيل تحويله البنكي للشركة (يُغيَّر لكل مسوّق من ملفه)' },
@@ -387,6 +387,8 @@ const TEAM_APP_KEYS = new Set<string>([
   'reports.view', 'reports.manage',
   // Marketers' seat-hold requests
   'marketers.view',
+  // The marketer's own section (2026-12-15): booking, printing, collecting into their custody
+  'marketers.request', 'marketers.book_direct', 'marketers.print', 'marketers.collect',
   // Crew withdrawal requests and penalties
   'employees.discipline',
   // Radio and urgent broadcast

@@ -90,6 +90,8 @@ export const NUMBER_SETTINGS = {
   marketerCustodyLimit: 0,
   /** Days a marketer may keep collected cash before handing it in; 0 = no limit. Each marketer may have their own. */
   marketerCustodyMaxDays: 0,
+  /** The smallest commission withdrawal a marketer may ask for from the team app, in SAR. */
+  marketerMinWithdrawal: 200,
 } as const;
 
 /**

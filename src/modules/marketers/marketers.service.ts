@@ -92,6 +92,7 @@ const TRIP_SEATS_SELECT = {
 type SeatsTrip = Prisma.TripGetPayload<{ select: typeof TRIP_SEATS_SELECT }>;
 
 const MARKETER_INCLUDE = {
+  followBranch: { select: { id: true, name: true } },
   employees: { orderBy: [{ status: 'asc' }, { name: 'asc' }], select: { id: true, name: true, phone: true, status: true, notes: true, userId: true, createdAt: true } },
 } satisfies Prisma.MarketerInclude;
 type FullMarketer = Prisma.MarketerGetPayload<{ include: typeof MARKETER_INCLUDE }>;
@@ -99,7 +100,10 @@ type ContractMarketer = ContractSource & { id: string };
 
 /** What the marketer may book themselves from the cashier program. */
 export const rightsOf = (row: { bookTrips: boolean; bookPackages: boolean; bookVisits: boolean; bookStays: boolean }) => ({ trips: row.bookTrips, packages: row.bookPackages, visits: row.bookVisits, stays: row.bookStays });
-const rightsData = (dto: Pick<UpdateMarketerDto, 'bookTrips' | 'bookPackages' | 'bookVisits' | 'bookStays' | 'allowDirect' | 'allowPrint' | 'allowCollect' | 'custodyLimit' | 'custodyMaxDays' | 'blockBookingOverCap'>) => ({
+const rightsData = (dto: Pick<UpdateMarketerDto, 'bookTrips' | 'bookPackages' | 'bookVisits' | 'bookStays' | 'allowDirect' | 'allowPrint' | 'allowCollect' | 'custodyLimit' | 'custodyMaxDays' | 'blockBookingOverCap' | 'followBranchId' | 'iban' | 'bankName'>) => ({
+  ...(dto.followBranchId !== undefined && { followBranchId: dto.followBranchId || null }),
+  ...(dto.iban !== undefined && { iban: dto.iban ? dto.iban.toUpperCase() : null }),
+  ...(dto.bankName !== undefined && { bankName: dto.bankName || null }),
   ...(dto.bookTrips !== undefined && { bookTrips: dto.bookTrips }),
   ...(dto.bookPackages !== undefined && { bookPackages: dto.bookPackages }),
   ...(dto.bookVisits !== undefined && { bookVisits: dto.bookVisits }),
@@ -309,7 +313,7 @@ export class MarketersService {
   }
 
   /** The signed-in marketer: the marketer's own account, or one of a marketing company's employees. */
-  private async ownMarketer(actor: MarketerActor) {
+  async ownMarketer(actor: MarketerActor) {
     const marketer = await this.prisma.marketer.findUnique({ where: { userId: actor.userId }, include: MARKETER_INCLUDE });
     if (marketer) return { marketer, employee: null };
     const employee = await this.prisma.marketerEmployee.findUnique({ where: { userId: actor.userId }, include: { marketer: { include: MARKETER_INCLUDE } } });
@@ -445,6 +449,11 @@ export class MarketersService {
         custodyLimit: marketer.custodyLimit === null ? null : Number(marketer.custodyLimit),
         custodyMaxDays: marketer.custodyMaxDays,
         blockBookingOverCap: marketer.blockBookingOverCap,
+        followBranchId: marketer.followBranchId,
+        followBranchName: marketer.followBranch?.name ?? null,
+        iban: marketer.iban,
+        bankName: marketer.bankName,
+        linkVisits: marketer.linkVisits,
       },
       custody: await this.custodyView(marketer),
       // An employee's own screen never lists the company's other employees.
@@ -1201,6 +1210,25 @@ export class MarketersService {
     ]);
     const now = new Date();
     return { ...profile, employee, requests: requests.map((request) => this.requestRow(request, null, now)) };
+  }
+
+  /** «حالة الحجز» in the team app: one of the marketer's own bookings, with its customer and payment link. */
+  async myBooking(actor: MarketerActor, bookingId: string) {
+    const { marketer, employee } = await this.ownMarketer(actor);
+    const booking = await this.prisma.booking.findFirst({
+      where: { id: bookingId, marketerId: marketer.id, ...(employee && { marketerEmployeeId: employee.id }) },
+      select: { ...BOOKING_SELECT, payLinkSentAt: true, groupReference: true },
+    });
+    if (!booking) throw new NotFoundException('الحجز غير موجود');
+    await syncCommissions(this.prisma, { bookingIds: [booking.id] });
+    const month = riyadhMonth(booking.createdAt);
+    const [global, sold] = await Promise.all([globalTiers(this.prisma), monthSeats(this.prisma, [{ marketerId: marketer.id, month }])]);
+    return {
+      ...this.bookingRow(booking, contractOf(marketer, global), sold.get(`${marketer.id}|${month}`) ?? 0),
+      groupReference: booking.groupReference,
+      customerPhone: booking.user.phone,
+      payLinkSentAt: booking.payLinkSentAt,
+    };
   }
 
   /** The signed-in marketer's commission statement; an employee's lists their own bookings only. */

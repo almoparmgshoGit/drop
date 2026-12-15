@@ -15,7 +15,8 @@ export const MARKETER_CUSTODY_KEYS = ['marketers.custody'] as const;
  * - a booking carrying their code that is in reach (a counter booking at the branch, or — at city level — one of their
  *   own bookings sold in / on a trip of the employee's cities), or
  * - one of their own bookings approved by a cashier of a branch in reach (Booking.marketerApprovedById), or
- * - the employee who registered them works at a branch in reach (Marketer.createdById).
+ * - the employee who registered them works at a branch in reach (Marketer.createdById), or
+ * - their follow-up branch («الفرع المتابع») is in reach.
  * An admin and cities.all see every marketer.
  */
 export async function marketerScopeWhere(db: Db, actor: ScopeUser | null | undefined, keys: readonly string[] = MARKETER_KEYS): Promise<Prisma.MarketerWhereInput> {
@@ -28,6 +29,8 @@ export async function marketerScopeWhere(db: Db, actor: ScopeUser | null | undef
       { bookings: { some: bookingWhere(scope) } },
       { bookings: { some: { marketerApprovedById: { in: staff } } } },
       { createdById: { in: staff } },
+      // The branch that follows the marketer up (chat and prepared holds, 2026-12-15).
+      { followBranchId: scope.kind === 'CITY' ? { in: scope.branchIds } : (scope.branchId ?? '__none__') },
     ],
   };
 }
