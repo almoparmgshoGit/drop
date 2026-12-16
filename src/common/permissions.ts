@@ -392,6 +392,8 @@ const TEAM_APP_KEYS = new Set<string>([
   'marketers.view',
   // The marketer's own section (2026-12-15): booking, printing, collecting into their custody
   'marketers.request', 'marketers.book_direct', 'marketers.print', 'marketers.collect',
+  // The cashier's section (2026-12-16): booking a trip, stay or package for a customer, with payment into their open box
+  'bookings.create', 'collections.collect',
   // Crew withdrawal requests and penalties
   'employees.discipline',
   // Radio and urgent broadcast
