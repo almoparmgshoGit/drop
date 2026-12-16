@@ -157,6 +157,25 @@ export class AdjustmentsService {
   }
 
   /**
+   * «تتبع الأموال»: an open cash shortage (عجز) charged to the employee's salary by a manager, on the first payroll not
+   * approved yet, in the caller's transaction. Not capped like a penalty: it is money the employee owes, not a sanction.
+   */
+  async fromCashShortage(tx: Tx, input: { userId: string; amount: number; reason: string }, createdBy: { userId: string; name?: string | null }) {
+    let month = currentMonth();
+    while (await tx.payrollRun.findFirst({ where: { month, status: { not: 'DRAFT' } }, select: { id: true } })) month = nextMonth(month);
+    const row = await tx.payrollAdjustment.create({
+      data: { userId: input.userId, kind: 'DEDUCTION', category: 'CASH_SHORTAGE', amount: input.amount, month, reason: input.reason, createdById: createdBy.userId, createdByName: createdBy.name ?? null },
+      select: { id: true, month: true, number: true },
+    });
+    await this.core.markStaleFrom(month, tx);
+    await this.notifications.toUser(tx, 'SALARY_ADJUSTMENT_ADDED', input.userId, {
+      adjustmentLabel: ADJUSTMENT_LABELS.CASH_SHORTAGE,
+      adjustmentDetails: `${formatRiyals(halalas(input.amount))} على راتب شهر ${month}. ${input.reason}`,
+    });
+    return row;
+  }
+
+  /**
    * Drops the deduction of a cancelled «غير محصّل» decision, in its transaction. Refused once an approved payroll took any
    * of it (it is on a payslip then). Returns false when it had already been dropped.
    */

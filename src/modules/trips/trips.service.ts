@@ -90,6 +90,9 @@ export const PUBLIC_TRIP_INCLUDE = {
   // Every package the trip leaves on; soldAs keeps the one asked for (the packages tab), or none for an ordinary trip.
   ...departuresWith({
     id: true, name: true, description: true, ...PACKAGE_PRICE_SELECT, nights: true, type: true, terms: true, status: true,
+    // Opened from the packages tab the page is the package's own: its photos and what it includes.
+    images: { select: { url: true } },
+    services: SERVICE_SELECT,
     // A package's hotel with its photos, shown on the trip page before booking when the trip has no hotel booking of its own.
     hotel: { select: { name: true, city: true, address: true, description: true, services: SERVICE_SELECT, images: GALLERY_SELECT } },
   }),
@@ -247,8 +250,14 @@ export const toPublicTrip = <T extends object>(trip: T) => {
       row.hotel?.services ? { ...row, hotel: withHotelServices(row.hotel) } : row,
     );
   }
-  const pkg = copy.package as { hotel?: { services: { service: PublicService }[] } | null } | null | undefined;
-  if (pkg?.hotel?.services) copy.package = { ...pkg, hotel: withHotelServices(pkg.hotel) };
+  // The package's own services likewise (what it includes), beside its hotel's.
+  const pkg = copy.package as { services?: { service: PublicService }[]; hotel?: { services: { service: PublicService }[] } | null } | null | undefined;
+  if (pkg) {
+    const shown: Record<string, unknown> = { ...pkg };
+    if (pkg.services) shown.services = pkg.services.map((row) => row.service);
+    if (pkg.hotel?.services) shown.hotel = withHotelServices(pkg.hotel);
+    copy.package = shown;
+  }
   return copy as unknown as Omit<T, (typeof INTERNAL_TRIP_FIELDS)[number]>;
 };
 

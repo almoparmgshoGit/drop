@@ -1109,8 +1109,15 @@ export class CashService {
 
   /** Locks a branch and returns the box this person takes money into today. Take this before locking a booking. */
   async openDrawer(tx: Db, branchId: string, actor: CashActor) {
+    await this.assertMayTakeCash(tx, actor.userId);
     const branch = await this.lockBranch(tx, branchId);
     return this.drawerFor(tx, actor, branch, true);
+  }
+
+  /** «إيقاف القبض النقدي» (تتبع الأموال): a manager stopped this employee from taking new cash until it is lifted. */
+  async assertMayTakeCash(db: Db, userId: string) {
+    const user = await db.user.findUnique({ where: { id: userId }, select: { cashBlockedAt: true, cashBlockedReason: true } });
+    if (user?.cashBlockedAt) throw new ForbiddenException(`القبض النقدي موقوف عليك${user.cashBlockedReason ? ` (${user.cashBlockedReason})` : ''}. سلّم ما عندك لأمين الصندوق واطلب من المدير رفع الإيقاف`);
   }
 
   /**

@@ -1077,6 +1077,32 @@ export const NOTIFICATION_CATALOG = {
       ur: { title: 'آپ کے خلاف درج: {{penaltyType}}', body: '{{penaltyDetails}}' },
     },
   },
+  CASH_HANDOVER_CLAIM: {
+    audience: 'STAFF',
+    group: 'الصندوق والعهد',
+    label: 'مطالبة بتسليم النقد',
+    trigger: 'عند مطالبة مدير للموظف بتسليم النقد الذي عنده لأمين الصندوق من «تتبع الأموال» (للموظف نفسه)',
+    title: 'مطلوب تسليم النقد الذي عندك',
+    body: 'يطلب منك {{senderName}} تسليم {{amount}} لأمين الصندوق. {{message}}',
+    variables: ['userName', 'senderName', 'amount', 'message'],
+    translations: {
+      en: { title: 'Please hand in the cash you hold', body: '{{senderName}} asks you to hand {{amount}} to the treasurer. {{message}}' },
+      ur: { title: 'آپ کے پاس موجود نقد جمع کروائیں', body: '{{senderName}} آپ سے {{amount}} خزانچی کو جمع کروانے کا کہہ رہے ہیں۔ {{message}}' },
+    },
+  },
+  CASH_RECEIPTS_BLOCKED: {
+    audience: 'STAFF',
+    group: 'الصندوق والعهد',
+    label: 'إيقاف القبض النقدي أو رفعه',
+    trigger: 'عند إيقاف قبض النقد على الموظف أو رفع الإيقاف من «تتبع الأموال» (للموظف نفسه)',
+    title: '{{message}}',
+    body: '{{penaltyDetails}}',
+    variables: ['userName', 'message', 'penaltyDetails'],
+    translations: {
+      en: { title: '{{message}}', body: '{{penaltyDetails}}' },
+      ur: { title: '{{message}}', body: '{{penaltyDetails}}' },
+    },
+  },
   CREW_COLLEAGUE_REPORT: {
     audience: 'STAFF',
     group: 'طاقم الرحلة',

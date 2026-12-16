@@ -41,9 +41,12 @@ const num = (value: unknown, min: number, max: number, fallback: number) => {
  * The designer's ordinary layers are cleaned as the room cards' are; a block keeps its place, its kind of part and its
  * zoom. Anything else is dropped, so a design saved from a bad request can never break a printed letter.
  */
+/** The letter's lists a free table may repeat a row over (LETTER_TABLE_LISTS in durob-admin/lib/letterDesign.ts). */
+export const LETTER_TABLE_LISTS = ['lines'] as const;
+
 export function cleanLetterElements(
   raw: unknown,
-  { blocks = LETTER_BLOCKS as readonly string[], fields = LETTER_FIELDS as readonly string[], noun = 'الخطاب', lists = [] as readonly string[] } = {},
+  { blocks = LETTER_BLOCKS as readonly string[], fields = LETTER_FIELDS as readonly string[], noun = 'الخطاب', lists = LETTER_TABLE_LISTS as readonly string[] } = {},
 ) {
   if (!Array.isArray(raw)) throw new BadRequestException(`طبقات ${noun} غير صالحة`);
   if (raw.length > MAX_ELEMENTS) throw new BadRequestException(`الحد الأقصى ${MAX_ELEMENTS} طبقة في ${noun}`);

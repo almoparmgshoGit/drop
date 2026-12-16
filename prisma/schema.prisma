@@ -470,6 +470,10 @@ model User {
   /// Set while a customer is blocked: they cannot sign in, book or write to support.
   blockedAt               DateTime?
   blockedReason           String?
+  /// «إيقاف القبض النقدي» (تتبع الأموال): while set, this employee takes no new cash on bookings until a manager lifts it.
+  cashBlockedAt           DateTime?
+  cashBlockedReason       String?
+  cashBlockedByName       String?
   /// The last sign-in or session refresh; a refresh moves it at most every few minutes. Shown to admins as "last login".
   lastLoginAt             DateTime?
   /// The last time a crew member's app was open (in the foreground, or on a trip screen). The crew watchdog reads it.
@@ -6046,4 +6050,45 @@ model UncollectedDecision {
   @@index([status, decidedAt])
   @@index([branchId, decidedAt])
   @@index([employeeId])
+}
+
+/// What a manager did on an employee's cash account from «تتبع الأموال».
+enum CashAccountActionKind {
+  /// An open shortage custody (عجز) charged to the employee's salary, in full or in part.
+  SHORTAGE_DEDUCTION
+  /// An open shortage custody written off as a company loss, with nothing deducted.
+  SHORTAGE_WAIVER
+  /// A salary-deduction penalty (جزاء) over traced money, its amount the traced amount or more or less.
+  PENALTY
+  /// «مطالبة بالتسليم»: the employee was told to hand their cash to the treasurer.
+  HANDOVER_CLAIM
+  /// «إيقاف القبض النقدي» and lifting it.
+  CASH_BLOCK
+  CASH_UNBLOCK
+}
+
+/// The log of the employee-account actions (تتبع الأموال). Append-only; the money itself moves in the usual records it names.
+model CashAccountAction {
+  id                  String                @id @default(uuid())
+  number              Int                   @unique @default(autoincrement())
+  userId              String
+  userName            String?
+  kind                CashAccountActionKind
+  amount              Decimal?              @db.Decimal(12, 2)
+  /// SHORTAGE_*: the shortage custody; PENALTY: what was traced (a booking, a cash movement or a custody), if any.
+  custodyId           String?
+  bookingId           String?
+  movementId          String?
+  penaltyId           String?
+  payrollAdjustmentId String?
+  /// SHORTAGE_DEDUCTION: the part written off.
+  waived              Decimal?              @db.Decimal(12, 2)
+  note                String?
+  createdById         String
+  createdByName       String?
+  createdAt           DateTime              @default(now())
+
+  @@index([userId, createdAt])
+  @@index([custodyId])
+  @@index([bookingId])
 }

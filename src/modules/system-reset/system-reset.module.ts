@@ -94,6 +94,7 @@ export const RESET_GROUPS: Group[] = [
       { table: 'CityBoxCount' },
       { table: 'CityClosing' },
       { table: 'IntercityDue' },
+      { table: 'CashAccountAction' },
     ],
   },
   {
@@ -210,7 +211,7 @@ const TABLE_LABELS: Record<string, string> = {
   FixedExpensePayment: 'سداد المصروفات الثابتة', FixedExpenseAttachment: 'مرفقات المصروفات الثابتة', AccountClosing: 'التصفيات',
   MonthSettlementApproval: 'اعتمادات التصفية الشهرية', CashRemittance: 'التوريدات', RemittedSession: 'جلسات التوريد', CashRemittanceAttachment: 'مرفقات التوريدات',
   CityBoxEntry: 'حركات صناديق المدن', CityBoxCount: 'جرد صناديق المدن', CityClosing: 'تصفيات المدن', CityClosingAdjustment: 'تسويات تصفيات المدن',
-  IntercityDue: 'المستحقات بين المدن', CashBox: 'صناديق الفروع والكاشير',
+  IntercityDue: 'المستحقات بين المدن', CashAccountAction: 'إجراءات حسابات الموظفين النقدية', CashBox: 'صناديق الفروع والكاشير',
   Branch: 'الفروع', WalletTransaction: 'حركات المحافظ', LoyaltyTransaction: 'حركات النقاط', LoyaltyRule: 'قواعد الولاء', LoyaltyVoucher: 'القسائم',
   VoucherPurchase: 'مشتريات القسائم', VoucherCard: 'بطاقات القسائم', Coupon: 'الكوبونات', CustomerComplaint: 'شكاوى العملاء',
   ComplaintMessage: 'رسائل الشكاوى', ComplaintAttachment: 'مرفقات الشكاوى', EmployeeProfile: 'الملفات الوظيفية', SalaryStructure: 'هياكل الرواتب',

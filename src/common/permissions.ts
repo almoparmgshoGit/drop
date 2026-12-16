@@ -95,6 +95,8 @@ export const PERMISSION_GROUPS = [
       { key: 'collections.collect', label: 'تسجيل دفعات التحصيل على الحجوزات' },
       { key: 'collections.assign', label: 'إسناد التحصيل لموظف' },
       { key: 'collections.uncollected_decide', label: 'قرار المبالغ غير المحصّلة بعد انتهاء الرحلة: خصم من راتب الموظف أو إعفاء' },
+      { key: 'cash.trace', label: '«تتبع الأموال»: مراحل انتقال النقد من الكاشير إلى المالك، وتتبع حجز أو حركة، وحسابات الموظفين النقدية' },
+      { key: 'cash.accountability', label: 'إجراءات حساب الموظف النقدي: خصم العجز من الراتب أو إعفاؤه، الجزاء، المطالبة بالتسليم، وإيقاف القبض النقدي ورفعه' },
     ],
   },
   {
@@ -414,7 +416,7 @@ const NOT_IN_CASHIER = new Set<string>([
   'fixed_expenses.view', 'fixed_expenses.manage', 'fixed_expenses.pay',
   // Deleting and promotions
   'customers.delete', 'employees.delete', 'coupons.delete', 'offers.manage', 'offers.delete',
-  'marketers.commissions',
+  // marketers.commissions IS in the cashier (user, 2026-12-16): «كشف حساب المسوّق» tab with payouts, and withdrawal requests.
   // Website, audit, system reset
   'website.faq', 'website.messages', 'website.content', 'audit.view', 'system.reset',
   // HR and payroll (the cashier has only the employee's own HR page, which needs no permission)

@@ -81,6 +81,18 @@ export class PushService implements OnModuleDestroy {
     this.deliver(messages).catch((err) => this.logger.warn(`Push failed: ${(err as Error).message}`));
   }
 
+  /**
+   * One push to every phone signed in to one app (customer or team), with no notification row: an announcement such as a
+   * new over-the-air update. Returns how many phones it went to.
+   */
+  async broadcastToApp(app: 'customer' | 'team', message: { event: string; title: string; body: string }) {
+    const rows = await this.prisma.pushToken.findMany({ where: { app }, distinct: ['userId'], select: { userId: true } });
+    const devices = await this.prisma.pushToken.count({ where: { app } });
+    // deliver sends a customer event to the person's customer-app phones only, never their team-app ones.
+    this.deliver(rows.map((row) => ({ id: '', userId: row.userId, ...message }))).catch((err) => this.logger.warn(`Push failed: ${(err as Error).message}`));
+    return devices;
+  }
+
   async register(userId: string, token: string, platform: string, app = 'customer') {
     await this.prisma.pushToken.upsert({
       where: { token },

@@ -59,6 +59,7 @@ import { SupervisorsModule } from './modules/supervisors/supervisors.module';
 import { CrewRequestsModule } from './modules/crew-requests/crew-requests.module';
 import { HrModule } from './modules/hr/hr.module';
 import { UncollectedModule } from './modules/uncollected/uncollected.module';
+import { MoneyTraceModule } from './modules/money-trace/money-trace.module';
 import { ComplaintsModule } from './modules/complaints/complaints.module';
 import { TripChatModule } from './modules/trip-chat/trip-chat.module';
 import { TablePreferencesModule } from './modules/table-preferences/table-preferences.module';
@@ -72,6 +73,7 @@ import { StaysModule } from './modules/stays/stays.module';
 import { WebsiteModule } from './modules/website/website.module';
 import { CitiesModule } from './modules/cities/cities.module';
 import { IntercityModule } from './modules/intercity/intercity.module';
+import { AppUpdatesModule } from './modules/app-updates/app-updates.module';
 
 @Module({
   imports: [
@@ -133,6 +135,7 @@ import { IntercityModule } from './modules/intercity/intercity.module';
     CrewRequestsModule,
     HrModule,
     UncollectedModule,
+    MoneyTraceModule,
     ComplaintsModule,
     TripChatModule,
     TablePreferencesModule,
@@ -145,6 +148,7 @@ import { IntercityModule } from './modules/intercity/intercity.module';
     WebsiteModule,
     CitiesModule,
     IntercityModule,
+    AppUpdatesModule,
   ],
   providers: [
     { provide: APP_GUARD, useClass: ThrottlerGuard },

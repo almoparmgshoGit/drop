@@ -361,6 +361,8 @@ export class CollectionsService {
     const intoDrawer = input.method === 'CASH' && !input.crewCustody;
     if (intoDrawer && !input.branchId) throw new BadRequestException('اختر صندوق الفرع الذي يستلم النقد');
     // Branch before booking, the same order as every other drawer write, so these cannot deadlock.
+    // A supervisor stopped from taking cash cannot take it on the bus either.
+    if (input.method === 'CASH' && !intoDrawer) await this.cash.assertMayTakeCash(tx, actor.userId);
     const drawer = intoDrawer ? await this.cash.openDrawer(tx, input.branchId!, actor) : null;
     await this.events.lock(tx, input.bookingId);
 
