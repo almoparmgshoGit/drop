@@ -189,7 +189,7 @@ export class CityBoxService {
           createdByName: row.createdByName,
           createdAt: row.createdAt,
           /** The receiver may not be its sender. */
-          canReceive: row.createdById !== actor.userId,
+          canReceive: row.createdById !== actor.userId || actor.permissions.includes('cash.self_receive'),
         })),
       },
       /** What the box sent (fundings, to the owner or the bank) still waiting for the other side. */
