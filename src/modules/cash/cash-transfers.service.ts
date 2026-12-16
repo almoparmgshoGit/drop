@@ -173,7 +173,7 @@ export class CashTransfersService {
         ...(actor && {
           /** What the caller may do with it (the server checks again). */
           actions: {
-            receive: row.status === 'PENDING' && row.createdById !== actor.userId && (row.kind === 'BRANCH_TO_CITY' ? operator : row.kind === 'CITY_TO_BRANCH' && actor.permissions.includes('cash.operate')),
+            receive: row.status === 'PENDING' && (row.createdById !== actor.userId || actor.permissions.includes('cash.self_receive')) && (row.kind === 'BRANCH_TO_CITY' ? operator : row.kind === 'CITY_TO_BRANCH' && actor.permissions.includes('cash.operate')),
             cancel: row.status === 'PENDING' && (row.createdById === actor.userId || actor.permissions.includes('remittances.match') || operator),
             reverse: (row.status === 'RECEIVED' || row.status === 'DIFFERENCE') && actor.permissions.includes('cash.reverse') && (row.kind === 'BRANCH_TO_CITY' || row.kind === 'CITY_TO_BRANCH' || ((row.kind === 'CITY_TO_OWNER' || row.kind === 'CITY_TO_BANK') && actor.permissions.includes('owner.confirm'))),
           },
@@ -601,7 +601,8 @@ export class CashTransfersService {
   async receive(actor: CashActor, id: string, dto: ReceiveTransferDto) {
     const found = await this.prisma.cashRemittance.findUnique({ where: { id }, select: { kind: true, branchId: true, cityId: true, toBranchId: true, createdById: true } });
     if (!found) throw new NotFoundException('التحويل غير موجود');
-    if (found.createdById === actor.userId) throw new ForbiddenException('لا يستلم المرسل تحويله بنفسه');
+    // A branch treasurer who also keeps the city box receives their own transfer only with cash.self_receive.
+    if (found.createdById === actor.userId && !actor.permissions.includes('cash.self_receive')) throw new ForbiddenException('لا يستلم المرسل تحويله بنفسه إلا بصلاحية «استلام تسليمه أو تحويله بنفسه»');
     if (found.kind === 'BRANCH_TO_CITY') return this.receiveAtCity(actor, id, found as { branchId: string; cityId: string }, dto);
     if (found.kind === 'CITY_TO_BRANCH') return this.receiveAtBranch(actor, id, found as { toBranchId: string; cityId: string }, dto);
     throw new ConflictException(found.kind === 'BRANCH_TO_BANK' || found.kind === 'CITY_TO_BANK' ? 'الإيداع البنكي يُطابَق مع كشف البنك' : 'يؤكد المالك استلام هذا التوريد من صفحة المالك');

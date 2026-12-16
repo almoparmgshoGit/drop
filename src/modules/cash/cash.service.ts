@@ -752,7 +752,8 @@ export class CashService {
       if (!this.managesBranch(actor, branch)) throw new ForbiddenException('يستلم النقد أمين الصندوق (مدير الفرع)');
       const handover = await tx.cashHandover.findUniqueOrThrow({ where: { id } });
       if (handover.status !== 'PENDING') throw new ConflictException(handover.status === 'RECEIVED' ? 'تم استلام هذا التسليم مسبقًا' : 'هذا التسليم ملغى');
-      if (handover.cashierId === actor.userId) throw new ForbiddenException('لا يستلم الكاشير تسليمه بنفسه');
+      // Someone who is both the cashier and the treasurer receives their own handover only with cash.self_receive.
+      if (handover.cashierId === actor.userId && !actor.permissions.includes('cash.self_receive')) throw new ForbiddenException('لا يستلم الكاشير تسليمه بنفسه إلا بصلاحية «استلام تسليمه أو تحويله بنفسه»');
       const box = await tx.cashSession.findUniqueOrThrow({ where: { id: handover.cashierSessionId } });
       if (box.status !== 'OPEN') throw new ConflictException('صندوق الكاشير مقفل');
       const main = await tx.cashSession.findUniqueOrThrow({ where: { id: box.mainSessionId! } });

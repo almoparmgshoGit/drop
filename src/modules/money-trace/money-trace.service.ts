@@ -571,7 +571,7 @@ export class MoneyTraceService {
       },
       totals: { ...totals, inHand },
       box,
-      handovers: handovers.map((row) => ({ ...handoverView(row), canReceive: row.status === 'PENDING' && !self && manages(branchesById.get(row.branchId) ?? { managerId: null }) })),
+      handovers: handovers.map((row) => ({ ...handoverView(row), canReceive: row.status === 'PENDING' && (!self || actor.permissions.includes('cash.self_receive')) && manages(branchesById.get(row.branchId) ?? { managerId: null }) })),
       custodies: custodyRows,
       crew: { count: crew.length, amount: toSar(crewCash) },
       receipts: receipts.map((row) => ({

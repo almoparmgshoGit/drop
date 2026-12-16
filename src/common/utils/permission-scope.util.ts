@@ -259,7 +259,7 @@ export const SCOPE_KEYS = {
   ],
   cash: [
     'cash.view', 'cash.operate', 'cash.overview', 'cash.reverse', 'custody.issue', 'custody.settle', 'collections.view',
-    'collections.collect', 'collections.assign', 'collections.uncollected_decide', 'cash.trace', 'cash.accountability', 'remittances.view', 'remittances.create', 'remittances.match',
+    'collections.collect', 'collections.assign', 'collections.uncollected_decide', 'cash.trace', 'cash.accountability', 'cash.self_receive', 'remittances.view', 'remittances.create', 'remittances.match',
     'invoices.view', 'expenses.view',
   ],
   finance: [
