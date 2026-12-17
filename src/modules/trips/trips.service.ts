@@ -25,7 +25,6 @@ import { HousingTerms, startingSeatPrice } from '../../common/utils/housing-pric
 import { normalizePricingRules, PricedSeatTrip, seatPricingSar } from '../../common/utils/dynamic-pricing.util';
 import { CREW_WINDOW_SELECT, MAX_CREW_OPENS_BEFORE_MINUTES, crewWindow } from '../../common/utils/crew-window.util';
 import { seatLayoutFor, seatNumbersOf, storedSeatLayout, tripSeatLayout } from '../../common/utils/bus-layout.util';
-import { assertSinglesFitRange } from '../../common/utils/singles-seats.util';
 import { applySeatLayout } from '../../common/utils/trip-seats.util';
 import { bookedOnTrips, goOnlyBookings, lockTripsWithLinked, manifestSeatsByTrip, returningBookingIds, ridingBackSeats, seatlessRiders } from '../../common/utils/linked-seats.util';
 import { tripRatingSummaries } from '../../common/utils/trip-ratings.util';
@@ -2770,8 +2769,7 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
 
       const busId = dto.busId !== undefined ? dto.busId || null : existing.busId;
       const bus = dto.busId !== undefined ? await this.resolveBus(tx, busId) : null;
-      // The bus may arrive after the trip went on sale, so what it allows is checked against who already booked.
-      if (busId !== existing.busId) await assertSinglesFitRange(tx, { id }, await this.appSettings.singlesRange(busId));
+      // A bus may arrive after the trip went on sale: a single already seated outside its singles range keeps the seat, as staff may seat singles in family seats.
       // A van or minibus brings its own seats. Taking the vehicle off leaves the seats as they are until another is chosen.
       if (bus && busId !== existing.busId) await applySeatLayout(tx, id, seatLayoutFor(bus));
       const driverIds = dto.driverIds ?? existing.drivers.map((d) => d.userId);
@@ -2990,7 +2988,6 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
     // A way back already moved to its own bus stays on it, like a crew picked for it.
     const busChanged = change.busId !== outbound.busId && reverse.busId === outbound.busId;
     const busId = busChanged ? change.busId : reverse.busId;
-    if (busChanged) await assertSinglesFitRange(tx, { id: reverse.id }, await this.appSettings.singlesRange(busId));
 
     await this.assertNoScheduleConflict(tx, {
       busId,
