@@ -199,14 +199,15 @@ export class FinanceVouchersService {
   // ---------------------------------------------------------------- create, edit a draft, submit
 
   /** links: what another section saves the voucher for (a bus charter's receipt), set by that section only, never by the form. */
-  async create(actor: CashActor, dto: VoucherFormDto, files: UploadedInvoice[] = [], links: { busCharterId?: string } = {}) {
+  async create(actor: CashActor, dto: VoucherFormDto, files: UploadedInvoice[] = [], links: { busCharterId?: string; ownerCash?: boolean } = {}) {
     const idempotencyKey = `${actor.userId}:${dto.idempotencyKey}`;
     const repeated = await this.prisma.financeVoucher.findUnique({ where: { idempotencyKey } });
     if (repeated) return links.busCharterId ? { id: repeated.id } : this.detail(actor, repeated.id);
 
     const draft = dto.kind === 'PAYMENT' && dto.draft === true;
     // A charter's receipt is for the charter's own branch, which its section already checked against the employee.
-    const prepared = await this.prepare(actor, dto, files.length, draft, !!links.busCharterId);
+    // The owner's own cash for a charter is taken by the owner in hand: no branch, no box (ownerCash).
+    const prepared = await this.prepare(actor, dto, files.length, draft, !!links.busCharterId, !!links.ownerCash);
     const attachments = readInvoiceFiles(files, actor.userId);
 
     try {
@@ -273,7 +274,7 @@ export class FinanceVouchersService {
    * Checks the form against the rules of its kind and copies in the party's name and the balances to print. Throws a
    * message the clerk can act on.
    */
-  private async prepare(actor: CashActor, dto: VoucherFormDto, attachmentCount: number, draft: boolean, branchChecked = false) {
+  private async prepare(actor: CashActor, dto: VoucherFormDto, attachmentCount: number, draft: boolean, branchChecked = false, ownerCash = false) {
     const today = riyadhDate(new Date());
     if (dto.date > today) throw new BadRequestException('لا يُسجَّل سند بتاريخ لاحق');
     const scope = await this.scope(actor);
@@ -281,7 +282,7 @@ export class FinanceVouchersService {
     if (!branchChecked && dto.branchId && !scope.all && !scope.branchIds.includes(dto.branchId)) throw new ForbiddenException('تسجل سندات فرعك فقط');
     const branch = dto.branchId ? await this.prisma.branch.findUnique({ where: { id: dto.branchId }, select: { id: true, name: true, isActive: true } }) : null;
     if (dto.branchId && !branch) throw new BadRequestException('الفرع غير موجود');
-    if (dto.method === 'CASH' && !branch) throw new BadRequestException('النقد يدخل صندوق فرع ويخرج منه، فاختر الفرع');
+    if (dto.method === 'CASH' && !branch && !ownerCash) throw new BadRequestException('النقد يدخل صندوق فرع ويخرج منه، فاختر الفرع');
     if (dto.method === 'TRANSFER' && !dto.reference && !draft) throw new BadRequestException('اكتب رقم المرجع أو الحوالة');
     await assertPeriodOpen(this.prisma, dto.date);
 
@@ -773,9 +774,10 @@ export class FinanceVouchersService {
   }
 
   /** Vouchers as printed, several at once (طباعة المحدد), with the seller and the branches for the footer. */
-  async printable(actor: CashActor, ids: string[]) {
-    const vouchers = await this.prisma.financeVoucher.findMany({ where: { id: { in: ids } }, include: DETAIL_INCLUDE });
-    for (const voucher of vouchers) await this.assertVisible(actor, voucher);
+  /** busCharterId: printed from a charter (checked by its own section), so only that charter's vouchers and no branch check. */
+  async printable(actor: CashActor, ids: string[], busCharterId?: string) {
+    const vouchers = await this.prisma.financeVoucher.findMany({ where: { id: { in: ids }, ...(busCharterId && { busCharterId }) }, include: DETAIL_INCLUDE });
+    if (!busCharterId) for (const voucher of vouchers) await this.assertVisible(actor, voucher);
     const order = new Map(ids.map((id, index) => [id, index]));
     vouchers.sort((a, b) => (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0));
     const [settings, branches] = await Promise.all([

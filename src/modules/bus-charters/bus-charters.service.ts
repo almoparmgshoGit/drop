@@ -46,6 +46,9 @@ const money = (value: Prisma.Decimal | number | null | undefined) => Number(valu
 /** The days a charter holds its buses, both ends included. */
 const daysBetween = (from: string, to: string) => Math.round((dateOnly(to).getTime() - dateOnly(from).getTime()) / DAY_MS) + 1;
 const can = (actor: CashActor, key: string) => actor.permissions.includes(key);
+/** The owner: the owner's account, or whoever holds the owner's confirmations. */
+const isOwner = (actor: CashActor) => actor.role === 'ADMIN' || (actor.allPermissions ?? actor.permissions).includes('owner.confirm');
+const OWNER_CASH_ONLY = 'حجز الإدارة العامة يستلم نقدًا المالك فقط؛ اختر شبكة أو تحويل، أو اختر الفرع';
 
 const BUS_DETAIL_SELECT = {
   id: true,
@@ -178,6 +181,8 @@ export class BusChartersService {
       })),
       /** Cash taken goes into this employee's own cashier box (else the branch's main box), as every receipt voucher's. */
       ownDrawer,
+      /** The owner without a cashier box of their own: cash they take is theirs in hand (a receipt voucher, no box). */
+      ownerCash: isOwner(actor) && !ownDrawer,
       canSeeCosts: seesCosts,
       canTakePayment: can(actor, 'collections.collect'),
       canCancel: can(actor, 'charters.cancel'),
@@ -461,7 +466,7 @@ export class BusChartersService {
     if (payments.length && !can(actor, 'collections.collect')) throw new ForbiddenException('ليست لديك صلاحية تسجيل الدفعات، احفظ الحجز دون دفع');
     if (new Set(payments.map((payment) => payment.method)).size !== payments.length) throw new BadRequestException('طريقة الدفع مكررة');
     const branchId = await this.sellingBranch(actor, dto.branchId);
-    if (payments.some((payment) => payment.method === 'CASH') && !branchId) throw new BadRequestException('النقد يدخل صندوق فرع، فاختر الفرع');
+    if (payments.some((payment) => payment.method === 'CASH') && !branchId && !isOwner(actor)) throw new BadRequestException(OWNER_CASH_ONLY);
 
     let id: string;
     try {
@@ -605,34 +610,57 @@ export class BusChartersService {
 
   // ---------------------------------------------------------------- money
 
-  /** One payment from the company: a receipt voucher on the charter's invoice, cash into the employee's box. */
+  /**
+   * Whether cash the employee takes (or pays back) on this charter is the owner's in hand rather than a box's: the owner
+   * executing it without a cashier box of their own, or any head-office charter (which only the owner takes cash for).
+   */
+  private async ownerTakesCash(actor: CashActor, branchId: string | null) {
+    if (!isOwner(actor)) {
+      if (!branchId) throw new BadRequestException(OWNER_CASH_ONLY);
+      return false;
+    }
+    return !branchId || !(await this.cash.ownDrawerToday(actor.userId));
+  }
+
+  /** The charter in a line, for its vouchers: company, buses with plates, days, route and rooms. */
+  private detailsLine(charter: CharterRow) {
+    const plates = charter.buses.map((row) => row.plateNumber).join('، ');
+    const route = charter.origin && charter.destination ? ` · ${charter.origin} ← ${charter.destination}` : '';
+    const rooms = charter.rooms.length ? ` · سكن: ${charter.rooms.map((row) => `${row.hotelName} ${row.quantity} ${roomUnitLabel(row.rateUnit, row.type)} × ${row.nights} ليلة`).join('، ')}` : '';
+    return `${charter.company.name} · ${charter.buses.length} باص (${plates}) · ${charter.days} يوم من ${dayOf(charter.startDate)} إلى ${dayOf(charter.endDate)}${route}${rooms}`;
+  }
+
+  /**
+   * One payment from the company: a receipt voucher (سند قبض) on the charter's invoice, with the charter's details; cash
+   * into the employee's box, or the owner's in hand when the owner takes it.
+   */
   private async receipt(actor: CashActor, id: string, payment: CharterPaymentDto, idempotencyKey: string) {
-    const charter = await this.prisma.busCharter.findUnique({ where: { id }, include: { company: true, invoice: true } });
+    const charter = await this.prisma.busCharter.findUnique({ where: { id }, include: CHARTER_INCLUDE });
     if (!charter) throw new NotFoundException('حجز الباصات غير موجود');
     if (charter.status === 'CANCELLED') throw new ConflictException('هذا الحجز ملغى');
     if (!charter.invoice || charter.invoice.voidedAt) throw new ConflictException('لا توجد فاتورة قائمة على هذا الحجز');
+    const ownerCash = payment.method === 'CASH' && (await this.ownerTakesCash(actor, charter.branchId));
     const form = {
       kind: 'RECEIPT',
       date: today(),
-      branchId: charter.branchId ?? undefined,
+      branchId: ownerCash ? undefined : (charter.branchId ?? undefined),
       partyType: 'COMPANY',
       partyId: charter.companyId,
       amount: payment.amount,
       method: payment.method,
       reference: payment.reference,
-      description: `دفعة حجز باصات ${charter.code} (${dayOf(charter.startDate)} إلى ${dayOf(charter.endDate)})`,
+      description: `دفعة حجز باصات ${charter.code} · فاتورة ${charter.invoice.code} · ${this.detailsLine(charter)}${ownerCash ? ` · نقدًا استلمه المالك ${actor.name ?? ''}`.trimEnd() : ''}`.slice(0, 500),
       purpose: 'INVOICE_PAYMENT',
       companyInvoiceId: charter.invoice.id,
       idempotencyKey,
     } as unknown as VoucherFormDto;
-    return this.vouchers.create(actor, form, [], { busCharterId: id });
+    return this.vouchers.create(actor, form, [], { busCharterId: id, ownerCash });
   }
 
   async collect(actor: CashActor, id: string, dto: CollectCharterDto) {
     const charter = await this.prisma.busCharter.findUnique({ where: { id }, select: { branchId: true } });
     if (!charter) throw new NotFoundException('حجز الباصات غير موجود');
     await this.assertReach(actor, charter);
-    if (dto.method === 'CASH' && !charter.branchId) throw new BadRequestException('حجز الإدارة العامة لا يستلم نقدًا في صندوق، اختر شبكة أو تحويل');
     await this.receipt(actor, id, dto, dto.idempotencyKey);
     return this.detail(actor, id);
   }
@@ -650,7 +678,8 @@ export class BusChartersService {
     const refund = halalas(dto.refundAmount);
     if (refund > 0 && !dto.refundMethod) throw new BadRequestException('اختر طريقة رد المبلغ');
     if (refund > 0 && dto.refundMethod === 'TRANSFER' && !dto.refundReference) throw new BadRequestException('اكتب رقم الحوالة أو مرجعها');
-    if (refund > 0 && dto.refundMethod === 'CASH' && !found.branchId) throw new BadRequestException('حجز الإدارة العامة لا يُرد نقدًا من صندوق');
+    // Cash paid back by the owner in hand leaves no box, as cash the owner took entered none.
+    const ownerPays = refund > 0 && dto.refundMethod === 'CASH' && (await this.ownerTakesCash(actor, found.branchId));
 
     await this.prisma.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT "id" FROM "BusCharter" WHERE "id" = ${id} FOR UPDATE`;
@@ -694,8 +723,8 @@ export class BusChartersService {
             kind: 'PAYMENT',
             status: 'APPROVED',
             date: dateOnly(day),
-            branchId: charter.branchId,
-            branchName: charter.branch?.name ?? null,
+            branchId: ownerPays ? null : charter.branchId,
+            branchName: ownerPays ? null : (charter.branch?.name ?? null),
             partyType: 'COMPANY',
             partyName: charter.company.name,
             partyDetail: charter.company.vatNumber ? `الرقم الضريبي ${charter.company.vatNumber}` : charter.company.phone,
@@ -705,7 +734,7 @@ export class BusChartersService {
             amount: sar(refund),
             method: dto.refundMethod!,
             reference: dto.refundReference ?? null,
-            description: `رد مبلغ إلغاء حجز باصات ${charter.code}`,
+            description: `رد مبلغ إلغاء حجز باصات ${charter.code} · ${charter.company.name} (${dayOf(charter.startDate)} إلى ${dayOf(charter.endDate)})${ownerPays ? ` · نقدًا دفعه المالك ${actor.name ?? ''}`.trimEnd() : ''}`,
             approvedById: actor.userId,
             approvedByName: actor.name ?? null,
             approvedAt: new Date(),
@@ -713,7 +742,7 @@ export class BusChartersService {
             createdByName: actor.name ?? null,
           },
         });
-        if (dto.refundMethod === 'CASH') {
+        if (dto.refundMethod === 'CASH' && !ownerPays) {
           const drawer = await this.cash.voucherMovement(tx, actor, charter.branchId!, 'VOUCHER_OUT', sar(refund), voucher.id);
           await tx.financeVoucher.update({ where: { id: voucher.id }, data: { cashSessionId: drawer.id } });
         }
@@ -915,6 +944,15 @@ export class BusChartersService {
       })),
       canSeeCosts: seesCosts,
     };
+  }
+
+  /** The charter's vouchers as printed (the receipts with the charter's details), for whoever reaches the charter. */
+  async vouchersPrintable(actor: CashActor, id: string, ids: string[]) {
+    const charter = await this.prisma.busCharter.findUnique({ where: { id }, select: { branchId: true } });
+    if (!charter) throw new NotFoundException('حجز الباصات غير موجود');
+    await this.assertReach(actor, charter);
+    const wanted = ids.length ? ids : (await this.prisma.financeVoucher.findMany({ where: { busCharterId: id, kind: 'RECEIPT', status: { in: STANDING } }, orderBy: { createdAt: 'asc' }, select: { id: true } })).map((row) => row.id);
+    return this.vouchers.printable(actor, wanted, id);
   }
 
   /** The charter's invoice as printed (the company's INV-B form): the sale only, never the rent. */

@@ -57,6 +57,13 @@ class BusChartersController {
     return this.charters.invoice(req.user, id);
   }
 
+  @Get(':id/vouchers/printable')
+  @RequirePermission('charters.view', 'charters.create')
+  @ApiOperation({ summary: "The charter's receipt vouchers as printed (ids=a,b; none = every standing receipt)" })
+  vouchers(@Req() req, @Param('id') id: string, @Query('ids') ids = '') {
+    return this.charters.vouchersPrintable(req.user, id, ids.split(',').filter((one) => /^[\w-]{8,64}$/.test(one)).slice(0, 100));
+  }
+
   @Patch(':id')
   @RequirePermission('charters.create')
   @ApiOperation({ summary: 'Change the dates, buses, drivers, prices or company; the invoice is issued again when the sale changes' })
