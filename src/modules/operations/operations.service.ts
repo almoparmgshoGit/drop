@@ -503,7 +503,7 @@ export class OperationsService {
     const trip = await this.readTrip(id);
     const city = await servedCity(this.prisma, actor);
     if (city && !tripInCity(trip, city)) throw new ForbiddenException('هذه الرحلة خارج نطاق مدينتك');
-    const [riders, incidents, money, crewRows, log, trackingGraceHours, readyWindowMinutes] = await Promise.all([
+    const [riders, incidents, money, crewRows, log, trackingGraceHours, readyWindowMinutes, myDrawer] = await Promise.all([
       this.ridersOf([trip]).then((map) => map.get(trip.id) ?? []),
       this.incidentCounts([trip.id]),
       this.crewMoney([trip.id]),
@@ -511,6 +511,7 @@ export class OperationsService {
       this.logOf(trip.id),
       this.appSettings.number('trackingClosesAfterHours'),
       this.appSettings.number('supervisorAppCheckBeforeMinutes'),
+      this.cash.ownDrawerToday(actor.userId),
     ]);
     const base = this.describeTrip(trip, riders, { openIncidents: incidents.get(trip.id) ?? 0, crewCash: money.get(trip.id)?.cash ?? 0, crewCard: money.get(trip.id)?.card ?? 0, readyWindowMinutes }, now);
 
@@ -585,6 +586,8 @@ export class OperationsService {
         left: base.unpaid,
         unhandedCash,
         rows: payRows,
+        /** The viewer's own cashier box open today: «إلى صندوقي» takes cash into it. */
+        myDrawer,
       },
       log,
     };
@@ -794,6 +797,7 @@ export class OperationsService {
    * once, by the same code as a branch collection; cash stays the holder's custody until a cashier receives it.
    */
   async collect(actor: OpsActor, tripId: string, dto: OpsCollectDto) {
+    if (dto.to === 'ME') return this.collectMyself(actor, tripId, dto);
     const trip = await this.readTrip(tripId);
     const holder = this.custodianOf(trip);
     if (!holder) throw new ConflictException('لا يوجد مشرف ولا سائق لهذه الرحلة ليحصّل المبلغ');
@@ -848,6 +852,41 @@ export class OperationsService {
       null,
     );
     return result;
+  }
+
+  /**
+   * «إلى صندوقي»: the employee pressing the button takes the money themselves, like a collection from the collections page:
+   * cash goes into their own cashier box open today (none open → refused, a manager opens it), a card payment is
+   * recorded under the booking's branch. Nothing becomes crew custody.
+   */
+  private async collectMyself(actor: OpsActor, tripId: string, dto: OpsCollectDto) {
+    await this.readTrip(tripId);
+    await this.collections.assertBookingVisible(actor, dto.bookingId);
+    const drawer = dto.method === 'CASH' ? await this.cash.ownDrawerToday(actor.userId) : null;
+    if (dto.method === 'CASH' && !drawer) throw new ConflictException('ليس لك صندوق كاشير مفتوح اليوم، اطلب من مدير الفرع فتح صندوقك أو حصّل عبر عهدة المشرف');
+    const name = await this.nameOf(actor);
+    const cashActor = { ...actor, name };
+    const amount = await this.prisma.$transaction(
+      async (tx) => {
+        const booking = await tx.booking.findUnique({ where: { id: dto.bookingId }, select: { id: true, tripId: true } });
+        if (!booking || booking.tripId !== tripId) throw new NotFoundException('الحجز ليس على هذه الرحلة');
+        const remaining = (await journeyLegs(tx, booking.id)).reduce((sum, leg) => sum + legOwed(leg), 0);
+        if (remaining === 0) throw new ConflictException('لا يوجد مبلغ مستحق على هذا الحجز');
+        const value = dto.amount !== undefined ? Math.round(dto.amount * 100) : remaining;
+        if (value <= 0 || value > remaining) throw new BadRequestException(`المستحق على الحجز ${toSar(remaining)} ر.س`);
+        await this.collections.collectJourneyInTx(tx, cashActor, booking.id, {
+          method: dto.method,
+          amount: toSar(value),
+          branchId: drawer?.branchId,
+          reference: `حصّله ${name} من لوحة التشغيل`,
+          idempotencyKey: dto.idempotencyKey ?? randomUUID(),
+        });
+        return toSar(value);
+      },
+      { maxWait: 10_000, timeout: 30_000 },
+    );
+    await this.record(tripId, actor, 'COLLECT', `تحصيل ${amount} ر.س ${dto.method === 'CASH' ? `نقداً في صندوق ${name} (${drawer!.branchName})` : 'شبكة'} بواسطة ${name}`, null);
+    return { amount, to: 'ME' as const };
   }
 
   /** Each holder's custody: what their trips of the day were owed and collected, what they handed in, and what they still hold. */

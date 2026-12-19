@@ -1541,6 +1541,13 @@ export class CashService {
     return new Set(branches.some((branch) => branch.id === own.branchId) ? [own.branchId] : []);
   }
 
+  /** This person's own cashier box open for today, if any: where the booking cash they take goes («إلى صندوقي» in لوحة التشغيل). */
+  async ownDrawerToday(userId: string) {
+    const own = await this.prisma.cashSession.findFirst({ where: { holderId: userId, kind: 'CASHIER', status: 'OPEN' }, select: { branchId: true, businessDate: true, branch: { select: { name: true } } } });
+    if (!own || dateOnly(own.businessDate) !== riyadhToday()) return null;
+    return { branchId: own.branchId, branchName: own.branch.name };
+  }
+
   /** Every write to a branch's money takes this first, so balance checks cannot race each other. */
   private async lockBranch(tx: Db, branchId: string) {
     await tx.$queryRaw`SELECT "id" FROM "Branch" WHERE "id" = ${branchId} FOR UPDATE`;

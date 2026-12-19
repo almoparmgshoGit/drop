@@ -109,6 +109,14 @@ export class OpsCollectDto {
   @IsIn(['CASH', 'NETWORK'])
   method: 'CASH' | 'NETWORK';
 
+  /**
+   * Who takes the money: the trip's supervisor (or driver) as custody (CREW, the default), or the employee pressing the
+   * button (ME), whose cash goes straight into their own open cashier box like any branch collection.
+   */
+  @IsOptional()
+  @IsIn(['CREW', 'ME'])
+  to?: 'CREW' | 'ME';
+
   /** Leave out to collect everything still owed. */
   @IsOptional()
   @IsNumber({ maxDecimalPlaces: 2 })
