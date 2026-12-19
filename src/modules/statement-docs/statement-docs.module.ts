@@ -71,6 +71,9 @@ class BusStatementPrintDto {
   @Matches(DAY, { message: 'التاريخ غير صحيح' }) to: string;
 }
 
+/** Portrait or landscape (تصميم الطباعة): a kind has one design in force for each, as the employee picks on every print. */
+const sameSide = (ratio: number) => (ratio > 1 ? { gt: 1 } : { lte: 1 });
+
 const SELECT = {
   id: true,
   name: true,
@@ -127,9 +130,9 @@ export class StatementDocsService {
     };
   }
 
-  /** One design per kind prints: turning one on turns off the other of its kind. */
-  private async deactivateOthers(tx: Prisma.TransactionClient, kind: StatementDocKind, exceptId: string) {
-    await tx.statementTemplate.updateMany({ where: { kind, isActive: true, id: { not: exceptId } }, data: { isActive: false } });
+  /** One design per kind and orientation prints: turning one on turns off the other of its kind on the same side. */
+  private async deactivateOthers(tx: Prisma.TransactionClient, kind: StatementDocKind, exceptId: string, ratio: number) {
+    await tx.statementTemplate.updateMany({ where: { kind, isActive: true, id: { not: exceptId }, ratio: sameSide(ratio) }, data: { isActive: false } });
   }
 
   async create(actor: Actor, dto: CreateStatementTemplateDto) {
@@ -139,7 +142,7 @@ export class StatementDocsService {
         data: { ...this.data(dto, dto.kind), name: dto.name, kind: dto.kind, isActive: !!dto.isActive, elements: clean(dto.elements ?? [], dto.kind) as Prisma.InputJsonValue, updatedByName },
         select: SELECT,
       });
-      if (row.isActive) await this.deactivateOthers(tx, row.kind, row.id);
+      if (row.isActive) await this.deactivateOthers(tx, row.kind, row.id, row.ratio);
       return row;
     });
   }
@@ -156,7 +159,7 @@ export class StatementDocsService {
         data: { ...this.data({ ...dto, elements }, kind), ...(dto.kind !== undefined && { kind }), ...(dto.isActive !== undefined && { isActive: dto.isActive }), updatedByName },
         select: SELECT,
       });
-      if (row.isActive) await this.deactivateOthers(tx, row.kind, row.id);
+      if (row.isActive) await this.deactivateOthers(tx, row.kind, row.id, row.ratio);
       return row;
     });
   }

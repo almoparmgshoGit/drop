@@ -98,9 +98,14 @@ export class VoucherTemplatesService {
     };
   }
 
-  /** Adopting a design retires the other adopted one of the same paper and kind: one official design for each. */
+  /**
+   * Adopting a design retires the other adopted one of the same paper and kind: one official design for each. On A4 that
+   * is one for portrait and one for landscape, as the employee picks on every print (تصميم الطباعة).
+   */
   private async adopt(tx: Prisma.TransactionClient, id: string, paper: string, kind: FinanceVoucherKind | null, name: string | null) {
-    await tx.voucherTemplate.updateMany({ where: { paper, kind, isActive: true, id: { not: id } }, data: { isActive: false } });
+    const { ratio } = await tx.voucherTemplate.findUniqueOrThrow({ where: { id }, select: { ratio: true } });
+    const side = paper === 'A4' ? { ratio: ratio > 1 ? { gt: 1 } : { lte: 1 } } : {};
+    await tx.voucherTemplate.updateMany({ where: { paper, kind, isActive: true, id: { not: id }, ...side }, data: { isActive: false } });
     await tx.voucherTemplate.update({ where: { id }, data: { adoptedByName: name, adoptedAt: new Date() } });
   }
 
@@ -125,7 +130,8 @@ export class VoucherTemplatesService {
     return this.prisma.$transaction(async (tx) => {
       await tx.voucherTemplate.update({ where: { id }, data: { ...this.data(dto), paper, kind, isActive, updatedByName: name } });
       // Adopted now, or still adopted after moving to another paper or kind.
-      if (isActive && (!current.isActive || paper !== current.paper || kind !== current.kind)) await this.adopt(tx, id, paper, kind, name);
+      const turned = dto.ratio !== undefined && (dto.ratio > 1) !== (current.ratio > 1);
+      if (isActive && (!current.isActive || paper !== current.paper || kind !== current.kind || turned)) await this.adopt(tx, id, paper, kind, name);
       return tx.voucherTemplate.findUniqueOrThrow({ where: { id }, select: SELECT });
     });
   }
@@ -170,7 +176,8 @@ class VoucherTemplatesController {
   }
 
   @Get('adopted')
-  @RequirePermission('vouchers.view')
+  // Whoever prints a voucher (finance, or a bus charter's receipt) prints it on the adopted design.
+  @RequirePermission('vouchers.view', 'vouchers.create', 'charters.view', 'charters.create')
   @ApiOperation({ summary: 'The officially adopted designs that printing uses' })
   adopted() {
     return this.templates.adopted();

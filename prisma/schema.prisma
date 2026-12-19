@@ -4963,6 +4963,22 @@ model StatementTemplate {
   @@index([kind, isActive])
 }
 
+/// تصميم الطباعة: the look of one printed document (a page's print) on A4 portrait or landscape: its header, colours,
+/// signatures and the columns left off by default. docKey "*" is the look every document starts from; with none saved the
+/// built-in look prints (durob-admin/lib/printDesign.ts holds the settings and their defaults).
+model PrintTemplate {
+  id            String   @id @default(uuid())
+  docKey        String
+  /// portrait | landscape
+  orientation   String
+  settings      Json     @default("{}")
+  updatedByName String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@unique([docKey, orientation])
+}
+
 /// A printed statement's number (SH-YYMM-NNNN / SB-YYMM-NNNN), given the first time a supplier's statement for a period is
 /// printed; printing the same supplier, period and filter again keeps its number.
 model StatementIssue {

@@ -33,6 +33,7 @@ import { ManifestsModule } from './modules/manifests/manifests.module';
 import { HotelsModule } from './modules/hotels/hotels.module';
 import { RoomCardsModule } from './modules/room-cards/room-cards.module';
 import { VoucherTemplatesModule } from './modules/voucher-templates/voucher-templates.module';
+import { PrintTemplatesModule } from './modules/print-templates/print-templates.module';
 import { TrackingModule } from './modules/tracking/tracking.module';
 import { LoyaltyModule } from './modules/loyalty/loyalty.module';
 import { VouchersModule } from './modules/vouchers/vouchers.module';
@@ -110,6 +111,7 @@ import { AppUpdatesModule } from './modules/app-updates/app-updates.module';
     HotelsModule,
     RoomCardsModule,
     VoucherTemplatesModule,
+    PrintTemplatesModule,
     TrackingModule,
     LoyaltyModule,
     VouchersModule,

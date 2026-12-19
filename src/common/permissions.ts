@@ -186,6 +186,7 @@ export const PERMISSION_GROUPS = [
       { key: 'supplier_requests.view', label: 'عرض الخطابات: طلبات استئجار الباصات وحجز الغرف وعروض الأسعار، وطباعتها' },
       { key: 'supplier_requests.manage', label: 'إنشاء الخطابات (طلبات الموردين وعروض الأسعار) وتعديلها وإرسالها وتسجيل تأكيد المورد أو قبول العميل وإلغاؤها' },
       { key: 'supplier_requests.design', label: 'تصميم الخطابات (عرض السعر وطلب استئجار الباصات وطلب حجز الغرف) وتفعيل التصميم المطبوع' },
+      { key: 'print.design', label: 'تصميم الطباعة: شكل كل مستند مطبوع طولي وعرضي (الرأس والألوان والتوقيعات والأعمدة الافتراضية)' },
       { key: 'statements.design', label: 'تصميم كشوف حساب الموردين المطبوعة (كشف حساب الفندق وكشف حساب مكتب الباصات) وتفعيل التصميم المطبوع' },
     ],
   },
@@ -423,7 +424,7 @@ const NOT_IN_CASHIER = new Set<string>([
   // Branches management
   'branches.staff', 'branches.delete',
   // Reports, closings, branch performance, fixed expenses, statement designs
-  'analytics.view', 'closings.view', 'closings.approve', 'statements.design',
+  'analytics.view', 'closings.view', 'closings.approve', 'statements.design', 'print.design',
   'performance.view',
   'fixed_expenses.view', 'fixed_expenses.manage', 'fixed_expenses.pay',
   // Deleting and promotions
