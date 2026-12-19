@@ -499,6 +499,8 @@ model User {
   tripDrivers             TripDriver[]
   /// The bus this driver usually drives, set from the bus or from the drivers screen.
   fixedBus                Bus?                  @relation("BusFixedDriver")
+  /// Charter buses (حجز باصات) this driver was put on.
+  charterDrives           BusCharterBus[]       @relation("BusCharterDriver")
   tripSupervisors         TripSupervisor[]
   driverProfile           DriverProfile?
   notifications           Notification[]
@@ -1235,6 +1237,8 @@ model Bus {
   fixedDriver        User?               @relation("BusFixedDriver", fields: [fixedDriverId], references: [id], onDelete: SetNull)
   createdAt          DateTime            @default(now())
   trips              Trip[]
+  /// Whole-bus hires to companies (حجز باصات): the bus is busy on their days.
+  charters           BusCharterBus[]
   services           BusService[]
   /// Shown to customers on the trips the bus runs, in sortOrder; the first is the cover, which imageUrl copies.
   images             BusImage[]
@@ -1989,6 +1993,8 @@ model Hotel {
   /// Room card designs made for this hotel only; without an active one the general design is used.
   roomCardTemplates     RoomCardTemplate[]
   payments              HotelPayment[]
+  /// Rooms asked for with companies' bus charters (حجز باصات), owed to the hotel like its stays.
+  charterRooms          BusCharterRoom[]
   /// The automatic rooming's options last used for this hotel, so every employee opens with them.
   roomingOptions        Json?
 }
@@ -2377,6 +2383,7 @@ model Branch {
   fixedExpensePayments FixedExpensePayment[]
   financeVouchers      FinanceVoucher[]
   companyInvoices      CompanyInvoice[]
+  busCharters          BusCharter[]
   /// The city the branch belongs to (ownership of its money); the free-text city above is the operational scope.
   /// Expense and box rules overriding the city's for this branch (null: the city's).
   boxPolicy            Json?
@@ -4570,6 +4577,7 @@ model ClientCompany {
   updatedAt     DateTime         @updatedAt
   invoices      CompanyInvoice[]
   vouchers      FinanceVoucher[]
+  busCharters   BusCharter[]
 
   @@index([name])
 }
@@ -4603,8 +4611,14 @@ model CompanyInvoice {
   voidedByName   String?
   voidReason     String?
   vouchers       FinanceVoucher[]
+  /// The bus charter this invoice bills now (its sale, or its cancellation fee after a cancel).
+  busCharter     BusCharter?      @relation("BusCharterInvoice")
+  /// Every invoice a bus charter issued, voided ones too (an edit or a cancel issues it again): the tax return reads them.
+  charterId      String?
+  charter        BusCharter?      @relation("BusCharterInvoices", fields: [charterId], references: [id], onDelete: Restrict)
 
   @@index([companyId, issueDate])
+  @@index([charterId])
   @@index([issueDate])
 }
 
@@ -4751,6 +4765,9 @@ model FinanceVoucher {
   voidedAt           DateTime?
   voidedByName       String?
   voidReason         String?
+  /// A receipt for a bus charter (حجز باصات), or a refund paid back to its company when it was cancelled.
+  busCharterId       String?
+  busCharter         BusCharter?                @relation(fields: [busCharterId], references: [id], onDelete: Restrict)
   attachments        FinanceVoucherAttachment[]
 
   @@index([kind, date])
@@ -4759,6 +4776,7 @@ model FinanceVoucher {
   @@index([companyId])
   @@index([supplierId])
   @@index([companyInvoiceId])
+  @@index([busCharterId])
 }
 
 /// The receipt or invoice behind a voucher. Stored in the database so it is only reachable through the API's checks.
@@ -6091,4 +6109,115 @@ model CashAccountAction {
   @@index([userId, createdAt])
   @@index([custodyId])
   @@index([bookingId])
+}
+
+// ----------------------------------------------------------------------------------------------------------------------
+// Bus charters (حجز باصات): a client company hires one or more whole buses for some days. A bus is offered only when no
+// trip and no other charter uses it on any of those days. The rent (what the bus costs the company: its office's way
+// there and way back) is internal; the company is invoiced the sale price (INV-B) and pays by receipt vouchers.
+// ----------------------------------------------------------------------------------------------------------------------
+
+enum BusCharterStatus {
+  CONFIRMED
+  CANCELLED
+}
+
+model BusCharter {
+  id              String           @id @default(uuid())
+  /// BC-<YYMM>-<n>, from the start day.
+  code            String           @unique
+  companyId       String
+  company         ClientCompany    @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  branchId        String?
+  branch          Branch?          @relation(fields: [branchId], references: [id], onDelete: Restrict)
+  /// Calendar days (Riyadh), both included: the buses are busy from the start of startDate to the end of endDate.
+  startDate       DateTime         @db.Date
+  endDate         DateTime         @db.Date
+  days            Int
+  origin          String?
+  destination     String?
+  notes           String?
+  status          BusCharterStatus @default(CONFIRMED)
+  /// Sale before VAT (the buses' sale prices), the VAT on it and the total the company is invoiced.
+  subtotal        Decimal          @db.Decimal(12, 2)
+  vatRate         Decimal          @db.Decimal(5, 2)
+  vat             Decimal          @db.Decimal(12, 2)
+  total           Decimal          @db.Decimal(12, 2)
+  /// What the buses cost (every bus's way there and way back): internal, never printed for the company.
+  cost            Decimal          @db.Decimal(12, 2)
+  /// The invoice that bills it now: the sale, or after a cancel with money kept, the cancellation fee.
+  invoiceId       String?          @unique
+  invoice         CompanyInvoice?  @relation("BusCharterInvoice", fields: [invoiceId], references: [id], onDelete: Restrict)
+  cancelledAt     DateTime?
+  cancelledById   String?
+  cancelledByName String?
+  cancelReason    String?
+  /// Paid back to the company when cancelled; what was paid beyond it is kept as the cancellation fee.
+  refundAmount    Decimal?         @db.Decimal(12, 2)
+  idempotencyKey  String?          @unique
+  createdById     String
+  createdByName   String?
+  createdAt       DateTime         @default(now())
+  updatedAt       DateTime         @updatedAt
+  buses           BusCharterBus[]
+  /// Hotel rooms asked for with the buses (optional): owed to the hotel, sold to the company on the same invoice.
+  rooms           BusCharterRoom[]
+  vouchers        FinanceVoucher[]
+  invoices        CompanyInvoice[] @relation("BusCharterInvoices")
+
+  @@index([startDate, endDate])
+  @@index([companyId])
+  @@index([branchId, startDate])
+  @@index([status])
+}
+
+/// One bus of a charter, with what it costs and what it is sold for. Plate and office are copied in for the statements.
+model BusCharterBus {
+  id            String     @id @default(uuid())
+  charterId     String
+  charter       BusCharter @relation(fields: [charterId], references: [id], onDelete: Cascade)
+  busId         String
+  bus           Bus        @relation(fields: [busId], references: [id], onDelete: Restrict)
+  plateNumber   String
+  vehicleTypeId String?
+  officeId      String?
+  driverId      String?
+  driver        User?      @relation("BusCharterDriver", fields: [driverId], references: [id], onDelete: SetNull)
+  /// The rent of the way there and of the way back, from the bus's settings when booked, editable.
+  outboundCost  Decimal    @default(0) @db.Decimal(10, 2)
+  returnCost    Decimal    @default(0) @db.Decimal(10, 2)
+  /// Sold to the company for this bus, before VAT.
+  salePrice     Decimal    @db.Decimal(10, 2)
+  notes         String?
+
+  @@unique([charterId, busId])
+  @@index([busId])
+  @@index([officeId])
+  @@index([driverId])
+}
+
+/// Hotel rooms a company asks for with its charter: so many units (rooms, or beds when the hotel bills by the bed) of one
+/// type for so many nights from the charter's first day. The cost per unit and night comes from the hotel's price for the
+/// type (editable, internal only, owed to the hotel in its statement); the sale per unit and night is what the company pays.
+model BusCharterRoom {
+  id        String        @id @default(uuid())
+  charterId String
+  charter   BusCharter    @relation(fields: [charterId], references: [id], onDelete: Cascade)
+  hotelId   String
+  hotel     Hotel         @relation(fields: [hotelId], references: [id], onDelete: Restrict)
+  hotelName String
+  city      String
+  type      RoomType
+  /// Copied from the hotel when booked: ROOM = quantity counts rooms, BED = it counts beds.
+  rateUnit  HotelRateUnit
+  quantity  Int
+  nights    Int
+  /// What the hotel is paid per unit and night (internal, never printed for the company).
+  unitCost  Decimal       @db.Decimal(10, 2)
+  /// What the company pays per unit and night, before VAT.
+  unitSale  Decimal       @db.Decimal(10, 2)
+  notes     String?
+
+  @@index([charterId])
+  @@index([hotelId])
 }

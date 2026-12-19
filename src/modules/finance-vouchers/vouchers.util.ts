@@ -45,22 +45,27 @@ export async function peekCode(db: Db, prefix: string, day: string) {
   return `${key}-${String((counter?.value ?? 0) + 1).padStart(4, '0')}`;
 }
 
-/** What is left on a company invoice in halalas: its total less the standing receipts against it (one voucher may be left out). */
+/**
+ * What is left on a company invoice in halalas: its total less the standing receipts against it (one voucher may be left
+ * out), plus what was paid back on it (a cancelled bus charter's refund, the only payment voucher an invoice carries).
+ */
 export async function invoiceRemaining(db: Db, invoice: { id: string; total: Prisma.Decimal }, exceptVoucherId?: string) {
-  const paid = await db.financeVoucher.aggregate({
-    where: { companyInvoiceId: invoice.id, kind: 'RECEIPT', status: { in: STANDING }, ...(exceptVoucherId && { id: { not: exceptVoucherId } }) },
-    _sum: { amount: true },
-  });
-  return halalas(invoice.total) - halalas(paid._sum.amount);
+  const [paid, refunded] = await Promise.all([
+    db.financeVoucher.aggregate({
+      where: { companyInvoiceId: invoice.id, kind: 'RECEIPT', status: { in: STANDING }, ...(exceptVoucherId && { id: { not: exceptVoucherId } }) },
+      _sum: { amount: true },
+    }),
+    db.financeVoucher.aggregate({ where: { companyInvoiceId: invoice.id, kind: 'PAYMENT', status: { in: STANDING } }, _sum: { amount: true } }),
+  ]);
+  return halalas(invoice.total) - halalas(paid._sum.amount) + halalas(refunded._sum.amount);
 }
 
-/** What a company owes in halalas: its invoices that stand less every standing receipt from it, advances included. */
+/**
+ * What a company owes in halalas: its invoices that stand less every standing receipt from it, advances included, plus
+ * what was paid back to it (refunds of cancelled bus charters). received is net of those refunds.
+ */
 export async function companyBalance(db: Db, companyId: string) {
-  const [invoiced, received] = await Promise.all([
-    db.companyInvoice.aggregate({ where: { companyId, voidedAt: null }, _sum: { total: true } }),
-    db.financeVoucher.aggregate({ where: { companyId, kind: 'RECEIPT', status: { in: STANDING } }, _sum: { amount: true } }),
-  ]);
-  return { invoiced: halalas(invoiced._sum.total), received: halalas(received._sum.amount), balance: halalas(invoiced._sum.total) - halalas(received._sum.amount) };
+  return companyBalanceIn(db, companyId, {});
 }
 
 /**
@@ -76,13 +81,14 @@ export async function supplierBalance(db: Db, supplier: { id: string; openingBal
 }
 
 /** A company's balance over some branches only (an employee held to them); every branch without a filter. */
-export async function companyBalanceIn(db: Db, companyId: string, branch?: { branchId?: string | null | { in: string[] } }) {
-  if (!branch || !('branchId' in branch)) return companyBalance(db, companyId);
-  const [invoiced, received] = await Promise.all([
+export async function companyBalanceIn(db: Db, companyId: string, branch: { branchId?: string | null | { in: string[] } } = {}) {
+  const [invoiced, received, refunded] = await Promise.all([
     db.companyInvoice.aggregate({ where: { companyId, voidedAt: null, ...branch }, _sum: { total: true } }),
     db.financeVoucher.aggregate({ where: { companyId, kind: 'RECEIPT', status: { in: STANDING }, ...branch }, _sum: { amount: true } }),
+    db.financeVoucher.aggregate({ where: { companyId, kind: 'PAYMENT', status: { in: STANDING }, ...branch }, _sum: { amount: true } }),
   ]);
-  return { invoiced: halalas(invoiced._sum.total), received: halalas(received._sum.amount), balance: halalas(invoiced._sum.total) - halalas(received._sum.amount) };
+  const net = halalas(received._sum.amount) - halalas(refunded._sum.amount);
+  return { invoiced: halalas(invoiced._sum.total), received: net, balance: halalas(invoiced._sum.total) - net };
 }
 
 export const dayOf = (date: Date) => date.toISOString().slice(0, 10);

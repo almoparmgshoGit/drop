@@ -37,6 +37,7 @@ import {
   RoomNumbersDto,
 } from './hotels.dto';
 import { tripClosing } from '../closings/period-lock';
+import { ROOM_TYPE_LABELS, roomLineCost, roomUnitLabel } from '../bus-charters/charter-rooms.util';
 import { assertTripAccountOpen } from '../../common/utils/trip-account-lock.util';
 
 /** A room waiting for the hotel's number is listed by its place on the sheet. Typed numbers may not look like one. */
@@ -51,7 +52,7 @@ type StatementFilters = { month?: string; from?: string; to?: string; hotel?: st
  * recorded by staff of the branches hotels.rates / hotels.accounts reach (their own, their cities' when held «مدينته»).
  * null: everything (an admin, cities.all, internal callers).
  */
-type HotelReach = { trips: Prisma.TripWhereInput; payments: Prisma.HotelPaymentWhereInput } | null;
+type HotelReach = { trips: Prisma.TripWhereInput; payments: Prisma.HotelPaymentWhereInput; charters: Prisma.BusCharterWhereInput } | null;
 
 const HOTEL_PROFILE = { services: SERVICE_SELECT, images: GALLERY_SELECT } as const;
 
@@ -579,7 +580,7 @@ export class HotelsService {
     if (!actor || seesEveryCity(actor)) return null;
     const branchIds = scopeBranchIds(scopeFor(actor, ['hotels.rates', 'hotels.accounts'])) ?? [];
     const staff = branchIds.length ? await this.prisma.user.findMany({ where: { branchId: { in: branchIds }, role: { not: 'PASSENGER' } }, select: { id: true } }) : [];
-    return { trips: tripWhere(actor), payments: { createdById: { in: staff.map((user) => user.id) } } };
+    return { trips: tripWhere(actor), payments: { createdById: { in: staff.map((user) => user.id) } }, charters: { branchId: { in: branchIds } } };
   }
 
   /**
@@ -736,6 +737,46 @@ export class HotelsService {
       },
     });
 
+    // Rooms asked for with companies' bus charters (حجز باصات): in by the charter's first day, owed once their nights are
+    // over (the first day plus the nights), never on a cancelled charter. A trip chosen leaves them out.
+    const charterRooms = tripFilter
+      ? []
+      : await this.prisma.busCharterRoom.findMany({
+          where: {
+            ...(hotelId && { hotelId }),
+            ...(city && { city }),
+            charter: { status: 'CONFIRMED', startDate: { gte: toDate(from), lte: toDate(to) }, ...reach?.charters },
+          },
+          orderBy: [{ charter: { startDate: 'asc' } }, { charter: { code: 'asc' } }],
+          include: { charter: { select: { id: true, code: true, startDate: true, company: { select: { name: true } } } } },
+        });
+    const charterRows = charterRooms
+      .map((row) => {
+        const checkIn = row.charter.startDate;
+        const checkOut = new Date(checkIn.getTime() + row.nights * DAY_MS);
+        return { row, checkIn, checkOut };
+      })
+      .filter(({ checkOut }) => !endedOnly || riyadhDate(checkOut) <= today)
+      .map(({ row, checkIn, checkOut }) => ({
+        id: row.id,
+        charterId: row.charter.id,
+        code: row.charter.code,
+        company: row.charter.company.name,
+        hotelId: row.hotelId,
+        hotelName: row.hotelName,
+        city: row.city,
+        type: row.type,
+        typeLabel: ROOM_TYPE_LABELS[row.type],
+        unitLabel: roomUnitLabel(row.rateUnit, row.type),
+        rateUnit: row.rateUnit,
+        checkIn,
+        checkOut,
+        quantity: row.quantity,
+        nights: row.nights,
+        rate: money(row.unitCost),
+        cost: roomLineCost(row) / 100,
+      }));
+
     const sar = (value: number) => value / 100;
     const rows: object[] = [];
     const charges: object[] = [];
@@ -803,6 +844,12 @@ export class HotelsService {
       }
     }
 
+    for (const row of charterRows) {
+      totals.bills += Math.round(row.cost * 100);
+      if (row.rateUnit === 'ROOM') totals.rooms += row.quantity;
+    }
+    const chartersDue = charterRows.reduce((sum, row) => sum + Math.round(row.cost * 100), 0);
+
     return {
       hotel: hotel && {
         ...hotel,
@@ -815,10 +862,14 @@ export class HotelsService {
       scope: endedOnly ? 'ended' : 'all',
       trips: tripOptions,
       rows,
+      /** Rooms of companies' bus charters (حجز باصات), inside bills (and rooms when billed by the room). */
+      charters: charterRows,
       charges,
       prepayments,
       summary: {
         stays: rows.length,
+        charters: charterRows.length,
+        chartersDue: sar(chartersDue),
         rooms: totals.rooms,
         bills: sar(totals.bills),
         extras: sar(totals.extras),

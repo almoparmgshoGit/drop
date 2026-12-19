@@ -799,7 +799,8 @@ export class ClosingsService {
         id: statement.office.id,
         name: statement.office.name,
         trips: statement.summary.trips,
-        rental: statement.summary.rental,
+        // A charter's rent (حجز باصات) is owed with no deductions, so rental − deductions stays the due.
+        rental: sar(money(statement.summary.rental) + money(statement.summary.chartersDue)),
         deductions: statement.summary.expenses,
         due: statement.summary.due,
         paid: statement.summary.paid,

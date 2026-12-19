@@ -44,6 +44,7 @@ type VoucherWithLinks = Prisma.FinanceVoucherGetPayload<{ include: typeof DETAIL
 
 const DETAIL_INCLUDE = {
   attachments: { select: { id: true, fileName: true, size: true, mimeType: true } },
+  busCharter: { select: { id: true, code: true } },
   companyInvoice: { select: { id: true, code: true, total: true } },
   company: { select: { id: true, name: true, vatNumber: true } },
   supplier: { select: { id: true, name: true } },
@@ -197,13 +198,15 @@ export class FinanceVouchersService {
 
   // ---------------------------------------------------------------- create, edit a draft, submit
 
-  async create(actor: CashActor, dto: VoucherFormDto, files: UploadedInvoice[] = []) {
+  /** links: what another section saves the voucher for (a bus charter's receipt), set by that section only, never by the form. */
+  async create(actor: CashActor, dto: VoucherFormDto, files: UploadedInvoice[] = [], links: { busCharterId?: string } = {}) {
     const idempotencyKey = `${actor.userId}:${dto.idempotencyKey}`;
     const repeated = await this.prisma.financeVoucher.findUnique({ where: { idempotencyKey } });
-    if (repeated) return this.detail(actor, repeated.id);
+    if (repeated) return links.busCharterId ? { id: repeated.id } : this.detail(actor, repeated.id);
 
     const draft = dto.kind === 'PAYMENT' && dto.draft === true;
-    const prepared = await this.prepare(actor, dto, files.length, draft);
+    // A charter's receipt is for the charter's own branch, which its section already checked against the employee.
+    const prepared = await this.prepare(actor, dto, files.length, draft, !!links.busCharterId);
     const attachments = readInvoiceFiles(files, actor.userId);
 
     try {
@@ -212,6 +215,7 @@ export class FinanceVouchersService {
         const voucher = await tx.financeVoucher.create({
           data: {
             ...prepared.data,
+            busCharterId: links.busCharterId ?? null,
             code,
             status: draft ? 'DRAFT' : 'PENDING',
             idempotencyKey,
@@ -223,12 +227,14 @@ export class FinanceVouchersService {
         if (!draft) await this.submitInside(tx, actor, voucher);
         return voucher.id;
       }, TX_OPTIONS);
+      // Saved for another section, which reads it back through its own checks.
+      if (links.busCharterId) return { id };
       return this.detail(actor, id);
     } catch (err) {
       // Two identical submits raced; the first voucher is the answer to both.
       if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
         const winner = await this.prisma.financeVoucher.findUnique({ where: { idempotencyKey } });
-        if (winner) return this.detail(actor, winner.id);
+        if (winner) return links.busCharterId ? { id: winner.id } : this.detail(actor, winner.id);
       }
       throw err;
     }
@@ -267,12 +273,12 @@ export class FinanceVouchersService {
    * Checks the form against the rules of its kind and copies in the party's name and the balances to print. Throws a
    * message the clerk can act on.
    */
-  private async prepare(actor: CashActor, dto: VoucherFormDto, attachmentCount: number, draft: boolean) {
+  private async prepare(actor: CashActor, dto: VoucherFormDto, attachmentCount: number, draft: boolean, branchChecked = false) {
     const today = riyadhDate(new Date());
     if (dto.date > today) throw new BadRequestException('لا يُسجَّل سند بتاريخ لاحق');
     const scope = await this.scope(actor);
-    if (!dto.branchId && !scope.all) throw new BadRequestException('اختر الفرع');
-    if (dto.branchId && !scope.all && !scope.branchIds.includes(dto.branchId)) throw new ForbiddenException('تسجل سندات فرعك فقط');
+    if (!branchChecked && !dto.branchId && !scope.all) throw new BadRequestException('اختر الفرع');
+    if (!branchChecked && dto.branchId && !scope.all && !scope.branchIds.includes(dto.branchId)) throw new ForbiddenException('تسجل سندات فرعك فقط');
     const branch = dto.branchId ? await this.prisma.branch.findUnique({ where: { id: dto.branchId }, select: { id: true, name: true, isActive: true } }) : null;
     if (dto.branchId && !branch) throw new BadRequestException('الفرع غير موجود');
     if (dto.method === 'CASH' && !branch) throw new BadRequestException('النقد يدخل صندوق فرع ويخرج منه، فاختر الفرع');
@@ -496,6 +502,13 @@ export class FinanceVouchersService {
     if (voucher.status !== 'APPROVED') throw new ConflictException(`${voucher.code}: يُرحَّل السند المعتمد فقط (${STATUS_LABELS[voucher.status]})`);
     const posted = { status: 'POSTED' as const, postedById: actor.userId, postedByName: actor.name ?? null, postedAt: new Date() };
     const day = dayOf(voucher.date);
+
+    // A cancelled bus charter's refund to its company: money given back off the sale, never an expense of the office.
+    if (voucher.kind === 'PAYMENT' && voucher.busCharterId) {
+      const { count } = await this.prisma.financeVoucher.updateMany({ where: { id, status: 'APPROVED' }, data: posted });
+      if (count === 0) throw new ConflictException(`${voucher.code}: تغيّرت حالة السند، حدّث الصفحة`);
+      return { code: voucher.code };
+    }
 
     // A hotel or bus office payment goes through its statement's own checks (it cannot exceed what that month is owed).
     if (voucher.kind === 'PAYMENT' && (voucher.postTarget === 'HOTEL' || voucher.postTarget === 'BUS')) {
@@ -725,6 +738,8 @@ export class FinanceVouchersService {
       purpose: voucher.purpose,
       purposeLabel: voucher.purpose ? PURPOSE_LABELS[voucher.purpose] : null,
       companyInvoice: voucher.companyInvoice ? { id: voucher.companyInvoice.id, code: voucher.companyInvoice.code } : null,
+      /** The bus charter (حجز باصات) this receipt or refund belongs to. */
+      busCharter: voucher.busCharter,
       invoiceTotal: voucher.invoiceTotal === null ? null : Number(voucher.invoiceTotal),
       postTarget: voucher.postTarget,
       postTargetLabel: voucher.postTarget ? TARGET_LABELS[voucher.postTarget] : null,

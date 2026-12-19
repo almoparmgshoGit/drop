@@ -16,7 +16,7 @@ const rateFor = <T extends RateRow>(rates: T[], origin: string, destination: str
   rates.find((rate) => routeKey(rate.origin, rate.destination) === routeKey(destination, origin));
 
 /** The bus's own price table first, then its office's (which has one-way prices only). */
-const quoteFrom = (busRates: RateRow[], officeRates: RateRow[], origin: string, destination: string): RentQuote => {
+export const quoteFrom = (busRates: RateRow[], officeRates: RateRow[], origin: string, destination: string): RentQuote => {
   const own = rateFor(busRates, origin, destination);
   const office = rateFor(officeRates, origin, destination);
   // A price the bus leaves empty falls back to its office's, so a bus with only a round-trip price keeps the office's one-way.

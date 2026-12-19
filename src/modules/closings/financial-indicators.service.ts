@@ -6,6 +6,7 @@ import { branchLimitOf, FINANCE_ALL_BRANCHES, ScopedActor, scopedBranchIds } fro
 import { halalas } from '../../common/utils/payment.util';
 import { riyadhDate, riyadhDaysRange } from '../../common/utils/time.util';
 import { TripAccountsService } from '../invoices/trip-accounts.service';
+import { roomLineCost } from '../bus-charters/charter-rooms.util';
 import { addMonths, FixedExpensesService } from './fixed-expenses.service';
 
 const DAY_MS = 86_400_000;
@@ -141,6 +142,41 @@ export class FinancialIndicatorsService {
     }
     const previousRevenue = before.items.filter((journey) => journey.closing !== 'OPEN').reduce((sum, journey) => sum + journeyMoney(journey, vatRate).revenue, 0);
 
+    // Bus charters (حجز باصات) are earned when their last day is past: the sale before VAT is revenue and the buses' rent
+    // its cost. A cancelled one earns the fee it kept (the invoice left standing), in the period it was cancelled.
+    const charters = await this.prisma.busCharter.findMany({
+      where: {
+        ...(scope && { branchId: { in: scope.branchIds } }),
+        OR: [{ status: 'CONFIRMED', endDate: days }, { status: 'CANCELLED', cancelledAt: range }],
+      },
+      select: { id: true, status: true, cost: true, total: true, subtotal: true, invoice: { select: { total: true, subtotal: true, voidedAt: true } }, rooms: { select: { quantity: true, nights: true, unitCost: true } } },
+    });
+    const charterPaid = charters.length
+      ? await this.prisma.financeVoucher.groupBy({ by: ['kind'], where: { busCharterId: { in: charters.map((row) => row.id) }, status: { in: ['APPROVED', 'POSTED'] } }, _sum: { amount: true } })
+      : [];
+    const charterMoney = { count: 0, sales: 0, revenue: 0, cost: 0, rooms: 0, collected: 0 };
+    for (const charter of charters) {
+      const cancelled = charter.status === 'CANCELLED';
+      const standing = charter.invoice && !charter.invoice.voidedAt ? charter.invoice : null;
+      const total = cancelled ? halalas(standing?.total ?? 0) : halalas(charter.total);
+      const subtotal = cancelled ? halalas(standing?.subtotal ?? 0) : halalas(charter.subtotal);
+      charterMoney.count += 1;
+      charterMoney.sales += total;
+      charterMoney.revenue += subtotal;
+      charterMoney.cost += cancelled ? 0 : halalas(charter.cost);
+      // The hotel rooms asked for with the buses are a hotel cost, the rest the buses' rent.
+      if (!cancelled) charterMoney.rooms += charter.rooms.reduce((sum, row) => sum + roomLineCost(row), 0);
+    }
+    charterMoney.collected = charterPaid.reduce((sum, row) => sum + (row.kind === 'RECEIPT' ? 1 : -1) * halalas(row._sum.amount ?? 0), 0);
+    income.sales += charterMoney.sales;
+    income.vat += charterMoney.sales - charterMoney.revenue;
+    income.revenue += charterMoney.revenue;
+    income.bus += charterMoney.cost - charterMoney.rooms;
+    income.hotels += charterMoney.rooms;
+    income.cogs += charterMoney.cost;
+    income.collected += charterMoney.collected;
+    income.remaining += Math.max(0, charterMoney.sales - charterMoney.collected);
+
     const opex: Record<OpexLine, number> = { rent: 0, salaries: 0, marketing: 0, services: 0, general: 0 };
     for (const row of generals) opex[opexLineOf(row.category)] += halalas(row.amount);
     // Marketer commissions paid (payouts post as MARKETER_COMMISSION expenses): inside «التسويق», shown on their own too.
@@ -175,6 +211,8 @@ export class FinancialIndicatorsService {
         cogs: { total: sar(income.cogs), bus: sar(income.bus), hotels: sar(income.hotels), driver: sar(income.driver), admin: sar(income.admin), other: sar(income.other) },
         opex: { total: sar(opexTotal), rent: sar(opex.rent), salaries: sar(opex.salaries), marketing: sar(opex.marketing), marketerCommissions: sar(marketerCommissions), services: sar(opex.services), general: sar(opex.general) },
         previousRevenue: sar(previousRevenue),
+        /** Of the figures above: the bus charters (حجز باصات) earned in the period. */
+        charters: { count: charterMoney.count, sales: sar(charterMoney.sales), revenue: sar(charterMoney.revenue), cost: sar(charterMoney.cost), roomsCost: sar(charterMoney.rooms), profit: sar(charterMoney.revenue - charterMoney.cost) },
         years: await this.yearlyRevenue(to, vatRate, scope?.cityIds),
       },
       operations: { seatsOffered, seatsSold: income.seatsSold, collected: sar(income.collected), remaining: sar(income.remaining) },

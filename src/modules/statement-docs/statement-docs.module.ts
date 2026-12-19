@@ -275,6 +275,12 @@ export class StatementDocsService {
       }
       if (row.extraCost) lines.push({ ...base, type: 'EXTRA', early: false, units: 0, nights: 0, roomNights: 0, rate: 0, amount: row.extraCost });
     }
+    // Rooms of companies' bus charters (حجز باصات): a line each, its company in the reference column.
+    for (const row of (statement.charters ?? []) as any[]) {
+      lines.push({ tripId: `charter-${row.id}`, tripCode: row.code, requestCode: null, reference: row.company, checkIn: dayOf(row.checkIn), checkOut: dayOf(row.checkOut), unit: row.rateUnit, type: row.type, early: false, units: row.quantity, nights: row.nights, roomNights: row.quantity * row.nights, rate: row.rate, amount: round(row.cost) });
+      addNights(row.type, row.quantity * row.nights);
+      roomNights += row.quantity * row.nights;
+    }
 
     const extras = [
       ...statement.charges.map((c: any) => ({ date: c.spentOn, tripCode: c.tripCode, item: c.categoryName, notes: c.notes, amount: c.amount, sign: 1 })),
@@ -300,7 +306,7 @@ export class StatementDocsService {
       payments: payments.map((p) => ({ date: dayOf(p.paidAt), voucher: codes.get(p.id) ?? null, method: METHODS[p.method] ?? p.method, reference: p.reference, notes: p.notes, amount: Number(p.amount) })),
       byType: [...nightsByType.entries()].map(([key, nights]) => ({ key, nights })),
       summary: {
-        requests: rows.length,
+        requests: rows.length + (statement.charters?.length ?? 0),
         rooms: s.rooms,
         roomNights,
         charges: s.bills,
@@ -355,11 +361,30 @@ export class StatementDocsService {
         tripDeductions: r.tripDeductions ?? 0,
         expenses: r.expenses,
         due: r.due,
-      })),
+      })).concat(
+        // حجز باصات: a bus hired whole by a company, owed its way there and way back, with no trip expenses.
+        (statement.charters ?? []).map((c: any) => ({
+          tripId: `charter-${c.charterId}-${c.busPlate}`,
+          tripCode: c.code,
+          date: c.startDate,
+          direction: 'ROUND' as const,
+          returnTripCode: null,
+          origin: `حجز باصات · ${c.company}`,
+          destination: c.route ?? `${c.days} يوم حتى ${c.endDate}`,
+          plate: c.busPlate,
+          rentalMissing: false,
+          rent: c.due,
+          driver: 0,
+          delegation: 0,
+          tripDeductions: 0,
+          expenses: 0,
+          due: c.due,
+        })),
+      ),
       payments: payments.map((p) => ({ date: dayOf(p.paidAt), voucher: codes.get(p.id) ?? null, method: METHODS[p.method] ?? p.method, reference: p.reference, notes: p.notes, amount: Number(p.amount) })),
       summary: {
-        trips: s.trips,
-        rent: s.rental,
+        trips: s.trips + (s.charters ?? 0),
+        rent: round(s.rental + (s.chartersDue ?? 0)),
         driver: round(totals.driver),
         delegation: round(totals.delegation),
         /** Trip-account lines posted to the bus company, taken off the rent (inside expenses). */

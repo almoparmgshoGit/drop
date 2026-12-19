@@ -263,5 +263,7 @@ export class SuppliersController {
   imports: [CashModule],
   controllers: [FinanceVouchersController, ClientCompaniesController, SuppliersController],
   providers: [FinanceVouchersService, CompaniesService, HotelsService, BusAccountsService, TripAccountsService],
+  // Bus charters (حجز باصات) bill their company and take its receipts through these.
+  exports: [FinanceVouchersService, CompaniesService],
 })
 export class FinanceVouchersModule {}

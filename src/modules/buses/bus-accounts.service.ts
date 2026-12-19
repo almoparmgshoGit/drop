@@ -2,7 +2,7 @@ import { assertTripAccountOpen } from '../../common/utils/trip-account-lock.util
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../common/services/prisma.service';
-import { riyadhDaysRange, riyadhMonth, riyadhMonthRange } from '../../common/utils/time.util';
+import { riyadhDate, riyadhDaysRange, riyadhMonth, riyadhMonthRange } from '../../common/utils/time.util';
 import { toHalalas, toSar } from '../bookings/bookings.service';
 import { fillContractRent, outboundShare, returnShare, routeKey, syncTripRent } from '../../common/utils/contract-rent.util';
 import { CreateBusOfficeDto, CreateOfficePaymentDto, UpdateBusOfficeDto, UpdateTripCostDto } from './buses.dto';
@@ -14,7 +14,7 @@ import { ScopeUser, scopeBranchIds, scopeFor, seesEveryCity, tripWhere } from '.
  * staff of the branches buses.rates / buses.accounts reach (their own, their cities' when held «مدينته»). The opening
  * balance is company-wide and only counted for whoever sees everything. null: everything (an admin, cities.all, internal).
  */
-type OfficeReach = { trips: Prisma.TripWhereInput; payments: Prisma.BusOfficePaymentWhereInput } | null;
+type OfficeReach = { trips: Prisma.TripWhereInput; payments: Prisma.BusOfficePaymentWhereInput; charters: Prisma.BusCharterWhereInput } | null;
 
 const TX_OPTIONS = { maxWait: 10_000, timeout: 30_000 };
 
@@ -95,6 +95,38 @@ const fetchTrips = async (db: Prisma.TransactionClient, officeId: string, depart
   });
 };
 
+/**
+ * The office's buses hired whole by a company (حجز باصات): each is owed its way there and way back once the charter has
+ * ended (its last day is past), in the month it started. A cancelled charter never ran and owes nothing.
+ */
+const fetchCharters = (db: Prisma.TransactionClient, officeId: string, days?: { gte: Date; lt: Date }, scope: Prisma.BusCharterWhereInput = {}) =>
+  db.busCharterBus.findMany({
+    where: {
+      officeId,
+      charter: {
+        ...scope,
+        status: 'CONFIRMED',
+        endDate: { lt: new Date(`${riyadhDate(new Date())}T00:00:00.000Z`) },
+        ...(days && { startDate: { gte: days.gte, lt: days.lt } }),
+      },
+    },
+    orderBy: { charter: { startDate: 'asc' } },
+    select: {
+      id: true,
+      plateNumber: true,
+      outboundCost: true,
+      returnCost: true,
+      driver: { select: { name: true, phone: true } },
+      charter: { select: { id: true, code: true, startDate: true, endDate: true, days: true, origin: true, destination: true, company: { select: { name: true } } } },
+    },
+  });
+const charterDue = (row: { outboundCost: Prisma.Decimal; returnCost: Prisma.Decimal }) => toHalalas(row.outboundCost) + toHalalas(row.returnCost);
+/** A month as calendar days for the charters' DATE columns: [first day, first day of the next month). */
+const monthDays = (first: string, last: string) => {
+  const [year, month] = last.split('-').map(Number);
+  return { gte: new Date(`${first}-01T00:00:00.000Z`), lt: new Date(Date.UTC(year, month, 1)) };
+};
+
 type LegCost = {
   busRentalPrice: Prisma.Decimal | null;
   busCost: { driverExpense: Prisma.Decimal; delegationExpense: Prisma.Decimal } | null;
@@ -162,7 +194,7 @@ export class BusAccountsService {
     if (!actor || seesEveryCity(actor)) return null;
     const branchIds = scopeBranchIds(scopeFor(actor, ['buses.rates', 'buses.accounts'])) ?? [];
     const staff = branchIds.length ? await this.prisma.user.findMany({ where: { branchId: { in: branchIds }, role: { not: 'PASSENGER' } }, select: { id: true } }) : [];
-    return { trips: tripWhere(actor), payments: { createdById: { in: staff.map((user) => user.id) } } };
+    return { trips: tripWhere(actor), payments: { createdById: { in: staff.map((user) => user.id) } }, charters: { branchId: { in: branchIds } } };
   }
 
   async statement(id: string, query: { month?: string; from?: string; to?: string } = {}, actor?: ScopeUser) {
@@ -188,8 +220,9 @@ export class BusAccountsService {
     }
     const months = monthsBetween(from.slice(0, 7), to.slice(0, 7));
     const month = months[months.length - 1];
-    const [monthTrips, payments, buses, account] = await Promise.all([
+    const [monthTrips, monthCharters, payments, buses, account] = await Promise.all([
       fetchTrips(this.prisma, id, { gte: riyadhMonthRange(months[0]).gte, lt: riyadhMonthRange(month).lt }, reach?.trips),
+      fetchCharters(this.prisma, id, monthDays(months[0], month), reach?.charters),
       this.prisma.busOfficePayment.findMany({ where: { officeId: id, month: { in: months }, ...reach?.payments }, orderBy: { paidAt: 'asc' } }),
       this.prisma.bus.findMany({ where: { officeId: id }, select: { id: true, plateNumber: true }, orderBy: { plateNumber: 'asc' } }),
       this.runningAccount(this.prisma, id, office.openingBalance, reach),
@@ -197,7 +230,9 @@ export class BusAccountsService {
     const trips = monthTrips.filter((trip) => trip.departureTime >= period.gte && trip.departureTime < period.lt);
     // A month's paid and remaining are its own payments; one paid on the running account is listed with the month it was paid in.
     const monthly = months.map((key) => {
-      const due = monthTrips.filter((trip) => riyadhMonth(trip.departureTime) === key).reduce((sum, trip) => sum + dueOf(trip.legs).due, 0);
+      const due =
+        monthTrips.filter((trip) => riyadhMonth(trip.departureTime) === key).reduce((sum, trip) => sum + dueOf(trip.legs).due, 0) +
+        monthCharters.filter((row) => row.charter.startDate.toISOString().slice(0, 7) === key).reduce((sum, row) => sum + charterDue(row), 0);
       const standing = payments.filter((p) => p.month === key && !p.voidedAt);
       const paidInMonth = standing.filter((p) => !p.onAccount).reduce((sum, p) => sum + toHalalas(p.amount), 0);
       const onAccount = standing.filter((p) => p.onAccount).reduce((sum, p) => sum + toHalalas(p.amount), 0);
@@ -239,6 +274,25 @@ export class BusAccountsService {
       };
     });
 
+    // The office's buses hired whole by companies in the period: owed like a trip once the charter has ended.
+    const charters = monthCharters.filter((row) => row.charter.startDate.toISOString().slice(0, 10) >= from && row.charter.startDate.toISOString().slice(0, 10) <= to);
+    const chartersDue = charters.reduce((sum, row) => sum + charterDue(row), 0);
+    const charterRows = charters.map((row) => ({
+      charterId: row.charter.id,
+      code: row.charter.code,
+      company: row.charter.company.name,
+      startDate: row.charter.startDate.toISOString().slice(0, 10),
+      endDate: row.charter.endDate.toISOString().slice(0, 10),
+      days: row.charter.days,
+      route: row.charter.origin && row.charter.destination ? `${row.charter.origin} ← ${row.charter.destination}` : null,
+      busPlate: row.plateNumber,
+      driver: row.driver ? row.driver.name ?? row.driver.phone : null,
+      outboundCost: Number(row.outboundCost),
+      returnCost: Number(row.returnCost),
+      due: toSar(charterDue(row)),
+    }));
+    totals.due += chartersDue;
+
     const paid = payments.filter((p) => !p.voidedAt).reduce((sum, p) => sum + toHalalas(p.amount), 0);
     // The driver who actually drove each bus this month, latest trip winning.
     const driverOfBus = new Map(trips.filter((t) => t.bus && t.drivers[0]).map((t) => [t.bus!.id, t.drivers[0].user]));
@@ -251,9 +305,13 @@ export class BusAccountsService {
       office,
       buses: buses.map((bus) => ({ ...bus, driver: driverOfBus.get(bus.id) ?? null })),
       rows,
+      /** حجز باصات: the office's buses a company hired whole, owed their way there and way back. */
+      charters: charterRows,
       payments,
       summary: {
         trips: rows.length,
+        charters: charterRows.length,
+        chartersDue: toSar(chartersDue),
         rental: toSar(totals.rental),
         tripDeductions: toSar(totals.tripDeductions),
         expenses: toSar(totals.expenses),
@@ -274,13 +332,14 @@ export class BusAccountsService {
    * lines as the statement), less every payment not voided, month-linked or on account. Positive: the company owes the office.
    */
   async runningAccount(db: Prisma.TransactionClient, officeId: string, openingBalance: Prisma.Decimal, reach: OfficeReach = null) {
-    const [trips, paid] = await Promise.all([
+    const [trips, charters, paid] = await Promise.all([
       fetchTrips(db, officeId, undefined, reach?.trips),
+      fetchCharters(db, officeId, undefined, reach?.charters),
       db.busOfficePayment.aggregate({ where: { officeId, voidedAt: null, ...reach?.payments }, _sum: { amount: true } }),
     ]);
     // The opening balance is the whole company's: counted only for whoever sees everything.
     const opening = reach ? 0 : toHalalas(openingBalance);
-    const due = trips.reduce((sum, trip) => sum + dueOf(trip.legs).due, 0);
+    const due = trips.reduce((sum, trip) => sum + dueOf(trip.legs).due, 0) + charters.reduce((sum, row) => sum + charterDue(row), 0);
     const payments = toHalalas(paid._sum.amount ?? 0);
     return { openingBalance: toSar(opening), due: toSar(due), paid: toSar(payments), balance: toSar(opening + due - payments), trips: trips.length };
   }
@@ -379,11 +438,12 @@ export class BusAccountsService {
       // On the running account (an advance, a lump sum) a payment is not capped by one month's remaining; it sits in the month it was paid.
       const onAccount = !!dto.onAccount;
       if (!onAccount) {
-        const [trips, active] = await Promise.all([
+        const [trips, charters, active] = await Promise.all([
           fetchMonthTrips(tx, officeId, dto.month),
+          fetchCharters(tx, officeId, monthDays(dto.month, dto.month)),
           tx.busOfficePayment.findMany({ where: { officeId, month: dto.month, voidedAt: null, onAccount: false }, select: { amount: true } }),
         ]);
-        const due = trips.reduce((sum, trip) => sum + dueOf(trip.legs).due, 0);
+        const due = trips.reduce((sum, trip) => sum + dueOf(trip.legs).due, 0) + charters.reduce((sum, row) => sum + charterDue(row), 0);
         const paid = active.reduce((sum, p) => sum + toHalalas(p.amount), 0);
         if (toHalalas(dto.amount) > due - paid) {
           throw new ConflictException(`المبلغ يتجاوز المتبقي لهذا الشهر (${toSar(Math.max(0, due - paid))} ر.س). للدفعة المقدمة أو الدفعة على الحساب اختر «على الحساب»`);

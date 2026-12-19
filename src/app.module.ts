@@ -37,6 +37,7 @@ import { TrackingModule } from './modules/tracking/tracking.module';
 import { LoyaltyModule } from './modules/loyalty/loyalty.module';
 import { VouchersModule } from './modules/vouchers/vouchers.module';
 import { FinanceVouchersModule } from './modules/finance-vouchers/finance-vouchers.module';
+import { BusChartersModule } from './modules/bus-charters/bus-charters.module';
 import { SupplierRequestsModule } from './modules/supplier-requests/supplier-requests.module';
 import { LetterTemplatesModule } from './modules/supplier-requests/letter-templates.module';
 import { StatementDocsModule } from './modules/statement-docs/statement-docs.module';
@@ -113,6 +114,7 @@ import { AppUpdatesModule } from './modules/app-updates/app-updates.module';
     LoyaltyModule,
     VouchersModule,
     FinanceVouchersModule,
+    BusChartersModule,
     SupplierRequestsModule,
     LetterTemplatesModule,
     StatementDocsModule,

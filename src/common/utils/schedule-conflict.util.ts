@@ -48,3 +48,16 @@ export const tripsOverlap = (a: Timed, b: Timed) => a.departureTime < b.arrivalT
 export const leaveCoversTrip = (leave: { startDate: Date; endDate: Date }, trip: Timed) =>
   leave.startDate.getTime() <= new Date(`${riyadhDate(trip.arrivalTime)}T00:00:00.000Z`).getTime() &&
   leave.endDate.getTime() >= new Date(`${riyadhDate(trip.departureTime)}T00:00:00.000Z`).getTime();
+
+/**
+ * Charter buses (حجز باصات) that hold their bus on some Riyadh day of [start, end): a company hired the whole bus for those
+ * days, so no trip may use it then. A cancelled charter frees it.
+ */
+export const charterOverlapWhere = (start: Date, end: Date, excludeCharterId?: string): Prisma.BusCharterBusWhereInput => ({
+  charter: {
+    status: 'CONFIRMED',
+    ...(excludeCharterId && { id: { not: excludeCharterId } }),
+    startDate: { lte: new Date(`${riyadhDate(new Date(end.getTime() - 1))}T00:00:00.000Z`) },
+    endDate: { gte: new Date(`${riyadhDate(start)}T00:00:00.000Z`) },
+  },
+});

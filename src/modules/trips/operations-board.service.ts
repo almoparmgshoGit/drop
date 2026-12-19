@@ -6,6 +6,7 @@ import { riyadhDate, riyadhDayRange } from '../../common/utils/time.util';
 import {
   SCHEDULED_TRIP_STATUSES,
   approvedLeaveWhere,
+  charterOverlapWhere,
   leaveCoversTrip,
   scheduleOverlapWhere,
   tripsOverlap,
@@ -106,7 +107,7 @@ export class OperationsBoardService {
       excludeTripIds = [query.excludeTripId, own?.reverseOfTripId, own?.reverseTrip?.id, ...followers].filter((id): id is string => !!id);
     }
 
-    const [trips, leaves] = await Promise.all([
+    const [trips, leaves, charters] = await Promise.all([
       this.prisma.trip.findMany({
         where: scheduleOverlapWhere(start, end, excludeTripIds),
         orderBy: { departureTime: 'asc' },
@@ -117,10 +118,36 @@ export class OperationsBoardService {
         orderBy: { startDate: 'asc' },
         select: { userId: true, startDate: true, endDate: true, user: { select: { name: true, phone: true } }, type: { select: { name: true } } },
       }),
+      // Buses hired whole by a company (حجز باصات) on these days, shown as taken like a trip, under the charter's code.
+      this.prisma.busCharterBus.findMany({
+        where: charterOverlapWhere(start, end),
+        select: {
+          busId: true,
+          plateNumber: true,
+          driverId: true,
+          driver: { select: { name: true, phone: true } },
+          charter: { select: { id: true, code: true, origin: true, destination: true, startDate: true, endDate: true, company: { select: { name: true } } } },
+        },
+      }),
     ]);
 
-    const buses = trips.filter((trip) => trip.bus).map((trip) => ({ busId: trip.bus!.id, plateNumber: trip.bus!.plateNumber, trip: refOf(trip) }));
-    const drivers = trips.flatMap((trip) => trip.drivers.map((person) => ({ userId: person.userId, name: personName(person), trip: refOf(trip) })));
+    const charterRef = (row: (typeof charters)[number]): TripRef => ({
+      id: row.charter.id,
+      tripCode: `${row.charter.code} · ${row.charter.company.name}`,
+      origin: row.charter.origin ?? 'حجز باصات',
+      destination: row.charter.destination ?? row.charter.company.name,
+      departureTime: row.charter.startDate,
+      arrivalTime: new Date(row.charter.endDate.getTime() + DAY_MS),
+      tripStatus: 'PUBLISHED',
+    });
+    const buses = [
+      ...trips.filter((trip) => trip.bus).map((trip) => ({ busId: trip.bus!.id, plateNumber: trip.bus!.plateNumber, trip: refOf(trip) })),
+      ...charters.map((row) => ({ busId: row.busId, plateNumber: row.plateNumber, trip: charterRef(row) })),
+    ];
+    const drivers = [
+      ...trips.flatMap((trip) => trip.drivers.map((person) => ({ userId: person.userId, name: personName(person), trip: refOf(trip) }))),
+      ...charters.filter((row) => row.driverId && row.driver).map((row) => ({ userId: row.driverId!, name: row.driver!.name || row.driver!.phone, trip: charterRef(row) })),
+    ];
     const supervisors = trips.flatMap((trip) => trip.supervisors.map((person) => ({ userId: person.userId, name: personName(person), trip: refOf(trip) })));
     return {
       start,

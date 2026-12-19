@@ -47,7 +47,7 @@ import { loadCityAccess, scopedCityIds } from '../../common/utils/city-scope.uti
 import { recordIntercityDue } from '../../common/utils/intercity.util';
 import { PublicService, SERVICE_SELECT, withHotelServices } from '../../common/utils/services.util';
 import { assignTripCode, codePeriodOf, draftPlaceholderCode, lockPeriods, journeyCodeOf, renumberPeriods, reverseCodeOf, syncTripCode } from '../../common/utils/trip-code.util';
-import { approvedLeaveWhere, crewClashResources, scheduleOverlapWhere } from '../../common/utils/schedule-conflict.util';
+import { approvedLeaveWhere, charterOverlapWhere, crewClashResources, scheduleOverlapWhere } from '../../common/utils/schedule-conflict.util';
 import { oneBusPerConvoy } from '../../common/utils/convoy.util';
 import { linkedReturnWhere, returnTwinCode } from '../../common/utils/linked-return.util';
 import { APP_SALES_STATUS_UPDATES, AppSalesTrip, appOpenPoints, appSellingWindowWhere, appStillSells, hasSetOff } from '../../common/utils/app-boarding.util';
@@ -1980,6 +1980,18 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
     });
     if (clash) {
       throw new ConflictException(`الحافلة أو الطاقم مسند لرحلة أخرى في نفس الوقت (${clash.tripCode})`);
+    }
+
+    // A bus a company hired whole (حجز باصات) is theirs on those days, and so is the driver put on it.
+    const chartered = await db.busCharterBus.findFirst({
+      where: {
+        ...charterOverlapWhere(window.start, window.end),
+        OR: [...(window.busId ? [{ busId: window.busId }] : []), ...(window.driverIds.length ? [{ driverId: { in: window.driverIds } }] : [])],
+      },
+      select: { plateNumber: true, charter: { select: { code: true, company: { select: { name: true } } } } },
+    });
+    if (chartered) {
+      throw new ConflictException(`الحافلة ${chartered.plateNumber} أو سائقها محجوز لشركة ${chartered.charter.company.name} في هذه الأيام (${chartered.charter.code})`);
     }
 
     // Approved leave counts in Riyadh calendar days, so any day the trip touches is a day the person must be at work.

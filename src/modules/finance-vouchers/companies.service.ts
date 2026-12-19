@@ -6,7 +6,7 @@ import { amountInWords } from '../../common/utils/invoice.util';
 import { riyadhDate } from '../../common/utils/time.util';
 import { assertBranchRecord, branchLimitOf, FINANCE_ALL_BRANCHES, NO_BRANCH, ScopedActor, scopedBranchIds } from '../../common/utils/branch-scope.util';
 import { CompanyDto, CompanyInvoiceDto, CompanyInvoicesQuery, SupplierDto } from './finance-vouchers.dto';
-import { companyBalance, dayOf, halalas, invoiceRemaining, METHOD_LABELS, nextCode, sar, STANDING, supplierBalance } from './vouchers.util';
+import { companyBalanceIn, dayOf, halalas, invoiceRemaining, METHOD_LABELS, nextCode, sar, STANDING, supplierBalance } from './vouchers.util';
 
 type Actor = { userId: string; name?: string | null; permissions?: string[] };
 
@@ -41,12 +41,7 @@ export class CompaniesService {
 
   /** A company's balance, over the actor's branch only when they are held to one (the shared companyBalance otherwise). */
   private async balanceOf(companyId: string, scope: { branchId?: string | null | { in: string[] } }) {
-    if (!('branchId' in scope)) return companyBalance(this.prisma, companyId);
-    const [invoiced, received] = await Promise.all([
-      this.prisma.companyInvoice.aggregate({ where: { companyId, voidedAt: null, ...scope }, _sum: { total: true } }),
-      this.prisma.financeVoucher.aggregate({ where: { companyId, kind: 'RECEIPT', status: { in: STANDING }, ...scope }, _sum: { amount: true } }),
-    ]);
-    return { invoiced: halalas(invoiced._sum.total), received: halalas(received._sum.amount), balance: halalas(invoiced._sum.total) - halalas(received._sum.amount) };
+    return companyBalanceIn(this.prisma, companyId, scope);
   }
 
   // ---------------------------------------------------------------- companies
@@ -100,8 +95,9 @@ export class CompaniesService {
     const scope = await this.branchWhere(actor);
     const [invoices, receipts] = await Promise.all([
       this.prisma.companyInvoice.findMany({ where: { companyId: id, ...scope }, orderBy: { issueDate: 'asc' } }),
+      // Receipts, and the refunds paid back to it when a bus charter was cancelled.
       this.prisma.financeVoucher.findMany({
-        where: { companyId: id, kind: 'RECEIPT', status: { in: [...STANDING, 'VOIDED'] }, ...scope },
+        where: { companyId: id, status: { in: [...STANDING, 'VOIDED'] }, ...scope },
         orderBy: { date: 'asc' },
         include: { companyInvoice: { select: { code: true } } },
       }),
@@ -122,12 +118,12 @@ export class CompaniesService {
       ...receipts.map((voucher) => ({
         at: dayOf(voucher.date),
         createdAt: voucher.createdAt,
-        type: 'RECEIPT' as const,
+        type: voucher.kind === 'PAYMENT' ? ('REFUND' as const) : ('RECEIPT' as const),
         id: voucher.id,
         code: voucher.code,
         description: voucher.companyInvoice ? `${voucher.description} · فاتورة ${voucher.companyInvoice.code}` : voucher.description,
-        debit: 0,
-        credit: voucher.status === 'VOIDED' ? 0 : halalas(voucher.amount),
+        debit: voucher.kind === 'PAYMENT' && voucher.status !== 'VOIDED' ? halalas(voucher.amount) : 0,
+        credit: voucher.kind === 'RECEIPT' && voucher.status !== 'VOIDED' ? halalas(voucher.amount) : 0,
         voided: voucher.status === 'VOIDED',
         note: voucher.status === 'VOIDED' ? `ملغى: ${voucher.voidReason ?? ''}` : METHOD_LABELS[voucher.method],
       })),

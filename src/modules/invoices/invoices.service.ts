@@ -769,6 +769,31 @@ export class InvoicesService {
     return { months, period: query.quarter ?? months[0], scope: limit.all && !query.cityId ? 'ALL' : query.cityId || limit.branchIds.length > 1 ? 'CITY' : 'BRANCH', branches: rows, cities, totals: toReport(sumOf(visible)) };
   }
 
+  /**
+   * The bus charters' invoices (حجز باصات, INV-B) in a month's return, by the column of the branch that sold them (the head
+   * office's without one). An invoice is a sale in the month it was issued; one voided in a later month (a charter edited
+   * or cancelled after that return) is a credit in the month it was voided, and one voided in its own month never counts.
+   * Other company invoices, issued by hand, are not in the return here.
+   */
+  private async charterTax(month: string, issued: { gte: Date; lt: Date }) {
+    const [year, monthNumber] = month.split('-').map(Number);
+    const days = { gte: new Date(Date.UTC(year, monthNumber - 1, 1)), lt: new Date(Date.UTC(year, monthNumber, 1)) };
+    const [sold, voided] = await Promise.all([
+      this.prisma.companyInvoice.findMany({
+        where: { charterId: { not: null }, issueDate: days, OR: [{ voidedAt: null }, { voidedAt: { gte: issued.lt } }] },
+        select: { branchId: true, total: true, vat: true },
+      }),
+      this.prisma.companyInvoice.findMany({
+        where: { charterId: { not: null }, voidedAt: issued, issueDate: { lt: days.gte } },
+        select: { branchId: true, total: true, vat: true },
+      }),
+    ]);
+    return {
+      sales: sold.map((row) => ({ key: row.branchId ?? HQ_COLUMN, total: halalas(row.total), vat: halalas(row.vat) })),
+      credits: voided.map((row) => ({ key: row.branchId ?? HQ_COLUMN, total: halalas(row.total), vat: halalas(row.vat) })),
+    };
+  }
+
   /** One month of the return, by column (branch id, or one of the channels of trip-accounts' columnOf). */
   private async monthTaxByColumn(month: string): Promise<Map<string, TaxFigures>> {
     const issued = riyadhMonthRange(month);
@@ -821,6 +846,16 @@ export class InvoicesService {
     for (const row of credits) {
       add(columnOf(row.booking), 'credits', halalas(row.total));
       add(columnOf(row.booking), 'creditsVat', halalas(row.vat));
+    }
+    const charters = await this.charterTax(month, issued);
+    for (const row of charters.sales) {
+      add(row.key, 'salesCount', 1);
+      add(row.key, 'sales', row.total);
+      add(row.key, 'outputVat', row.vat);
+    }
+    for (const row of charters.credits) {
+      add(row.key, 'credits', row.total);
+      add(row.key, 'creditsVat', row.vat);
     }
     // A settled custody always belongs to a branch: the one that issued it.
     for (const row of custodyExpenses) add(row.custody.branchId, 'inputVat', halalas(row.vat));
@@ -892,6 +927,8 @@ export class InvoicesService {
       this.ledger.vatRate(this.prisma),
     ]);
 
+    const charters = await this.charterTax(month, issued);
+    const charterSum = (rows: { total: number; vat: number }[], field: 'total' | 'vat') => rows.reduce((sum, row) => sum + row[field], 0);
     const automatic = trips.reduce((sum, trip) => {
       const rent = trip.busCost?.rentHasTaxInvoice ? halalas(trip.busRentalPrice ?? 0) : 0;
       const hotels = trip.hotelBookings.reduce((total, booking) => total + hotelBookingCost(booking), 0);
@@ -899,13 +936,13 @@ export class InvoicesService {
     }, 0);
 
     return {
-      salesCount: sales._count,
-      sales: halalas(sales._sum.total ?? 0),
-      outputVat: halalas(sales._sum.vat ?? 0),
+      salesCount: sales._count + charters.sales.length,
+      sales: halalas(sales._sum.total ?? 0) + charterSum(charters.sales, 'total'),
+      outputVat: halalas(sales._sum.vat ?? 0) + charterSum(charters.sales, 'vat'),
       debits: halalas(debits._sum.total ?? 0),
       debitsVat: halalas(debits._sum.vat ?? 0),
-      credits: halalas(credits._sum.total ?? 0),
-      creditsVat: halalas(credits._sum.vat ?? 0),
+      credits: halalas(credits._sum.total ?? 0) + charterSum(charters.credits, 'total'),
+      creditsVat: halalas(credits._sum.vat ?? 0) + charterSum(charters.credits, 'vat'),
       inputVat: halalas(entries._sum.vat ?? 0) + halalas(custodyExpenses._sum.vat ?? 0) + automatic,
     };
   }
