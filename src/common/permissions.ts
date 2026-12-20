@@ -265,6 +265,7 @@ export const PERMISSION_GROUPS = [
       { key: 'employees.view', label: 'عرض الموظفين والوظائف والرتب' },
       { key: 'employees.manage', label: 'إدارة الموظفين والوظائف والرتب' },
       { key: 'employees.delete', label: 'حذف حسابات الموظفين والسائقين والرتب والوظائف نهائيًا' },
+      { key: 'panel.users', label: 'إدارة مستخدمي لوحة التحكم وأدوارهم (من يدخل اللوحة وماذا يرى فيها)' },
       { key: 'employees.discipline', label: 'البت في طلبات تخلي الطاقم عن الرحلات وتسجيل الجزاءات على الموظفين' },
       { key: 'settings.manage', label: 'تعديل إعدادات النظام' },
       { key: 'integrations.manage', label: 'إدارة مفاتيح الخدمات الخارجية والتكاملات' },
@@ -430,6 +431,8 @@ const NOT_IN_CASHIER = new Set<string>([
   // Deleting and promotions
   'customers.delete', 'employees.delete', 'coupons.delete', 'offers.manage', 'offers.delete',
   // marketers.commissions IS in the cashier (user, 2026-12-16): «كشف حساب المسوّق» tab with payouts, and withdrawal requests.
+  // Who enters the panel and their panel roles (user decision 2026-12-19)
+  'panel.users',
   // Website, audit, system reset
   'website.faq', 'website.messages', 'website.content', 'audit.view', 'system.reset',
   // HR and payroll (the cashier has only the employee's own HR page, which needs no permission)
@@ -477,7 +480,14 @@ export function setCrewJobPermissions(next: { supervisor?: string[] | null; driv
 }
 
 /** What to select on each of a user's ranks for permissionsOf: the rank's own permissions, its crew marks and its job's permissions. */
-export const RANK_FIELDS = { permissions: true, canSupervise: true, canDrive: true, job: { select: { permissions: true } } } as const;
+export const RANK_FIELDS = { permissions: true, canSupervise: true, canDrive: true, panel: true, job: { select: { permissions: true } } } as const;
+
+/**
+ * «مستخدمو لوحة التحكم» (user decision 2026-12-19): the panel is entered only by the people given a panel role there,
+ * and an employee's ranks, jobs, crew marks and personal grants work the cashier program and the team app only.
+ * A panel role is a Rank with panel = true in this job, held as an additional rank (UserRank); it holds panel keys only.
+ */
+export const PANEL_JOB_ID = 'job-panel';
 /** Kept for older callers: the same as RANK_FIELDS. */
 export const RANK_PERMISSIONS_SELECT = RANK_FIELDS;
 /** The additional ranks (UserRank) of a user, as permissionsOf reads them. */
@@ -534,7 +544,15 @@ export const NOTIFICATION_SECTIONS = PERMISSION_GROUPS.filter((group) => group.t
  * Admins hold everything, so a new permission can never lock the owner out. Anyone else holds their job's and their rank's
  * permissions, adjusted by what was added or removed for them personally; a staff account without a rank holds only what was added.
  */
-type RankPermissions = { permissions: string[]; canSupervise?: boolean; canDrive?: boolean; job?: { permissions: string[] } | null };
+type RankPermissions = { permissions: string[]; canSupervise?: boolean; canDrive?: boolean; panel?: boolean; job?: { permissions: string[] } | null };
+
+/** A stored key that works in the panel (no program prefix). */
+const isPanelKey = (stored: string) => splitScoped(stripCity(stored)).program === 'panel';
+
+/** Whether this account may enter the control panel: an admin, or someone given a panel role. */
+export function hasPanelAccess(user: { role: Role | string; extraRanks?: { rank: { panel?: boolean } | null }[] | null }) {
+  return user.role === 'ADMIN' || (user.role !== 'PASSENGER' && !!user.extraRanks?.some((held) => held.rank?.panel));
+}
 
 type PermissionHolder = {
   role: Role | string;
@@ -607,8 +625,11 @@ export function scopedPermissionsOf(user: PermissionHolder): string[] {
   const supervises = user.canSupervise || ranks.some((rank) => !!rank.canSupervise);
   const drives = user.canDrive || ranks.some((rank) => !!rank.canDrive);
   const crew = [...(supervises ? crewJobPermissions.supervisor : []), ...(drives ? crewJobPermissions.driver : [])];
-  const held = ranks.flatMap((rank) => [...(rank.job?.permissions ?? []), ...rank.permissions]);
-  const all = [...new Set([...held, ...crew, ...(user.extraPermissions ?? [])])].filter((permission) => !revoked.has(stripCity(permission)));
+  // The panel's keys come from panel roles only; ranks, jobs, crew marks and personal grants give the other programs.
+  const fromPanelRoles = ranks.filter((rank) => rank.panel).flatMap((rank) => rank.permissions).filter(isPanelKey);
+  const fromRanks = ranks.filter((rank) => !rank.panel).flatMap((rank) => [...(rank.job?.permissions ?? []), ...rank.permissions]);
+  const others = [...fromRanks, ...crew, ...(user.extraPermissions ?? [])].filter((permission) => !isPanelKey(permission));
+  const all = [...new Set([...fromPanelRoles, ...others])].filter((permission) => !revoked.has(stripCity(permission)));
   const atCity = new Set(all.filter(isCityKey).map(stripCity));
   return [...new Set(all.map((permission) => (atCity.has(stripCity(permission)) ? cityKey(permission) : permission)))];
 }

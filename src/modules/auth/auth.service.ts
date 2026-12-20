@@ -16,7 +16,7 @@ import * as argon2 from 'argon2';
 import * as crypto from 'crypto';
 import { OAuth2Client, TokenPayload } from 'google-auth-library';
 import { PrismaService } from '../../common/services/prisma.service';
-import { EXTRA_RANKS_SELECT, cityPermissionsOf, permissionsOf } from '../../common/permissions';
+import { EXTRA_RANKS_SELECT, Program, cityPermissionsOf, hasPanelAccess, permissionsOf } from '../../common/permissions';
 import { SCOPE_KEYS } from '../../common/utils/permission-scope.util';
 import { RedisService } from '../../common/services/redis.service';
 import { AppSettingsService } from '../../common/services/app-settings.service';
@@ -60,6 +60,8 @@ const ALL_BRANCHES_PERMISSIONS: readonly string[] = [...SCOPE_KEYS.bookings, ...
 /** What the panel adds to a staff sign-in: the token of a device remembered earlier. The branch is never the client's choice. */
 export interface PanelLoginOptions {
   deviceToken?: string;
+  /** The program signing in (the panel and the cashier program share this sign-in). */
+  program?: Program;
 }
 
 type BranchAccount = { id: string; role: string; branchId: string | null; extraPermissions: string[]; revokedPermissions: string[]; canSupervise?: boolean; canDrive?: boolean; rank: { permissions: string[]; canSupervise?: boolean; canDrive?: boolean; job?: { permissions: string[] } | null } | null; extraRanks?: { rank: { permissions: string[]; canSupervise?: boolean; canDrive?: boolean; job?: { permissions: string[] } | null } | null }[] };
@@ -98,7 +100,7 @@ const AUTH_USER_SELECT = {
   canDrive: true,
   cityScope: true,
   rank: { select: { id: true, name: true, permissions: true, canSupervise: true, canDrive: true, job: { select: { tripRole: true, permissions: true } } } },
-  extraRanks: { select: { rank: { select: { id: true, name: true, permissions: true, canSupervise: true, canDrive: true, job: { select: { tripRole: true, permissions: true } } } } } },
+  extraRanks: { select: { rank: { select: { id: true, name: true, permissions: true, canSupervise: true, canDrive: true, panel: true, job: { select: { tripRole: true, permissions: true } } } } } },
 } as const;
 
 @Injectable()
@@ -419,6 +421,10 @@ export class AuthService {
       where: { id: user.id },
       select: { id: true, phone: true, role: true, branchId: true, passwordHash: true, extraPermissions: true, revokedPermissions: true, canSupervise: true, canDrive: true, rank: { select: { permissions: true, canSupervise: true, canDrive: true, job: { select: { permissions: true } } } }, extraRanks: EXTRA_RANKS_SELECT },
     });
+    // Only the people given a panel role on «مستخدمو لوحة التحكم» enter the panel (user decision 2026-12-19).
+    if (options.program === 'panel' && !hasPanelAccess(full)) {
+      throw new ForbiddenException('ليس لديك دخول إلى لوحة التحكم. يضيفك المدير من صفحة «مستخدمو لوحة التحكم»');
+    }
     const branch = await this.accountBranch(full);
 
     if ((await this.staffSecondStepAvailable()) && !(await this.isTrustedDevice(full, options.deviceToken))) {

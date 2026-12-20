@@ -607,6 +607,7 @@ export class ManifestsService {
         ...EXPENSE_LINES_SELECT,
         direction: true,
         busRentalPrice: true,
+        bus: { select: { plateNumber: true } },
         origin: true,
         destination: true,
         price: true,
@@ -780,21 +781,26 @@ export class ManifestsService {
     const tripExpenses = spent.driver + spent.admin + spent.other;
     // The same spending line by line, with how each was paid, so the inventory can show the cash left after it.
     // pending marks an open custody's expense (قيد التسوية): counted now, final when the custody is settled.
-    const expenseLines: { id: string; date: Date | null; group: string; category: string; description: string | null; source: string; channel: ExpenseChannel; payment: string; amount: number; pending: boolean }[] = [];
+    // onBus marks a line posted to the bus company: it comes out of the rent (already inside busRental), so it is listed and
+    // its paid cash leaves the trip's cash, but it is not part of tripExpenses.
+    const expenseLines: { id: string; date: Date | null; group: string; category: string; description: string | null; source: string; channel: ExpenseChannel; payment: string; amount: number; pending: boolean; onBus?: boolean }[] = [];
     for (const entry of trip.accountEntries) {
-      if (entry.chargedTo !== 'OFFICE' || !(EXPENSE_GROUPS as readonly string[]).includes(entry.category.group)) continue;
+      const onBus = entry.chargedTo === 'BUS_COMPANY';
+      if (onBus ? entry.category.group === 'INCOME' : entry.chargedTo !== 'OFFICE' || !(EXPENSE_GROUPS as readonly string[]).includes(entry.category.group)) continue;
       const paidBy = entry.method ? CHANNEL_BY_COLLECTION[entry.method] : null;
+      const by = entry.createdByName ? ` · ${entry.createdByName}` : '';
       expenseLines.push({
         id: entry.id,
         date: entry.spentOn,
-        group: GROUP_LABELS[entry.category.group],
+        group: onBus ? 'على الباص' : GROUP_LABELS[entry.category.group],
         category: entry.category.name,
         description: [entry.supplierName, entry.notes].filter(Boolean).join(' — ') || null,
-        source: entry.createdByName ? `حساب الرحلة · ${entry.createdByName}` : 'حساب الرحلة',
+        source: onBus ? `الباص${trip.bus?.plateNumber ? ` ${trip.bus.plateNumber}` : ''} · يُخصم من الإيجار${by}` : `حساب الرحلة${by}`,
         channel: entry.settlement === 'PAID' && paidBy ? paidBy : 'other',
         payment: SETTLEMENT_LABELS[entry.settlement] ?? (paidBy ? CHANNEL_LABELS[paidBy] : 'غير محدد'),
         amount: toHalalas(entry.amount),
         pending: false,
+        ...(onBus && { onBus: true }),
       });
     }
     // A custody is cash: what its holder spent came out of it; anything settled without a line is shown as one line. An open
@@ -860,7 +866,7 @@ export class ManifestsService {
         wallet: toSar(c.wallet),
         total: toSar(c.cash + c.network + c.transfer + c.wallet),
       })),
-      /** The trip expenses line by line (they add up to tripExpenses), each with how it was paid. */
+      /** The trip expenses line by line (those not onBus add up to tripExpenses), each with how it was paid; onBus lines come out of the rent. */
       expenses: expenseLines.map((line) => ({ ...line, amount: toSar(line.amount) })),
       /** The trip expenses by how they were paid; other = deferred, prepaid or with no method, not out of the trip's cash. */
       expensesByChannel: { cash: toSar(expenseBy.cash), network: toSar(expenseBy.network), transfer: toSar(expenseBy.transfer), other: toSar(expenseBy.other) },

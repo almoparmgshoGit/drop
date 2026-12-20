@@ -44,6 +44,7 @@ import { SupplierRequestsModule } from './modules/supplier-requests/supplier-req
 import { LetterTemplatesModule } from './modules/supplier-requests/letter-templates.module';
 import { StatementDocsModule } from './modules/statement-docs/statement-docs.module';
 import { RanksModule } from './modules/ranks/ranks.module';
+import { PanelUsersModule } from './modules/panel-users/panel-users.module';
 import { NotificationsModule } from './modules/notifications/notifications.module';
 import { CashModule } from './modules/cash/cash.module';
 import { BranchesModule } from './modules/branches/branches.module';
@@ -123,6 +124,7 @@ import { AppUpdatesModule } from './modules/app-updates/app-updates.module';
     LetterTemplatesModule,
     StatementDocsModule,
     RanksModule,
+    PanelUsersModule,
     NotificationsModule,
     CashModule,
     BranchesModule,

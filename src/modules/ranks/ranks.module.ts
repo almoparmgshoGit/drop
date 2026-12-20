@@ -4,7 +4,7 @@ import { ArrayUnique, IsArray, IsBoolean, IsEnum, IsIn, IsNotEmpty, IsNumber, Is
 import { JobTripRole, Prisma, Role } from '@prisma/client';
 import { PrismaService } from '../../common/services/prisma.service';
 import { RequirePermission } from '../../common/decorators/auth.decorators';
-import { ALL_STORABLE_PERMISSIONS, DRIVER_JOB_ID, MARKETER_JOB_ID, PERMISSION_GROUPS_BY_APP, PROGRAM_LABELS, SUPERVISOR_JOB_ID, holdsEvery, permissionsOf, scopedPermissionsOf, setCrewJobPermissions } from '../../common/permissions';
+import { ALL_STORABLE_PERMISSIONS, DRIVER_JOB_ID, MARKETER_JOB_ID, PANEL_JOB_ID, PERMISSION_GROUPS_BY_APP, PROGRAM_LABELS, SUPERVISOR_JOB_ID, holdsEvery, permissionsOf, scopedPermissionsOf, setCrewJobPermissions } from '../../common/permissions';
 
 class CreateRankDto {
   @IsString()
@@ -168,7 +168,9 @@ class RanksService implements OnModuleInit, OnModuleDestroy {
 
   /** _count.users: employees holding the rank as their primary rank; _count.extraHolders: as an additional rank; holders: both. */
   async list() {
+    // Panel roles live on «مستخدمو لوحة التحكم», not among the employees' ranks.
     const ranks = await this.prisma.rank.findMany({
+      where: { panel: false },
       orderBy: [{ isSystem: 'desc' }, { createdAt: 'asc' }],
       include: { job: { select: { id: true, name: true, tripRole: true, permissions: true } }, _count: { select: { users: true, extraHolders: true } } },
     });
@@ -202,6 +204,7 @@ class RanksService implements OnModuleInit, OnModuleDestroy {
   private async editable(actor: RankActor, id: string) {
     const rank = await this.prisma.rank.findUnique({ where: { id } });
     if (!rank) throw new NotFoundException('الرتبة غير موجودة');
+    if (rank.panel) throw new BadRequestException('أدوار لوحة التحكم تُعدَّل من صفحة «مستخدمو لوحة التحكم»');
     if (rank.isSystem) throw new BadRequestException('لا يمكن تعديل أو حذف رتبة المدير العام');
     this.assertWithinOwnAccess(actor, scopedPermissionsOf({ role: rank.role, rank }));
     return rank;
@@ -209,7 +212,7 @@ class RanksService implements OnModuleInit, OnModuleDestroy {
 
   private async assignableJob(jobId: string) {
     const job = await this.prisma.jobType.findUnique({ where: { id: jobId } });
-    if (!job) throw new BadRequestException('الوظيفة غير موجودة');
+    if (!job || job.id === PANEL_JOB_ID) throw new BadRequestException('الوظيفة غير موجودة');
     if (job.isSystem) throw new BadRequestException('وظيفة الإدارة العليا مخصصة لرتبة المدير العام');
     return job;
   }
@@ -284,6 +287,7 @@ class RanksService implements OnModuleInit, OnModuleDestroy {
 
   async listJobs() {
     const jobs = await this.prisma.jobType.findMany({
+      where: { id: { not: PANEL_JOB_ID } },
       orderBy: [{ isSystem: 'desc' }, { createdAt: 'asc' }],
       include: { _count: { select: { ranks: true } } },
     });
@@ -360,7 +364,7 @@ class RanksController {
   }
 
   @Get('permissions')
-  @RequirePermission('employees.view', 'branches.staff')
+  @RequirePermission('employees.view', 'branches.staff', 'panel.users')
   @ApiOperation({ summary: 'Every permission a rank can be granted, grouped for display' })
   permissions() {
     return PERMISSION_GROUPS_BY_APP;

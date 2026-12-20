@@ -1,5 +1,6 @@
 import { Controller, Post, Body, Req, Get, UseInterceptors } from '@nestjs/common';
 import { ProgramPermissionsInterceptor } from './program-permissions.interceptor';
+import { programOfRequest } from '../../common/permissions';
 import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
 import { IsString, IsNotEmpty, IsOptional, Matches, MaxLength, IsBoolean, Length } from 'class-validator';
@@ -195,7 +196,7 @@ export class AuthController {
   @Post('panel/login')
   @ApiOperation({ summary: "Panel sign-in: password, then a WhatsApp code on a device not remembered; the branch is the account's" })
   async panelLogin(@Body() dto: PanelLoginDto, @Req() req) {
-    return this.authService.panelLogin(dto.phone, dto.password, { deviceToken: dto.deviceToken }, req.ip, req.headers['user-agent']);
+    return this.authService.panelLogin(dto.phone, dto.password, { deviceToken: dto.deviceToken, program: programOfRequest(req) }, req.ip, req.headers['user-agent']);
   }
 
   @Public()

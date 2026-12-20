@@ -758,6 +758,13 @@ export class UsersController {
     return this.usersService.updateCrewRoles(req.user, id, dto);
   }
 
+  @Get(':id/access')
+  @RequirePermission('employees.view', 'employees.manage', 'hr.view', 'branches.staff')
+  @ApiOperation({ summary: "An employee's ranks, panel role and personal adjustments, and whether the caller may edit them" })
+  async getAccess(@Req() req, @Param('id') id: string) {
+    return this.usersService.getAccess(req.user, id);
+  }
+
   @Put(':id/access')
   @RequirePermission('employees.manage')
   @ApiOperation({ summary: "Change an employee's rank and personal permission adjustments" })

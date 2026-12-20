@@ -589,6 +589,9 @@ model Rank {
   canDrive      Boolean    @default(false)
   /// Paid to a driver or supervisor of this rank for each trip they crewed in the month. Empty means none.
   tripAllowance Decimal?   @db.Decimal(10, 2)
+  /// A panel role («مستخدمو لوحة التحكم», 2026-12-19): in the job-panel job, holds panel keys only, held as an additional
+  /// rank (UserRank). Only holders of one (and admins) enter the panel; other ranks work the cashier and team programs.
+  panel         Boolean    @default(false)
   isSystem      Boolean    @default(false)
   createdAt     DateTime   @default(now())
   updatedAt     DateTime   @default(now()) @updatedAt

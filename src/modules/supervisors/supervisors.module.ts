@@ -81,7 +81,7 @@ class SupervisorsService {
         canDrive: true,
         rank: { select: { name: true, permissions: true, canSupervise: true, canDrive: true, job: { select: { tripRole: true, permissions: true } } } },
         // Additional ranks count like the primary one for supervising and driving.
-        extraRanks: { select: { rank: { select: { name: true, permissions: true, canSupervise: true, canDrive: true, job: { select: { tripRole: true, permissions: true } } } } } },
+        extraRanks: { select: { rank: { select: { name: true, permissions: true, canSupervise: true, canDrive: true, panel: true, job: { select: { tripRole: true, permissions: true } } } } } },
         refreshTokens: { orderBy: { createdAt: 'desc' }, take: 1, select: { createdAt: true } },
         tripSupervisors: {
           // Only their cities' trips are listed.

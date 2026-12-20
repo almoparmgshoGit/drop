@@ -113,7 +113,7 @@ const USER_SELECT = {
   role: true,
   rank: { select: { id: true, name: true, job: { select: { id: true, name: true } } } },
   /** The additional ranks, after the primary rank above. */
-  extraRanks: { orderBy: { assignedAt: 'asc' }, select: { rank: { select: { id: true, name: true } } } },
+  extraRanks: { orderBy: { assignedAt: 'asc' }, select: { rank: { select: { id: true, name: true, panel: true } } } },
   isVerified: true,
   walletBalance: true,
   walletTransportBalance: true,
@@ -825,8 +825,41 @@ export class UsersService implements OnModuleInit, OnModuleDestroy {
   private async assignableRank(actor: UserActor, rankId: string) {
     const rank = await this.prisma.rank.findUnique({ where: { id: rankId }, include: { job: { select: { permissions: true } } } });
     if (!rank) throw new BadRequestException('الرتبة غير موجودة');
+    if (rank.panel) throw new BadRequestException('أدوار لوحة التحكم تُسند من صفحة «مستخدمو لوحة التحكم»');
     this.assertWithinOwnAccess(actor, scopedPermissionsOf({ role: rank.role, rank }));
     return rank;
+  }
+
+  /**
+   * One employee's ranks and adjustments, loaded by id for the employee's file (HR) and the access editor, so it never
+   * depends on a search. canEdit says whether this actor may change them, and why not when they may not.
+   */
+  async getAccess(actor: UserActor, userId: string) {
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: {
+        id: true, name: true, phone: true, role: true, branchId: true, blockedAt: true,
+        branch: { select: { id: true, name: true } },
+        extraPermissions: true, revokedPermissions: true, canSupervise: true, canDrive: true,
+        rank: { select: { ...RANK_FIELDS, id: true, name: true, role: true, job: { select: { id: true, name: true, permissions: true, tripRole: true } } } },
+        extraRanks: { orderBy: { assignedAt: 'asc' }, select: { rank: { select: { ...RANK_FIELDS, id: true, name: true, job: { select: { id: true, name: true, permissions: true, tripRole: true } } } } } },
+      },
+    });
+    if (!user || user.role === 'PASSENGER') throw new NotFoundException('الموظف غير موجود');
+    this.assertEmployeeReach(actor, user, [...STAFF_MANAGE_KEYS, 'employees.view', 'hr.view']);
+    const { extraRanks, ...rest } = user;
+    const blocker =
+      user.role === 'ADMIN' ? 'المدير العام يملك كل الصلاحيات' :
+      actor.userId === userId ? 'لا يمكنك تعديل رتبتك وصلاحياتك بنفسك' :
+      !actor.permissions.includes('employees.manage') ? 'تعديل الرتبة يحتاج صلاحية إدارة الموظفين' :
+      !holdsEvery(actor, scopedPermissionsOf(user)) ? 'هذا الموظف يملك صلاحيات أعلى من صلاحياتك' : null;
+    return {
+      ...rest,
+      extraRanks: extraRanks.filter((row) => !row.rank.panel),
+      panelRole: extraRanks.find((row) => row.rank.panel)?.rank ?? null,
+      canEdit: !blocker,
+      editBlocker: blocker,
+    };
   }
 
   /**
@@ -847,11 +880,14 @@ export class UsersService implements OnModuleInit, OnModuleDestroy {
 
     const wanted = data.rankIds?.length ? [...new Set(data.rankIds)] : null;
     const primaryId = wanted ? wanted[0] : data.rankId || target.rankId;
-    const held = new Map([...(target.rank ? [[target.rank.id, target.rank] as const] : []), ...target.extraRanks.map((row) => [row.rankId, row.rank] as const)]);
+    // A panel role (2026-12-19) is held as an additional rank too, but given and taken only from the panel users page:
+    // left as it is here.
+    const rankRows = target.extraRanks.filter((row) => !row.rank.panel);
+    const held = new Map([...(target.rank ? [[target.rank.id, target.rank] as const] : []), ...rankRows.map((row) => [row.rankId, row.rank] as const)]);
     // Every rank not already held is checked on its own; then all of them together, below.
     const rankOf = async (id: string) => held.get(id) ?? (await this.assignableRank(actor, id));
     const rank = primaryId ? await rankOf(primaryId) : null;
-    const extraIds = wanted ? wanted.slice(1) : target.extraRanks.map((row) => row.rankId).filter((id) => id !== primaryId);
+    const extraIds = wanted ? wanted.slice(1) : rankRows.map((row) => row.rankId).filter((id) => id !== primaryId);
     const extras = await Promise.all(extraIds.map(rankOf));
     if ([rank, ...extras].some((one) => one?.role === 'ADMIN')) throw new BadRequestException('رتبة المدير العام لا تُسند من هنا');
     if (extras.length && !rank) throw new BadRequestException('اختر الرتبة الأساسية أولًا');
@@ -866,12 +902,12 @@ export class UsersService implements OnModuleInit, OnModuleDestroy {
     const fromRankPlain = fromRank.map(stripCity);
     const revokedPermissions = [...new Set(data.revokedPermissions.map(stripCity))].filter((permission) => fromRankPlain.includes(permission));
     const rankChanges = rank?.id !== target.rankId;
-    const before = target.extraRanks.map((row) => row.rankId);
+    const before = rankRows.map((row) => row.rankId);
     const extrasChange = before.length !== extraIds.length || before.some((id) => !extraIds.includes(id));
 
     const updated = await this.prisma.$transaction(async (tx) => {
       if (extrasChange) {
-        await tx.userRank.deleteMany({ where: { userId, rankId: { notIn: extraIds } } });
+        await tx.userRank.deleteMany({ where: { userId, rankId: { notIn: extraIds }, rank: { panel: false } } });
         if (extraIds.length) {
           await tx.userRank.createMany({ data: extraIds.map((rankId) => ({ userId, rankId, assignedByName: actor.name ?? null })), skipDuplicates: true });
         }
@@ -885,7 +921,7 @@ export class UsersService implements OnModuleInit, OnModuleDestroy {
           extraPermissions: true,
           revokedPermissions: true,
           rank: { select: { id: true, name: true, permissions: true, canSupervise: true, canDrive: true, job: { select: { permissions: true } } } },
-          extraRanks: { orderBy: { assignedAt: 'asc' }, select: { rank: { select: { id: true, name: true, permissions: true, canSupervise: true, canDrive: true, job: { select: { permissions: true } } } } } },
+          extraRanks: { orderBy: { assignedAt: 'asc' }, select: { rank: { select: { id: true, name: true, permissions: true, canSupervise: true, canDrive: true, panel: true, job: { select: { permissions: true } } } } } },
         },
       });
     });
@@ -901,7 +937,7 @@ export class UsersService implements OnModuleInit, OnModuleDestroy {
   async updateCrewRoles(actor: UserActor, userId: string, data: { canSupervise?: boolean; canDrive?: boolean }) {
     const target = await this.prisma.user.findUnique({
       where: { id: userId },
-      include: { rank: { include: { job: { select: { tripRole: true, permissions: true } } } }, extraRanks: { select: { rank: { select: { permissions: true, canSupervise: true, canDrive: true, job: { select: { tripRole: true, permissions: true } } } } } } },
+      include: { rank: { include: { job: { select: { tripRole: true, permissions: true } } } }, extraRanks: { select: { rank: { select: { permissions: true, canSupervise: true, canDrive: true, panel: true, job: { select: { tripRole: true, permissions: true } } } } } } },
     });
     if (!target || target.role === 'PASSENGER') throw new NotFoundException('الموظف غير موجود');
     const next = { canSupervise: data.canSupervise ?? target.canSupervise, canDrive: data.canDrive ?? target.canDrive };
