@@ -732,7 +732,7 @@ export class HotelsService {
         accountEntries: {
           where: { voidedAt: null, chargedTo: 'HOTEL', category: { group: { not: 'INCOME' } } },
           orderBy: [{ spentOn: 'asc' }, { createdAt: 'asc' }],
-          select: { id: true, amount: true, settlement: true, settledAt: true, spentOn: true, supplierName: true, notes: true, category: { select: { name: true } } },
+          select: { id: true, amount: true, settlement: true, hotelExtra: true, settledAt: true, spentOn: true, supplierName: true, notes: true, category: { select: { name: true } } },
         },
       },
     });
@@ -834,7 +834,7 @@ export class HotelsService {
           settledAt: entry.settledAt,
           amount: sar(amount),
         };
-        if (entry.settlement === 'PREPAID') {
+        if (!entry.hotelExtra) {
           totals.prepaid += amount;
           prepayments.push(line);
         } else {

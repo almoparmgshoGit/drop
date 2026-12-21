@@ -103,6 +103,12 @@ export class CreateEntryDto {
   @IsEnum(EntrySettlement, { message: 'حالة السداد غير صحيحة' })
   settlement?: EntrySettlement;
 
+  /** On a line posted to a hotel: an addition to its bill (a fine, an extra service) rather than a payment of it. */
+  @IsOptional()
+  @multipartBoolean()
+  @IsBoolean()
+  hotelExtra?: boolean;
+
   /** How an office expense is paid. Cash paid now leaves the recorder's own cash box. */
   @IsOptional()
   @IsIn(MONEY_COLLECTION_METHODS, { message: 'طريقة الدفع غير صحيحة' })

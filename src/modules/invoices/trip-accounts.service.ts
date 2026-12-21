@@ -76,7 +76,7 @@ const ACCOUNT_SELECT = {
       rooms: { select: { type: true, _count: { select: { occupants: true } } } },
     },
   },
-  accountEntries: { where: { voidedAt: null }, select: { amount: true, chargedTo: true, settlement: true, category: { select: { group: true } } } },
+  accountEntries: { where: { voidedAt: null }, select: { amount: true, chargedTo: true, settlement: true, hotelExtra: true, category: { select: { group: true } } } },
   // Settled custodies count by what was spent; an open one by the expenses its holder entered so far (قيد التسوية).
   custodies: {
     select: {
@@ -124,14 +124,17 @@ function mergeCollectors(rows: Collector[]): Collector[] {
   return [...byKey.values()].sort((a, b) => b.total - a.total);
 }
 
-type PostedLine = { chargedTo: AccountParty; settlement: EntrySettlement };
+type PostedLine = { chargedTo: AccountParty; settlement: EntrySettlement; hotelExtra: boolean };
+
+/** A line posted to a hotel that pays its bill (paid now, in advance or named سداد), as opposed to an addition to it. */
+const hotelPayment = (line: PostedLine) => line.chargedTo === 'HOTEL' && !line.hotelExtra;
 
 /**
  * A line that sits inside a bill the account already counts, so adding it would count it twice: anything posted to the bus
- * company comes out of its rent, and a hotel prepayment is offset against the hotel's bill. A cancelled trip owes no hotel
- * bill, so its hotel prepayment is a cost of its own.
+ * company comes out of its rent, and a hotel payment is offset against the hotel's bill. A cancelled trip owes no hotel
+ * bill, so what was paid to its hotel is a cost of its own.
  */
-const insideBill = (line: PostedLine, live: boolean) => line.chargedTo === 'BUS_COMPANY' || (live && line.chargedTo === 'HOTEL' && line.settlement === 'PREPAID');
+const insideBill = (line: PostedLine, live: boolean) => line.chargedTo === 'BUS_COMPANY' || (live && hotelPayment(line));
 
 /** Each party's side of one trip's lines, in halalas. */
 function partyTotals(lines: (PostedLine & { amount: Prisma.Decimal; group: AccountCategoryGroup })[], rent: number, hotelBills: number) {
@@ -146,7 +149,8 @@ function partyTotals(lines: (PostedLine & { amount: Prisma.Decimal; group: Accou
     const party = parties[line.chargedTo];
     party.amount += amount;
     if (line.settlement === 'DUE_MONTH_END') party.dueMonthEnd += amount;
-    if (line.settlement === 'PREPAID') party.prepaid += amount;
+    // A hotel's payments, whenever made, come off its bill; for the other parties this is what was paid ahead.
+    if (line.chargedTo === 'HOTEL' ? hotelPayment(line) : line.settlement === 'PREPAID') party.prepaid += amount;
   }
   const hotelExtras = parties.HOTEL.amount - parties.HOTEL.prepaid;
   return {
@@ -220,7 +224,7 @@ export function shareOut(total: number, weights: Map<string, number>) {
 /** What runningExpenses reads from a trip. */
 export const RUNNING_EXPENSES_SELECT = {
   tripStatus: true,
-  accountEntries: { where: { voidedAt: null }, select: { amount: true, chargedTo: true, settlement: true, category: { select: { group: true } } } },
+  accountEntries: { where: { voidedAt: null }, select: { amount: true, chargedTo: true, settlement: true, hotelExtra: true, category: { select: { group: true } } } },
   custodies: {
     select: { status: true, spentAmount: true, expenses: { where: { voidedAt: null }, select: { amount: true, category: { select: { group: true } } } } },
   },
@@ -800,6 +804,7 @@ export class TripAccountsService {
         voidReason: entry.voidReason,
         chargedTo: entry.chargedTo,
         settlement: entry.settlement,
+        hotelExtra: entry.hotelExtra,
         method: entry.method,
         settledAt: entry.settledAt,
         settledByName: entry.settledByName,
@@ -827,6 +832,12 @@ export class TripAccountsService {
     const chargedTo = dto.chargedTo ?? 'OFFICE';
     const settlement = dto.settlement ?? 'PAID';
     if (category.group === 'INCOME' && (chargedTo !== 'OFFICE' || settlement !== 'PAID')) throw new BadRequestException('الإيراد يُسجّل للمكتب ومقبوضًا');
+    // A hotel line pays its bill unless marked as an addition (a fine, an extra). A screen that does not say yet follows the
+    // client's rule: paid now or ahead, or named سداد, is a payment; the rest, due at the month's end, is an addition.
+    const hotelExtra = chargedTo === 'HOTEL' && (dto.hotelExtra ?? (settlement === 'DUE_MONTH_END' && !category.name.includes('سداد')));
+    if (chargedTo === 'HOTEL' && !hotelExtra && settlement === 'DUE_MONTH_END') {
+      throw new BadRequestException('سداد فاتورة الفندق يُسجّل مدفوعًا أو دفعة مقدمة؛ وما يُضاف على الفاتورة ويُسدد آخر الشهر سجّله «إضافة على الفاتورة»');
+    }
 
     const day = riyadhDayRange(dto.spentOn);
     if (!day) throw new BadRequestException('التاريخ غير صحيح');
@@ -835,7 +846,7 @@ export class TripAccountsService {
     await assertCityMonthOpen(this.prisma, trip.ownerCityId, dto.spentOn);
 
     // Only an expense with a tax invoice behind it reduces the VAT owed. A line inside the rent or a hotel bill is covered by that bill's own invoice.
-    const taxInvoice = dto.hasTaxInvoice && category.group !== 'INCOME' && !insideBill({ chargedTo, settlement }, true);
+    const taxInvoice = dto.hasTaxInvoice && category.group !== 'INCOME' && !insideBill({ chargedTo, settlement, hotelExtra }, true);
     // Reclaiming VAT needs a document the authority can ask for.
     if (taxInvoice && files.length === 0) throw new BadRequestException('ارفع الفاتورة الضريبية');
     const invoices = readInvoiceFiles(files, actor.userId);
@@ -859,6 +870,7 @@ export class TripAccountsService {
           notes: dto.notes || null,
           chargedTo,
           settlement,
+          hotelExtra,
           settledAt: settlement === 'DUE_MONTH_END' ? null : new Date(),
           ...(settlement !== 'DUE_MONTH_END' && { settledByName: actor.name ?? null }),
           spentOn: new Date(`${dto.spentOn}T00:00:00Z`),

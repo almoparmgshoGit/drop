@@ -287,7 +287,7 @@ export class StatementDocsService {
 
     const extras = [
       ...statement.charges.map((c: any) => ({ date: c.spentOn, tripCode: c.tripCode, item: c.categoryName, notes: c.notes, amount: c.amount, sign: 1 })),
-      ...statement.prepayments.map((c: any) => ({ date: c.spentOn, tripCode: c.tripCode, item: `دفعة مقدمة · ${c.categoryName}`, notes: c.notes, amount: c.amount, sign: -1 })),
+      ...statement.prepayments.map((c: any) => ({ date: c.spentOn, tripCode: c.tripCode, item: `سداد من حساب الرحلة · ${c.categoryName}`, notes: c.notes, amount: c.amount, sign: -1 })),
     ];
     const paid = round(payments.reduce((sum, p) => sum + Number(p.amount), 0));
     const s = statement.summary;

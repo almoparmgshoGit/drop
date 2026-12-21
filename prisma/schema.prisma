@@ -2805,6 +2805,9 @@ model TripAccountEntry {
   chargedTo      AccountParty            @default(OFFICE)
   /// PREPAID was paid before the trip and is offset against that party's bill.
   settlement     EntrySettlement         @default(PAID)
+  /// On a line posted to a hotel: an addition to its bill (a fine, an extra service), which is a cost of its own. Any other
+  /// hotel line is a payment of the bill, taken off what the hotel is owed and never added to the cost (client, 2026-12-21).
+  hotelExtra     Boolean                 @default(false)
   /// When the line was paid; empty while it waits for the month's end.
   settledAt      DateTime?
   settledByName  String?

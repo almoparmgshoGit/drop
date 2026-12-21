@@ -47,7 +47,7 @@ const EXPENSE_LINES_SELECT = {
     where: { voidedAt: null },
     orderBy: { spentOn: 'asc' },
     select: {
-      id: true, amount: true, chargedTo: true, settlement: true, method: true, spentOn: true, supplierName: true, notes: true, createdByName: true,
+      id: true, amount: true, chargedTo: true, settlement: true, hotelExtra: true, method: true, spentOn: true, supplierName: true, notes: true, createdByName: true,
       category: { select: { group: true, name: true } },
     },
   },
