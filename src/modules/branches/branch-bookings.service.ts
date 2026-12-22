@@ -387,21 +387,24 @@ export class BranchBookingsService {
         ...(!rules.afterSalesClosed && { salesClosedAt: null }),
         ...(rules.afterDeparture ? { OR: [{ tripStatus: 'PUBLISHED' as const }, panelDepartedOpenWhere] } : { tripStatus: 'PUBLISHED' as const }),
       },
-      select: { totalSeats: true, availableSeats: true, seatLayout: true, busId: true, singlesOverflowPercent: true, reverseOfTripId: true, reverseTrip: { select: { id: true } }, seats: { select: { seatNumber: true, isBooked: true, heldUntil: true } } },
+      select: { id: true, totalSeats: true, availableSeats: true, seatLayout: true, familyRows: true, busId: true, singlesOverflowPercent: true, reverseOfTripId: true, reverseTrip: { select: { id: true } }, seats: { select: { seatNumber: true, isBooked: true, heldUntil: true } } },
     });
     if (!trip) throw new NotFoundException('الرحلة غير موجودة');
     // The booking being edited gives its seats back when it is saved, so they show as free for it: on this trip, and the
     // places its legs hold on this trip as their linked way back or way out.
     const ownSeats = new Set<string>();
+    const ownBookings: string[] = [];
     if (freeFor) {
       const linked = [tripId, trip.reverseOfTripId, trip.reverseTrip?.id].filter((id): id is string => !!id);
       for (const booking of await this.editedGroup(this.prisma, freeFor)) {
         if (!linked.includes(booking.tripId)) continue;
+        ownBookings.push(booking.id);
         booking.passengers.forEach((p) => p.seatNumber && ownSeats.add(p.seatNumber));
       }
     }
     const now = new Date();
-    const { range: singles, soloPolicy } = await this.appSettings.seatRules(trip.busId);
+    const { range: singles, soloPolicy } = await this.appSettings.seatRules(trip.busId, trip);
+    const limits = await this.bookings.seatNeighbourLimits(this.prisma, trip, ownBookings);
     const overflow = singlesOverflow(trip.seats, singles, trip.totalSeats, await this.appSettings.singlesOverflowPercent(trip), [], now);
     return {
       totalSeats: trip.totalSeats,
@@ -423,6 +426,8 @@ export class BranchBookingsService {
             status: seat.isBooked && !ownSeats.has(seat.seatNumber) ? 'booked' : held ? 'held' : 'available',
             heldUntil: held ? seat.heldUntil : null,
             singles: isSinglesSeat(seat.seatNumber, singles),
+            // The neighbour rule: WOMEN_ONLY beside a woman travelling alone, NOT_SOLO_WOMAN beside a man.
+            neighbourLimits: limits[seat.seatNumber] ?? [],
           };
         })
         .sort((a, b) => Number(a.seatNumber) - Number(b.seatNumber)),
@@ -1049,6 +1054,7 @@ export class BranchBookingsService {
           const picked = seats.filter((seat): seat is string => !!seat);
           if (passengers.length > leg.trip.maxSeatsPerBooking) throw new BadRequestException(`الحد الأقصى ${leg.trip.maxSeatsPerBooking} مقاعد في الحجز الواحد`);
           await this.bookings.assertSeatRules(leg.trip, picked, category, passengers.map((passenger) => passenger.gender ?? null), true);
+          await this.bookings.assertSoloWomanRule(tx, leg.trip, seats.map((seat, i) => ({ seat, gender: passengers[i]?.gender ?? null })), passengers.length);
           if (picked.length > 0) {
             const claimed = await tx.seat.updateMany({
               where: { tripId: leg.trip.id, seatNumber: { in: picked }, ...available },

@@ -707,6 +707,13 @@ export class CreateTripDto {
   @Max(100)
   singlesOverflowPercent?: number | null;
 
+  /** «منطقة العوائل حتى الصف»: rows from the front kept for families; individuals sit behind them. Empty follows the bus. */
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(30)
+  familyRows?: number | null;
+
   /** Minutes freed seats stay held for the first in the waiting list before passing on. Empty follows the settings. */
   @IsOptional()
   @IsInt()

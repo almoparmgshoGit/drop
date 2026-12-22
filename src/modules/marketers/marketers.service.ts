@@ -1030,7 +1030,7 @@ export class MarketersService {
 
   /** Free seats in the order a hold takes them: singles in their section (spilling over only when the rules let them), families outside it first. */
   private async freeSeats(trip: SeatsTrip, category: BookingCategory, now: Date) {
-    const range = await this.appSettings.singlesRange(trip.busId);
+    const range = await this.appSettings.tripSinglesRange(trip);
     const free = trip.seats.filter((seat) => !seat.isBooked && !(seat.heldUntil && seat.heldUntil > now)).map((seat) => seat.seatNumber).sort(compareSeats);
     const inSection = free.filter((seat) => isSinglesSeat(seat, range));
     const outside = free.filter((seat) => !isSinglesSeat(seat, range));

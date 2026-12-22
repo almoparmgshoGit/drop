@@ -589,11 +589,11 @@ export class BookingsAdminService {
   async seatMap(id: string) {
     const booking = await this.prisma.booking.findUnique({
       where: { id },
-      select: { category: true, trip: { select: { busType: true, busId: true, seatLayout: true, totalSeats: true, singlesOverflowPercent: true, seats: true } } },
+      select: { category: true, trip: { select: { id: true, busType: true, busId: true, seatLayout: true, familyRows: true, reverseOfTripId: true, totalSeats: true, singlesOverflowPercent: true, seats: true } } },
     });
     if (!booking) throw new NotFoundException('Booking not found');
     const now = new Date();
-    const range = booking.category === 'SINGLES' ? await this.appSettings.singlesRange(booking.trip.busId) : null;
+    const range = booking.category === 'SINGLES' ? await this.appSettings.tripSinglesRange(booking.trip) : null;
     return {
       category: booking.category,
       busType: booking.trip.busType,
@@ -695,6 +695,8 @@ export class BookingsAdminService {
       if (passenger.ticket?.isBoarded) throw new ConflictException('لا يمكن تغيير مقعد مسافر صعد إلى الحافلة');
       if (passenger.seatNumber === seatNumber) throw new BadRequestException('هذا هو مقعد المسافر الحالي');
       await this.bookings.assertSeatRules(booking.trip, [seatNumber], booking.category, undefined, true);
+      const travelling = booking.passengers.filter((p) => !p.cancelled).length;
+      await this.bookings.assertSoloWomanRule(tx, booking.trip, [{ seat: seatNumber, gender: passenger.gender ?? null }], travelling, [booking.id]);
 
       await lockTripsWithLinked(tx, [booking.tripId]);
       // The conditional update is what prevents selling one seat twice.

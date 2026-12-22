@@ -205,6 +205,8 @@ export class BookingAdditionsService {
         while (seats.length < persons) seats.push(null);
         const picked = seats.filter((seat): seat is string => !!seat);
         await this.bookings.assertSeatRules(leg.trip, picked, groupCategory, genders, true);
+        // Travellers join a booking that already has someone on it, so none of them travels alone.
+        await this.bookings.assertSoloWomanRule(tx, leg.trip, seats.map((seat, i) => ({ seat, gender: genders[i] ?? null })), persons + 1);
         if (picked.length > 0) {
           const claimed = await tx.seat.updateMany({ where: { tripId: leg.tripId, seatNumber: { in: picked }, ...available }, data: { isBooked: true, heldByUserId: null, heldUntil: null } });
           if (claimed.count !== picked.length) throw new ConflictException(`بعض المقاعد المختارة في الرحلة ${leg.trip.tripCode} لم تعد متاحة، اختر غيرها`);

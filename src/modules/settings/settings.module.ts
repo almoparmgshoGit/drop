@@ -370,6 +370,10 @@ class UpdateSettingsDto {
 
   @IsOptional()
   @IsBoolean()
+  soloWomanNeighborRule?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
   appShowFixedPackages?: boolean;
 
   @IsOptional()

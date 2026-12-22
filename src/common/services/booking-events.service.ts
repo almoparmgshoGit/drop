@@ -35,7 +35,10 @@ export type BookingEventAction =
   | 'REBOOKED'
   /** A cashier approved (or declined) a booking a marketer made themselves. */
   | 'MARKETER_APPROVED'
-  | 'MARKETER_DECLINED';
+  | 'MARKETER_DECLINED'
+  /** «دمج الرحلات»: the booking moved to another trip's bus with new seats and tickets, or came back when the merge was undone. */
+  | 'TRIP_MERGED'
+  | 'TRIP_MERGE_UNDONE';
 
 export interface BookingEventEntry {
   bookingId: string;

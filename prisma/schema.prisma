@@ -737,6 +737,9 @@ model Trip {
   /// How full the whole bus must be (%) before a singles booking, finding the singles section full, may take family seats.
   /// Empty follows the settings' singlesOverflowPercent.
   singlesOverflowPercent     Int?
+  /// «منطقة العوائل حتى الصف»: the rows of the seat plan, counted from the front, kept for families on this trip; individuals
+  /// sit from the next row back. Null follows the bus or its vehicle type. A return (R) with none follows its outbound.
+  familyRows                 Int?
   /// Minutes freed seats stay held for the first in the trip's waiting list before passing on.
   /// Empty follows the settings' waitlistOfferMinutes.
   waitlistOfferMinutes       Int?
@@ -830,6 +833,13 @@ model Trip {
   editRequestsTo             BookingEditRequest[]
   /// The city whose trip this is (its profit and accounts); other cities' branches may still sell it.
   ownerCityId                String                @default("city-yanbu")
+  /// «دمج الرحلات»: the trip this one's passengers were moved to. The trip itself is then CANCELLED (its bus, crew and
+  /// sales are freed) without cancelling any booking; undoing the merge clears this and brings the trip back.
+  mergedIntoId               String?
+  mergedInto                 Trip?                 @relation("TripMergedInto", fields: [mergedIntoId], references: [id], onDelete: SetNull)
+  mergedFrom                 Trip[]                @relation("TripMergedInto")
+  mergesOut                  TripMerge[]           @relation("TripMergeSource")
+  mergesIn                   TripMerge[]           @relation("TripMergeTarget")
   ownerCity                  City                  @relation("TripOwnerCity", fields: [ownerCityId], references: [id], onDelete: Restrict)
 
   @@index([origin, destination, departureTime])
@@ -1529,6 +1539,9 @@ model Booking {
   cashierSessionId         String?
   /// What the selling city owes the owning city for this booking (المستحقات بين المدن).
   intercityDues            IntercityDue[]
+  /// The trip merge that moved this booking to its trip, or made it (a return line on the trip its travellers come back on).
+  mergeId                  String?
+  merge                    TripMerge?            @relation(fields: [mergeId], references: [id], onDelete: SetNull)
 
   @@index([marketerApproval])
   @@index([sellingCityId])
@@ -1547,6 +1560,7 @@ model Booking {
   @@index([customPackageId])
   @@index([packageId])
   @@index([bannerId])
+  @@index([mergeId])
 }
 
 /// The last booking number given out in each month (YYMM), shared by the app and the branches.
@@ -6242,4 +6256,64 @@ model BusCharterRoom {
 
   @@index([charterId])
   @@index([hotelId])
+}
+
+/// What a trip merge covers, chosen by the employee who merges.
+enum TripMergeKind {
+  /// The trip alone: a one-way trip, or a return (R). On a return, those who ride back on it come back on the target.
+  TRIP_ONLY
+  /// A way there (D) and its return (R) together, into another D and its R.
+  WITH_RETURN
+  /// The way there only: its passengers come back on their own, old return trip.
+  KEEP_RETURN
+}
+
+/// Whose trip account the moved bookings' money counts in, chosen at the merge.
+enum TripMergeMoney {
+  TARGET
+  SOURCE
+}
+
+enum TripMergeStatus {
+  DONE
+  UNDONE
+}
+
+/// «دمج الرحلات» (client design, 2026-12-21): one bus carries the passengers of more than one trip. The source trip's
+/// bookings move to the target with new seats and tickets, keeping their numbers and prices; the source is then marked
+/// merged. Undo is open until the target leaves and puts everything back from `snapshot`.
+model TripMerge {
+  id             String          @id @default(uuid())
+  sourceTripId   String
+  sourceTrip     Trip            @relation("TripMergeSource", fields: [sourceTripId], references: [id], onDelete: Restrict)
+  targetTripId   String
+  targetTrip     Trip            @relation("TripMergeTarget", fields: [targetTripId], references: [id], onDelete: Restrict)
+  kind           TripMergeKind
+  money          TripMergeMoney  @default(TARGET)
+  status         TripMergeStatus @default(DONE)
+  /// WITH_RETURN: the returns' merge hangs off the way there's, and is undone with it.
+  parentId       String?
+  parent         TripMerge?      @relation("TripMergePair", fields: [parentId], references: [id], onDelete: Cascade)
+  children       TripMerge[]     @relation("TripMergePair")
+  /// The seating rules the employee merged with (منطقة العوائل حتى الصف، المرأة المسافرة وحدها).
+  familyRows     Int?
+  soloWomanRule  Boolean         @default(true)
+  /// The source trip's status before it was marked merged, so undo brings it back as it was.
+  sourceStatus   TripStatus
+  /// What undo restores: each moved booking's trip, boarding point and seats, and the return lines the merge made.
+  snapshot       Json
+  passengers     Int             @default(0)
+  /// Whom the employee chose to tell, and the message (see the merge notifications).
+  notify         Json?
+  createdById    String
+  createdByName  String?
+  createdAt      DateTime        @default(now())
+  undoneAt       DateTime?
+  undoneById     String?
+  undoneByName   String?
+  bookings       Booking[]
+
+  @@index([sourceTripId])
+  @@index([targetTripId])
+  @@index([parentId])
 }

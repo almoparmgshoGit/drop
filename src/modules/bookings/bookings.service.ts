@@ -32,6 +32,7 @@ import { isLinkedReturn } from '../../common/utils/linked-return.util';
 import { signTicketToken } from '../../common/utils/ticket-token.util';
 import { AppSettingsService } from '../../common/services/app-settings.service';
 import { tripSeatLayout } from '../../common/utils/bus-layout.util';
+import { SeatPlacement, assertNoSoloWomanConflict, neighbourLimits, seatOccupants } from '../../common/utils/seat-neighbours.util';
 import { assertCategoryMatchesGenders, categoryForGenders, describeSinglesRange, isSinglesSeat, singlesOverflow } from '../../common/utils/singles-seats.util';
 import { holdLinkedSeats, lockTripsWithLinked, releaseLinkedHolds, returnRideOf, ridesBack, seatsNotFree, seatsTakenError, takeLinkedSeats, takeTripCapacity } from '../../common/utils/linked-seats.util';
 import { familyRooms } from '../../common/utils/family-room.util';
@@ -288,7 +289,7 @@ export class BookingsService {
    * family seats at any time (client rule); the app keeps the section and its overflow percent.
    */
   async assertSeatRules(
-    trip: { id: string; tripCode?: string; totalSeats: number; singlesOverflowPercent?: number | null; maxSeatsPerBooking: number; busId: string | null; packageId?: string | null; package?: unknown },
+    trip: { id: string; tripCode?: string; totalSeats: number; singlesOverflowPercent?: number | null; maxSeatsPerBooking: number; busId: string | null; packageId?: string | null; package?: unknown; familyRows?: number | null; seatLayout?: unknown; reverseOfTripId?: string | null },
     seats: string[],
     category: BookingCategory = 'FAMILY',
     genders?: (Gender | null)[],
@@ -303,7 +304,7 @@ export class BookingsService {
       throw new BadRequestException(`الحد الأقصى ${trip.maxSeatsPerBooking} مقاعد في الحجز الواحد`);
     }
     if (category !== 'SINGLES' || staff) return;
-    const range = await this.appSettings.singlesRange(trip.busId);
+    const range = await this.appSettings.tripSinglesRange(trip);
     const outside = seats.filter((seat) => seat && !isSinglesSeat(seat, range));
     if (outside.length === 0) return;
     const [percent, tripSeats] = await Promise.all([
@@ -319,6 +320,30 @@ export class BookingsService {
         ? `${which}${onTrip} من مقاعد العائلات، ومقاعد الأفراد (${describeSinglesRange(range)}) فيها ${overflow.freeSingles} متاح. اختر منها أولًا`
         : `${which}${onTrip} من مقاعد العائلات، وتُفتح للأفراد بعد امتلاء الباص بنسبة ${percent}%`,
     );
+  }
+
+  /**
+   * A woman travelling alone sits only next to a woman or an empty seat (settings' soloWomanNeighborRule, on by default),
+   * in every channel: the app, the website, the panel and the cashier. `placements` are the travellers in the order their
+   * seats were picked, a null seat for one saved without a seat; `partySize` is how many travel on the booking, so one
+   * woman alone is the solo traveller. `exceptBookingIds`: the booking itself when it moves its own seats.
+   */
+  async assertSoloWomanRule(
+    db: Pick<Prisma.TransactionClient, 'trip' | 'booking'>,
+    trip: { id: string; seatLayout?: unknown },
+    placements: SeatPlacement[],
+    partySize: number,
+    exceptBookingIds: string[] = [],
+  ) {
+    if (!placements.some((placement) => placement.seat && placement.gender)) return;
+    if (!(await this.appSettings.flag('soloWomanNeighborRule'))) return;
+    assertNoSoloWomanConflict(tripSeatLayout(trip), await seatOccupants(db, trip.id, exceptBookingIds), placements, partySize);
+  }
+
+  /** The seat map's marks from the neighbour rule (see neighbourLimits), or none while the rule is off. */
+  async seatNeighbourLimits(db: Pick<Prisma.TransactionClient, 'trip' | 'booking'>, trip: { id: string; seatLayout?: unknown }, exceptBookingIds: string[] = []) {
+    if (!(await this.appSettings.flag('soloWomanNeighborRule'))) return {};
+    return neighbourLimits(tripSeatLayout(trip), await seatOccupants(db, trip.id, exceptBookingIds));
   }
 
   /** Fixed packages are sold to customers (app and website) only while the settings' appShowFixedPackages is on. */
@@ -341,7 +366,8 @@ export class BookingsService {
     // Under way, the seats show while a point ahead of the bus can still be booked; a package's trips only before it sets off.
     const afterDeparture = await this.appSettings.flag('appBookingAfterDeparture');
     if (!trip || (trip.liveStatus !== 'NOT_STARTED' && (trip.packageId || !appStillSells(trip, now.getTime(), afterDeparture)))) throw new NotFoundException('الرحلة غير موجودة');
-    const { range: singles, soloPolicy } = await this.appSettings.seatRules(trip.busId);
+    const { range: singles, soloPolicy } = await this.appSettings.seatRules(trip.busId, trip);
+    const limits = await this.seatNeighbourLimits(this.prisma, trip);
     // Singles take family seats once their section is full and the bus is booked to this percent; the app checks the section.
     const overflow = singlesOverflow(trip.seats, singles, trip.totalSeats, await this.appSettings.singlesOverflowPercent(trip), [], now);
 
@@ -351,7 +377,8 @@ export class BookingsService {
         let status = 'available';
         if (seat.isBooked) status = 'booked';
         else if (heldActive) status = seat.heldByUserId === userId ? 'mine' : 'held';
-        return { seatNumber: seat.seatNumber, status };
+        // WOMEN_ONLY: beside a woman travelling alone; NOT_SOLO_WOMAN: beside a man (the neighbour rule). Only on free seats.
+        return { seatNumber: seat.seatNumber, status, ...(limits[seat.seatNumber] && { neighbourLimits: limits[seat.seatNumber] }) };
       })
       .sort((a, b) => Number(a.seatNumber) - Number(b.seatNumber));
 
@@ -1055,6 +1082,7 @@ export class BookingsService {
 
           for (const [legIndex, leg] of quote.pricedLegs.entries()) {
             await this.assertSeatRules(leg.trip, leg.seats, category, genders);
+            await this.assertSoloWomanRule(tx, leg.trip, leg.seats.map((seat, index) => ({ seat, gender: genders[index] ?? null })), genders.length);
 
             // Named before taking them, so the app can mark the ones someone else has on this trip's seat map.
             const refused = await seatsNotFree(tx, leg.trip.id, leg.seats, holdAvailableTo(userId, now));

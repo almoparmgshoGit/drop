@@ -411,6 +411,7 @@ export const SETTING_LABELS: Record<string, string> = {
   waitlistOfferMinutes: 'مهلة المقاعد المعروضة من قائمة الانتظار',
   waitlistEnabled: 'قائمة الانتظار في التطبيق',
   appBookingAfterDeparture: 'الحجز من التطبيق بعد انطلاق الرحلة',
+  soloWomanNeighborRule: 'المرأة المسافرة وحدها بجانب امرأة أو مقعد فارغ',
   appShowFixedPackages: 'إظهار الباقات الثابتة للعملاء في التطبيق والموقع',
   panelBookingAfterDeparture: 'الحجز من اللوحة بعد انطلاق الرحلة',
   panelBookingBeforeOpening: 'الحجز من اللوحة قبل موعد فتح الحجز',

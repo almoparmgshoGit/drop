@@ -1,8 +1,9 @@
 import { Controller, ForbiddenException, Get, Header, Post, Put, Delete, Param, Query, Body, Req, StreamableFile, UploadedFiles, UseInterceptors } from '@nestjs/common';
 import { FilesInterceptor } from '@nestjs/platform-express';
 import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
-import { ArrayMaxSize, IsArray, IsBoolean, IsIn, IsInt, IsOptional, IsString, Max, MaxLength, Min } from 'class-validator';
-import { Type } from 'class-transformer';
+import { ArrayMaxSize, IsArray, IsBoolean, IsIn, IsInt, IsObject, IsOptional, IsString, Max, MaxLength, Min } from 'class-validator';
+import { Transform, Type } from 'class-transformer';
+import { TripMergeService } from './trip-merge.service';
 import { MAX_PUBLIC_IMAGE_BYTES, MAX_PUBLIC_IMAGES_PER_UPLOAD, TripsService, UploadedImage } from './trips.service';
 import { AdminOccupancyQuery, AdminTripsQuery, CreateTripDto, DuplicateTripDto, OpenReverseTripDto, ReverseTripsQuery, RouteTemplateDto, SeriesMonthDto, StopSeriesDto, UpdateTripDto } from './trips.dto';
 import { Public, RequirePermission } from '../../common/decorators/auth.decorators';
@@ -68,12 +69,55 @@ class CancelTripDto {
   acknowledgeReturning?: boolean;
 }
 
+const MERGE_KINDS = ['TRIP_ONLY', 'WITH_RETURN', 'KEEP_RETURN'] as const;
+
+/** دمج رحلتين: the choices of the merge page, the same for its preview and the merge. */
+class TripMergeQuery {
+  @IsString()
+  targetId: string;
+
+  @IsIn(MERGE_KINDS)
+  kind: (typeof MERGE_KINDS)[number];
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(30)
+  familyRows?: number;
+
+  @IsOptional()
+  @Transform(({ value }) => value === true || value === 'true')
+  @IsBoolean()
+  soloWomanRule?: boolean;
+}
+
+class TripMergeDto extends TripMergeQuery {
+  @IsOptional()
+  @IsIn(['TARGET', 'SOURCE'])
+  money?: 'TARGET' | 'SOURCE';
+
+  /** Traveller id → seat, as the employee arranged them on the preview's map. */
+  @IsOptional()
+  @IsObject()
+  seats?: Record<string, string>;
+
+  @IsOptional()
+  @IsObject()
+  returnSeats?: Record<string, string>;
+
+  @IsOptional()
+  @IsObject()
+  notify?: Record<string, unknown>;
+}
+
 @ApiTags('Trips')
 @Controller('trips')
 export class TripsController {
   constructor(
     private tripsService: TripsService,
     private operationsBoard: OperationsBoardService,
+    private merges: TripMergeService,
   ) {}
 
   @Public()
@@ -231,6 +275,54 @@ export class TripsController {
   @ApiOperation({ summary: 'Delete a saved route' })
   deleteRouteTemplate(@Param('templateId') templateId: string) {
     return this.tripsService.deleteRouteTemplate(templateId);
+  }
+
+  @Get('admin/:id/merge/candidates')
+  @RequirePermission('trips.merge')
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'دمج رحلتين: the trips this one may be merged into' })
+  async mergeCandidates(@Req() req, @Param('id') id: string) {
+    await this.tripsService.getAdminTripById(req.user, id);
+    return this.merges.candidates(id);
+  }
+
+  @Get('admin/:id/merge/preview')
+  @RequirePermission('trips.merge')
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'دمج رحلتين: the checks and the seat plan, without merging' })
+  async mergePreview(@Req() req, @Param('id') id: string, @Query() query: TripMergeQuery) {
+    await this.tripsService.getAdminTripById(req.user, id);
+    await this.tripsService.getAdminTripById(req.user, query.targetId);
+    return this.merges.preview(id, query);
+  }
+
+  @Post('admin/:id/merge')
+  @RequirePermission('trips.merge')
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'دمج رحلتين: moves the trip\'s passengers into another and frees its bus' })
+  async merge(@Req() req, @Param('id') id: string, @Body() dto: TripMergeDto) {
+    await this.tripsService.getAdminTripById(req.user, id);
+    await this.tripsService.getAdminTripById(req.user, dto.targetId);
+    return this.merges.merge({ userId: req.user.userId, name: req.user.name ?? null }, id, dto as never);
+  }
+
+  @Get('admin/:id/merges')
+  @RequirePermission('trips.view', 'trips.manage', 'trips.merge')
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'The merges into and out of this trip' })
+  async tripMerges(@Req() req, @Param('id') id: string) {
+    await this.tripsService.getAdminTripById(req.user, id);
+    return this.merges.forTrip(id);
+  }
+
+  @Post('admin/merges/:mergeId/undo')
+  @RequirePermission('trips.merge')
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Undo a merge: everyone back to their trip and seats, until the bus leaves' })
+  async undoMerge(@Req() req, @Param('mergeId') mergeId: string) {
+    const merge = await this.merges.details(mergeId);
+    await this.tripsService.getAdminTripById(req.user, merge.targetTripId);
+    return this.merges.undo({ userId: req.user.userId, name: req.user.name ?? null }, mergeId);
   }
 
   @Get('admin/:id')

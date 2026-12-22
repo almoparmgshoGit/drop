@@ -1,6 +1,8 @@
 import { Injectable, ServiceUnavailableException } from '@nestjs/common';
 import { PrismaService } from './prisma.service';
 import { SinglesRange } from '../utils/singles-seats.util';
+import { singlesRangeFromFamilyRows } from '../utils/seat-neighbours.util';
+import { tripSeatLayout } from '../utils/bus-layout.util';
 import { BusSeatsRow, SinglesSource, VEHICLE_TYPES_KEY, VehicleType, parseVehicleTypes, resolveBusSingles, typeOfBus } from '../utils/vehicle-types.util';
 import { Prisma, SoloTravelerPolicy } from '@prisma/client';
 
@@ -133,6 +135,8 @@ export const FLAG_SETTINGS = {
   waitlistEnabled: true,
   /** Once the bus sets off, the app keeps selling from the boarding points ahead of it. Off: the app stops at departure. */
   appBookingAfterDeparture: true,
+  /** A woman travelling alone sits only next to a woman or an empty seat, in every booking channel and in trip merges. */
+  soloWomanNeighborRule: true,
   /**
    * The company's fixed packages are offered to customers in the app and on the website. Off by default: customers see only
    * the package they build (صمم باقتك); the panel, branches and the cashier sell fixed packages either way.
@@ -192,10 +196,26 @@ export class AppSettingsService {
     return (await this.numbers(key))[key];
   }
 
-  /** The singles range and who may book alone in the family section; a trip without a bus follows the settings and keeps solos with the singles. */
-  async seatRules(busId: string | null | undefined): Promise<{ range: SinglesRange; soloPolicy: SoloTravelerPolicy }> {
+  /**
+   * The singles range and who may book alone in the family section; a trip without a bus follows the settings and keeps
+   * solos with the singles. Given the trip, its own family rows (منطقة العوائل حتى الصف) come first.
+   */
+  async seatRules(busId: string | null | undefined, trip?: FamilyRowsTrip): Promise<{ range: SinglesRange; soloPolicy: SoloTravelerPolicy }> {
     const bus = busId ? await this.prisma.bus.findUnique({ where: { id: busId }, select: { soloTravelerPolicy: true } }) : null;
-    return { range: await this.singlesRange(busId), soloPolicy: bus?.soloTravelerPolicy ?? 'SINGLES_ONLY' };
+    return { range: trip ? await this.tripSinglesRange(trip) : await this.singlesRange(busId), soloPolicy: bus?.soloTravelerPolicy ?? 'SINGLES_ONLY' };
+  }
+
+  /**
+   * A trip's singles range: behind its family rows when the trip sets them (a return with none takes its outbound's, as
+   * they share the bus), otherwise the bus's or its vehicle type's range.
+   */
+  async tripSinglesRange(trip: FamilyRowsTrip): Promise<SinglesRange> {
+    let rows = trip.familyRows ?? null;
+    if (rows == null && trip.reverseOfTripId) {
+      rows = (await this.prisma.trip.findUnique({ where: { id: trip.reverseOfTripId }, select: { familyRows: true } }))?.familyRows ?? null;
+    }
+    const fromRows = rows != null ? singlesRangeFromFamilyRows(tripSeatLayout(trip), rows) : null;
+    return fromRows ?? this.singlesRange(trip.busId);
   }
 
   /**
@@ -278,3 +298,6 @@ export class AppSettingsService {
     if (!(await this.flag('bookingsEnabled'))) throw new ServiceUnavailableException('استقبال الحجوزات متوقف مؤقتًا، حاول لاحقًا');
   }
 }
+
+/** What a trip's own singles range is worked out from (AppSettingsService.tripSinglesRange). */
+export type FamilyRowsTrip = { busId: string | null; familyRows?: number | null; seatLayout?: unknown; reverseOfTripId?: string | null };
