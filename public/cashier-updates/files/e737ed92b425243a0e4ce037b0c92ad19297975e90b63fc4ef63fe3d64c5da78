@@ -1,0 +1,45 @@
+1:"$Sreact.fragment"
+2:"/_next/static/chunks/1mng4_w3p-h0d.js"
+3:"/_next/static/chunks/1s96wcbi0w6qr.js"
+4:"/_next/static/chunks/2d2jnciottkcg.js"
+5:"/_next/static/chunks/1-22ma2lwzjvj.js"
+6:"/_next/static/chunks/2wwx459owqa_k.js"
+7:"/_next/static/chunks/0lu-m3rn0v-mo.js"
+8:"/_next/static/chunks/391f062d4os1u.js"
+9:I[308405,["$2","$3","$4","$5","$6","$7","$8"],"AppGate"]
+a:I[339756,["$2","$3","$4","$5","$6","$7","$8"],"default"]
+b:I[837457,["$2","$3","$4","$5","$6","$7","$8"],"default"]
+c:I[149338,["$2","$3","$4","$5","$6","$7","$8"],"FileViewerHost"]
+d:I[965237,["$2","$3","$4","$5","$6","$7","$8"],"UpdateHost"]
+e:I[87439,["$2","$3","$4","$5","$6","$7","$8"],"I18nHost"]
+13:I[347257,["$2","$3","$4","$5","$6","$7","$8"],"ClientPageRoot"]
+14:"/_next/static/chunks/40j1qw26t7y5i.js"
+15:"/_next/static/chunks/05e3ecnj7puid.js"
+16:"/_next/static/chunks/1rlxacbqyom_h.js"
+17:"/_next/static/chunks/0wpg4v2apqygh.js"
+18:"/_next/static/chunks/19p9ifngzpgr-.js"
+19:"/_next/static/chunks/2k6h_-kgp8pg-.js"
+1a:"/_next/static/chunks/1inq5hwtnb1kx.js"
+1b:I[872329,["$2","$3","$4","$5","$6","$7","$8","$14","$15","$16","$17","$18","$19","$1a"],"default"]
+1e:I[897367,["$2","$3","$4","$5","$6","$7","$8"],"OutletBoundary"]
+1f:"$Sreact.suspense"
+21:"ViewportBoundary"
+22:I[897367,["$2","$3","$4","$5","$6","$7","$8"],"$21"]
+24:"MetadataBoundary"
+25:I[897367,["$2","$3","$4","$5","$6","$7","$8"],"$24"]
+27:I[168027,["$2","$3","$4","$5","$6","$7","$8"],"default",1]
+:HL["/_next/static/chunks/2accu5t08_xcq.css","style"]
+:HL["/_next/static/chunks/0n8kzvw2z_6as.css","style"]
+:HL["https://fonts.googleapis.com/css2?family=Readex+Pro:wght@300;400;500;600;700&display=swap","style"]
+10:X
+12:[["children",{"s":"__PAGE__","h":512,"d":{"r":["$","$1","c",{"children":[["$","$L13",null,{"Component":"$1b","serverProvidedParams":{"searchParams":{},"params":{},"promises":["$@1c","$@1d"]}}],[["$","link","0",{"rel":"stylesheet","href":"/_next/static/chunks/0n8kzvw2z_6as.css","precedence":"next","crossOrigin":"$undefined","nonce":"$undefined"}],["$","script","script-0",{"src":"/_next/static/chunks/40j1qw26t7y5i.js","async":true,"nonce":"$undefined"}],["$","script","script-1",{"src":"/_next/static/chunks/05e3ecnj7puid.js","async":true,"nonce":"$undefined"}],["$","script","script-2",{"src":"/_next/static/chunks/1rlxacbqyom_h.js","async":true,"nonce":"$undefined"}],["$","script","script-3",{"src":"/_next/static/chunks/0wpg4v2apqygh.js","async":true,"nonce":"$undefined"}],["$","script","script-4",{"src":"/_next/static/chunks/19p9ifngzpgr-.js","async":true,"nonce":"$undefined"}],["$","script","script-5",{"src":"/_next/static/chunks/2k6h_-kgp8pg-.js","async":true,"nonce":"$undefined"}],["$","script","script-6",{"src":"/_next/static/chunks/1inq5hwtnb1kx.js","async":true,"nonce":"$undefined"}]],["$","$L1e",null,{"children":["$","$1f",null,{"name":"Next.MetadataOutlet","children":"$@20"}]}]]}],"p":false,"v":null}}]]
+11:[["children",{"s":"edit","h":512,"d":{"r":["$","$1","c",{"children":[null,["$","$La",null,{"parallelRouterKey":"children","error":"$undefined","errorStyles":"$undefined","errorScripts":"$undefined","template":["$","$Lb",null,{}],"templateStyles":"$undefined","templateScripts":"$undefined","notFound":"$undefined","forbidden":"$undefined","unauthorized":"$undefined"}]]}],"p":false,"v":"$10"},"c":"$Q12"}]]
+f:[["children",{"s":"trips","h":512,"d":{"r":["$","$1","c",{"children":[null,["$","$La",null,{"parallelRouterKey":"children","error":"$undefined","errorStyles":"$undefined","errorScripts":"$undefined","template":["$","$Lb",null,{}],"templateStyles":"$undefined","templateScripts":"$undefined","notFound":"$undefined","forbidden":"$undefined","unauthorized":"$undefined"}]]}],"p":false,"v":"$10"},"c":"$Q11"}]]
+0:{"P":null,"c":["","trips","edit",""],"q":"","i":false,"t":{"t":{"s":"","h":528,"d":{"r":["$","$1","c",{"children":[[["$","link","0",{"rel":"stylesheet","href":"/_next/static/chunks/2accu5t08_xcq.css","precedence":"next","crossOrigin":"$undefined","nonce":"$undefined"}],["$","script","script-0",{"src":"/_next/static/chunks/1mng4_w3p-h0d.js","async":true,"nonce":"$undefined"}],["$","script","script-1",{"src":"/_next/static/chunks/1s96wcbi0w6qr.js","async":true,"nonce":"$undefined"}],["$","script","script-2",{"src":"/_next/static/chunks/2d2jnciottkcg.js","async":true,"nonce":"$undefined"}],["$","script","script-3",{"src":"/_next/static/chunks/1-22ma2lwzjvj.js","async":true,"nonce":"$undefined"}],["$","script","script-4",{"src":"/_next/static/chunks/2wwx459owqa_k.js","async":true,"nonce":"$undefined"}],["$","script","script-5",{"src":"/_next/static/chunks/0lu-m3rn0v-mo.js","async":true,"nonce":"$undefined"}],["$","script","script-6",{"src":"/_next/static/chunks/391f062d4os1u.js","async":true,"nonce":"$undefined"}]],["$","html",null,{"lang":"ar","dir":"rtl","className":"h-full antialiased","children":[["$","head",null,{"children":[["$","link",null,{"rel":"preconnect","href":"https://fonts.googleapis.com"}],["$","link",null,{"rel":"preconnect","href":"https://fonts.gstatic.com","crossOrigin":"anonymous"}],["$","link",null,{"href":"https://fonts.googleapis.com/css2?family=Readex+Pro:wght@300;400;500;600;700&display=swap","rel":"stylesheet"}]]}],["$","body",null,{"className":"flex min-h-full flex-col bg-page font-plex text-layl","children":[["$","$L9",null,{"children":["$","$La",null,{"parallelRouterKey":"children","error":"$undefined","errorStyles":"$undefined","errorScripts":"$undefined","template":["$","$Lb",null,{}],"templateStyles":"$undefined","templateScripts":"$undefined","notFound":[[["$","title",null,{"children":"404: This page could not be found."}],["$","div",null,{"style":{"fontFamily":"system-ui,\"Segoe UI\",Roboto,Helvetica,Arial,sans-serif,\"Apple Color Emoji\",\"Segoe UI Emoji\"","height":"100vh","textAlign":"center","display":"flex","flexDirection":"column","alignItems":"center","justifyContent":"center"},"children":["$","div",null,{"children":[["$","style",null,{"dangerouslySetInnerHTML":{"__html":"body{color:#000;background:#fff;margin:0}.next-error-h1{border-right:1px solid rgba(0,0,0,.3)}@media (prefers-color-scheme:dark){body{color:#fff;background:#000}.next-error-h1{border-right:1px solid rgba(255,255,255,.3)}}"}}],["$","h1",null,{"className":"next-error-h1","style":{"display":"inline-block","margin":"0 20px 0 0","padding":"0 23px 0 0","fontSize":24,"fontWeight":500,"verticalAlign":"top","lineHeight":"49px"},"children":404}],["$","div",null,{"style":{"display":"inline-block"},"children":["$","h2",null,{"style":{"fontSize":14,"fontWeight":400,"lineHeight":"49px","margin":0},"children":"This page could not be found."}]}]]}]}]],[]],"forbidden":"$undefined","unauthorized":"$undefined"}]}],["$","$Lc",null,{}],["$","$Ld",null,{}],["$","$Le",null,{}]]}]]}]]}],"p":false,"v":null},"c":"$Qf"},"h":{"r":["$","$1","h",{"children":[null,["$","$L22",null,{"children":"$L23"}],["$","$L25",null,{"children":[["$","div",null,{"hidden":true,"children":["$","$1f",null,{"name":"Next.Metadata","children":"$L26"}]}],null]}],null]}],"p":false,"v":null}},"m":"$undefined","G":["$27",[["$","link","0",{"rel":"stylesheet","href":"/_next/static/chunks/2accu5t08_xcq.css","precedence":"next","crossOrigin":"$undefined","nonce":"$undefined"}]]],"S":true,"r":"$undefined","s":"$undefined","a":"$undefined","l":"$undefined","p":"$undefined","d":"$undefined","b":"5kIVax_jXRnNWfqwLRo_x"}
+10:C
+1c:{}
+1d:"$12:0:1:d:r:props:children:0:props:serverProvidedParams:params"
+23:[["$","meta","0",{"charSet":"utf-8"}],["$","meta","1",{"name":"viewport","content":"width=device-width, initial-scale=1"}]]
+28:I[27201,["$2","$3","$4","$5","$6","$7","$8"],"IconMark"]
+20:null
+26:[["$","title","0",{"children":"كاشير دروب الهجرة"}],["$","meta","1",{"name":"description","content":"نظام كاشير الحجوزات لدروب الهجرة"}],["$","link","2",{"rel":"icon","href":"/icon.png"}],["$","$L28","3",{}]]
