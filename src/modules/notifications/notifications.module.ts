@@ -50,7 +50,7 @@ class ListNotificationsQuery extends NotificationAppQuery {
   @IsOptional() @IsDateString() before?: string;
 }
 
-class UpdateTemplateDto {
+export class UpdateTemplateDto {
   @trimmed() @IsString() @Length(1, 120, { message: 'العنوان مطلوب ولا يتجاوز 120 حرفًا' }) title: string;
   @trimmed() @IsString() @Length(1, 1000, { message: 'النص مطلوب ولا يتجاوز 1000 حرف' }) body: string;
   @IsBoolean() isActive: boolean;
@@ -102,7 +102,7 @@ const catalogTranslations = (event: NotificationEvent): Partial<Record<'en' | 'u
   (NOTIFICATION_CATALOG[event] as { translations?: Partial<Record<'en' | 'ur', Wording>> }).translations ?? {};
 
 @Injectable()
-class NotificationsCenterService {
+export class NotificationsCenterService {
   constructor(
     private prisma: PrismaService,
     private realtime: RealtimeService,
@@ -231,6 +231,12 @@ class NotificationsCenterService {
       defaultTranslations,
       variables: describeVariables(event),
     };
+  }
+
+  /** One action's template as the notifications page shows it, for pages that edit a single one (the trip merge). */
+  async templateOf(event: string) {
+    this.assertEvent(event);
+    return this.describe(event, await this.prisma.notificationTemplate.findUnique({ where: { event } }));
   }
 
   async listTemplates() {
@@ -469,5 +475,6 @@ class NotificationsController {
 @Module({
   controllers: [NotificationsController],
   providers: [NotificationsCenterService],
+  exports: [NotificationsCenterService],
 })
 export class NotificationsModule {}

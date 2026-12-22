@@ -4,6 +4,7 @@ import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
 import { ArrayMaxSize, IsArray, IsBoolean, IsIn, IsInt, IsObject, IsOptional, IsString, Max, MaxLength, Min } from 'class-validator';
 import { Transform, Type } from 'class-transformer';
 import { TripMergeService } from './trip-merge.service';
+import { UpdateTemplateDto } from '../notifications/notifications.module';
 import { MAX_PUBLIC_IMAGE_BYTES, MAX_PUBLIC_IMAGES_PER_UPLOAD, TripsService, UploadedImage } from './trips.service';
 import { AdminOccupancyQuery, AdminTripsQuery, CreateTripDto, DuplicateTripDto, OpenReverseTripDto, ReverseTripsQuery, RouteTemplateDto, SeriesMonthDto, StopSeriesDto, UpdateTripDto } from './trips.dto';
 import { Public, RequirePermission } from '../../common/decorators/auth.decorators';
@@ -277,6 +278,22 @@ export class TripsController {
     return this.tripsService.deleteRouteTemplate(templateId);
   }
 
+  @Get('admin/merge/message')
+  @RequirePermission('trips.merge')
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'دمج رحلتين: the customers\' message (AR/EN/UR) with its variables and WhatsApp state' })
+  mergeMessage() {
+    return this.merges.message();
+  }
+
+  @Put('admin/merge/message')
+  @RequirePermission('trips.merge')
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'دمج رحلتين: change the customers\' message from the merge page' })
+  saveMergeMessage(@Body() dto: UpdateTemplateDto) {
+    return this.merges.saveMessage(dto);
+  }
+
   @Get('admin/:id/merge/candidates')
   @RequirePermission('trips.merge')
   @ApiBearerAuth()
@@ -294,6 +311,16 @@ export class TripsController {
     await this.tripsService.getAdminTripById(req.user, id);
     await this.tripsService.getAdminTripById(req.user, query.targetId);
     return this.merges.preview(id, query);
+  }
+
+  @Post('admin/:id/merge/preview')
+  @RequirePermission('trips.merge')
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'دمج رحلتين: the preview again with the seats the employee moved on the map' })
+  async mergePreviewWithSeats(@Req() req, @Param('id') id: string, @Body() dto: TripMergeDto) {
+    await this.tripsService.getAdminTripById(req.user, id);
+    await this.tripsService.getAdminTripById(req.user, dto.targetId);
+    return this.merges.preview(id, dto as never);
   }
 
   @Post('admin/:id/merge')

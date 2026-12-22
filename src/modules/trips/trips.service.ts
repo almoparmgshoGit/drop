@@ -135,6 +135,9 @@ const ADMIN_TRIP_INCLUDE = {
   drivers: { include: { user: STAFF_USER_SELECT } },
   supervisors: { include: { user: STAFF_USER_SELECT } },
   _count: { select: { bookings: true } },
+  // دمج رحلتين: the trip it was merged into (its row reads «مدموجة في …») and the merge an undo reverses.
+  mergedInto: { select: { id: true, tripCode: true } },
+  mergesOut: { where: { status: 'DONE' }, orderBy: { createdAt: 'desc' }, take: 1, select: { id: true, parentId: true } },
   // A trip on several buses: the first bus's trip lists the others, and each of them names the first.
   convoyLead: { select: { id: true, tripCode: true } },
   convoyFollowers: {

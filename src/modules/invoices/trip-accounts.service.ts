@@ -57,6 +57,8 @@ const ACCOUNT_SELECT = {
       externalRefunded: true,
       cashMovements: { where: { type: 'BOOKING_REFUND' as const }, select: { amount: true } },
       _count: { select: { passengers: { where: { cancelled: false } } } },
+      /** دمج رحلتين: a merge that kept the money on the merged trip counts this booking there, not on the bus it now rides. */
+      merge: { select: { money: true, sourceTripId: true, status: true } },
     },
   },
   hotelBookings: {
@@ -96,6 +98,37 @@ const ACCOUNT_SELECT = {
 } satisfies Prisma.TripSelect;
 
 type AccountTrip = Prisma.TripGetPayload<{ select: typeof ACCOUNT_SELECT }>;
+
+/**
+ * دمج رحلتين with «المال يبقى على الرحلة الأصلية»: the moved bookings ride the target bus but their money stays on the trip they
+ * were merged from. Every trip loaded here (and its legs) gets its bookings put right: such bookings leave the bus's trip and
+ * come back to their merged trip's account.
+ */
+async function withMergeMoney<T extends object>(db: Pick<Prisma.TransactionClient, 'booking'>, roots: T[]): Promise<T[]> {
+  const trips: { id: string; bookings: AccountTrip['bookings'] }[] = [];
+  const seen = new Set<object>();
+  const visit = (node: unknown) => {
+    if (!node || typeof node !== 'object' || seen.has(node)) return;
+    seen.add(node);
+    const row = node as Record<string, unknown>;
+    if (typeof row.id === 'string' && Array.isArray(row.bookings)) trips.push(row as unknown as { id: string; bookings: AccountTrip['bookings'] });
+    for (const key of ['reverseTrip', 'reverseOf']) visit(row[key]);
+  };
+  roots.forEach(visit);
+  if (!trips.length) return roots;
+  const kept = (booking: AccountTrip['bookings'][number]) => booking.merge?.status === 'DONE' && booking.merge.money === 'SOURCE';
+  const ids = [...new Set(trips.map((trip) => trip.id))];
+  const back = await db.booking.findMany({
+    where: { merge: { money: 'SOURCE', status: 'DONE', sourceTripId: { in: ids } } },
+    select: ACCOUNT_SELECT.bookings.select,
+  });
+  for (const trip of trips) {
+    const own = trip.bookings.filter((booking) => !kept(booking) || booking.merge?.sourceTripId === trip.id);
+    const have = new Set(own.map((booking) => booking.id));
+    trip.bookings = [...own, ...back.filter((booking) => booking.merge?.sourceTripId === trip.id && !have.has(booking.id))];
+  }
+  return roots;
+}
 
 /** One employee's takings on a trip at one branch, in riyals, by method; otherBranch is the part for another branch's bookings. */
 type Collector = {
@@ -380,6 +413,9 @@ const CLOSING_WHERE: Record<ClosingState, Prisma.TripWhereInput> = {
   OPEN: { financeClosedAt: null, OR: [{ NOT: ENDED_LEG }, { reverseTrip: { NOT: ENDED_LEG } }] },
 };
 
+/** A trip merged into another that kept its bookings' money (دمج رحلتين): its account still carries them. */
+const MERGED_WITH_MONEY: Prisma.TripWhereInput = { tripStatus: 'CANCELLED', mergesOut: { some: { status: 'DONE', money: 'SOURCE' } } };
+
 /** A cancelled trip only belongs on the accounts page if money was spent or kept on it, or its way back still runs. */
 const ON_ACCOUNTS_PAGE: Prisma.TripWhereInput = {
   OR: [
@@ -388,6 +424,8 @@ const ON_ACCOUNTS_PAGE: Prisma.TripWhereInput = {
     { tripStatus: 'CANCELLED', custodies: { some: { status: 'SETTLED' } } },
     { tripStatus: 'CANCELLED', generalExpenses: { some: { voidedAt: null, status: 'APPROVED' } } },
     { tripStatus: 'CANCELLED', reverseTrip: { tripStatus: { in: ['PUBLISHED', 'COMPLETED'] } } },
+    MERGED_WITH_MONEY,
+    { tripStatus: 'CANCELLED', reverseTrip: MERGED_WITH_MONEY },
   ],
 };
 
@@ -489,6 +527,7 @@ export class TripAccountsService {
 
     // "By trip" fetches the latest trips (newest first, capped), then lists them oldest → newest like every other view.
     if (view === 'trip') trips.reverse();
+    await withMergeMoney(this.prisma, trips);
     const rows = trips.map((trip) => ({ trip, legs: legsOf(trip), figures: journeyFigures(legsOf(trip)) }));
     const revenue = rows.reduce((sum, row) => sum + row.figures.revenue, 0);
     const expenses = rows.reduce((sum, row) => sum + row.figures.expenses, 0);
@@ -549,11 +588,12 @@ export class TripAccountsService {
     const trips = await this.prisma.trip.findMany({
       where: {
         reverseOfTripId: null,
-        OR: [{ tripStatus: { in: ['PUBLISHED', 'COMPLETED'] } }, { reverseTrip: { tripStatus: { in: ['PUBLISHED', 'COMPLETED'] } } }],
+        OR: [{ tripStatus: { in: ['PUBLISHED', 'COMPLETED'] } }, { reverseTrip: { tripStatus: { in: ['PUBLISHED', 'COMPLETED'] } } }, MERGED_WITH_MONEY],
         AND: [...(cities ? [cityTripWhere(cities)] : []), ...(owners ? [{ ownerCityId: { in: owners } }] : [])],
       },
       select: JOURNEY_SELECT,
     });
+    await withMergeMoney(this.prisma, trips);
     const profitOf = (figures: Figures) => {
       const paid = figures.collected + figures.otherIncome;
       // remaining: what its bookings still owe (المتبقي للتحصيل), for the trips list's optional column.
@@ -701,6 +741,7 @@ export class TripAccountsService {
       },
     });
     if (!trip) throw new NotFoundException('الرحلة غير موجودة');
+    await withMergeMoney(this.prisma, [trip]);
     // Either leg opens the same DR journey's account.
     const outbound = trip.reverseOf ?? { ...trip, reverseTrip: trip.reverseTrip };
     const journeyLegs = legsOf(outbound);
@@ -989,6 +1030,7 @@ export class TripAccountsService {
     // One posting at a time for a journey, so two closings can never both post the same profit.
     await tx.$queryRaw`SELECT "id" FROM "Trip" WHERE "id" = ${outboundId} FOR UPDATE`;
     const trip = await tx.trip.findUniqueOrThrow({ where: { id: outboundId }, select: JOURNEY_SELECT });
+    await withMergeMoney(tx, [trip]);
     const legs = legsOf(trip);
     const figures = journeyFigures(legs);
 

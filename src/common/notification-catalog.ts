@@ -108,12 +108,16 @@ const VARIABLES = {
   checkInDate: { label: 'تاريخ الدخول إلى الفندق', example: '2026-12-01' },
   nights: { label: 'عدد الليالي', example: '3' },
   marketerName: { label: 'اسم المسوّق وكوده', example: 'ناصر (DRB-NAS)' },
+  busPlate: { label: 'لوحة الباص', example: 'أ ب ج 1234' },
+  mergeNote: { label: 'ملاحظة الموظف عند الدمج (تختفي إن كانت فارغة)', example: 'نعتذر عن التغيير ونتمنى لكم رحلة سعيدة' },
+  mergedTripCode: { label: 'رقم الرحلة الأخرى في الدمج', example: 'D017' },
+  joinedCount: { label: 'عدد الركاب المنضمين', example: '12' },
 } as const;
 
 export type NotificationVariable = keyof typeof VARIABLES;
 
 /** Most gaps read better as a dash, but a note nobody wrote should simply not be there. */
-const OPTIONAL_VARIABLES: NotificationVariable[] = ['reviewNote', 'reportStatus', 'updateNote', 'decisionNote', 'assignNote'];
+const OPTIONAL_VARIABLES: NotificationVariable[] = ['reviewNote', 'reportStatus', 'updateNote', 'decisionNote', 'assignNote', 'mergeNote'];
 export type NotificationAudience = 'PASSENGER' | 'STAFF';
 export const MESSAGE_LANGUAGES = ['ar', 'en', 'ur'] as const;
 export type MessageLanguage = (typeof MESSAGE_LANGUAGES)[number];
@@ -461,6 +465,32 @@ export const NOTIFICATION_CATALOG = {
       ur: { title: 'آپ کا سفر منسوخ ہو گیا', body: 'معذرت، {{departureDate}} کو {{origin}} ← {{destination}} کا سفر منسوخ کر دیا گیا ہے۔ بکنگ {{bookingReference}} کی آپ کے والٹ میں واپس کی گئی رقم: {{refundAmount}}۔' },
     },
   },
+  TRIP_MERGED: {
+    audience: 'PASSENGER',
+    group: 'الرحلات',
+    label: 'دمج الرحلة في رحلة أخرى',
+    trigger: 'عند دمج رحلة العميل في رحلة أخرى (يُخصَّص من صفحة الدمج)',
+    title: 'تغيّرت تفاصيل رحلتك',
+    body: 'حجزك {{bookingReference}} نُقل إلى رحلة {{origin}} ← {{destination}} يوم {{departureDate}} الساعة {{departureTime}}. المقاعد: {{seats}}، الباص: {{busPlate}}، نقطة التجمع: {{boardingPoint}} الساعة {{boardingTime}}. افتح تذكرتك الجديدة. {{mergeNote}}',
+    variables: [...BOOKING, 'busPlate', 'supervisorName', 'supervisorPhone', 'mergeNote'],
+    translations: {
+      en: { title: 'Your trip details have changed', body: 'Your booking {{bookingReference}} has moved to the trip {{origin}} → {{destination}} on {{departureDate}} at {{departureTime}}. Seats: {{seats}}, bus: {{busPlate}}, meeting point: {{boardingPoint}} at {{boardingTime}}. Please open your new ticket. {{mergeNote}}' },
+      ur: { title: 'آپ کے سفر کی تفصیلات تبدیل ہو گئیں', body: 'آپ کی بکنگ {{bookingReference}} کو {{departureDate}} کو {{departureTime}} بجے {{origin}} ← {{destination}} کے سفر میں منتقل کر دیا گیا ہے۔ سیٹیں: {{seats}}، بس: {{busPlate}}، جمع ہونے کا مقام: {{boardingPoint}}، وقت {{boardingTime}}۔ اپنا نیا ٹکٹ کھولیں۔ {{mergeNote}}' },
+    },
+  },
+  TRIP_MERGE_UNDONE: {
+    audience: 'PASSENGER',
+    group: 'الرحلات',
+    label: 'التراجع عن دمج الرحلة',
+    trigger: 'عند التراجع عن دمج رحلة العميل قبل الانطلاق',
+    title: 'عادت رحلتك كما كانت',
+    body: 'أُعيد حجزك {{bookingReference}} إلى رحلته الأصلية {{origin}} ← {{destination}} يوم {{departureDate}} الساعة {{departureTime}}، المقاعد: {{seats}}. افتح تذكرتك الجديدة.',
+    variables: BOOKING,
+    translations: {
+      en: { title: 'Your trip is back as it was', body: 'Your booking {{bookingReference}} is back on its original trip {{origin}} → {{destination}} on {{departureDate}} at {{departureTime}}, seats: {{seats}}. Please open your new ticket.' },
+      ur: { title: 'آپ کا سفر پہلے جیسا ہو گیا', body: 'آپ کی بکنگ {{bookingReference}} اپنے اصل سفر {{origin}} ← {{destination}} پر واپس آ گئی ہے، {{departureDate}} کو {{departureTime}} بجے، سیٹیں: {{seats}}۔ اپنا نیا ٹکٹ کھولیں۔' },
+    },
+  },
   RETURN_RIDE_CANCELLED: {
     audience: 'PASSENGER',
     group: 'الرحلات',
@@ -707,6 +737,32 @@ export const NOTIFICATION_CATALOG = {
     translations: {
       en: { title: 'Your assigned trip has been cancelled', body: 'Trip {{tripCode}} from {{origin}} to {{destination}} on {{departureDate}} has been cancelled.' },
       ur: { title: 'آپ کو سونپا گیا سفر منسوخ ہو گیا', body: '{{departureDate}} کو سفر {{tripCode}}، {{origin}} سے {{destination}}، منسوخ کر دیا گیا ہے۔' },
+    },
+  },
+  CREW_TRIP_MERGED_IN: {
+    audience: 'STAFF',
+    group: 'طاقم الرحلة',
+    label: 'انضمام ركاب رحلة أخرى',
+    trigger: 'عند دمج رحلة أخرى في رحلتك',
+    title: 'انضم ركاب جدد إلى رحلتك',
+    body: 'دُمجت رحلة {{mergedTripCode}} في رحلتك {{tripCode}} يوم {{departureDate}}: انضم {{joinedCount}} راكبًا. راجع كشف الركوب الجديد.',
+    variables: [...TRIP, 'mergedTripCode', 'joinedCount'],
+    translations: {
+      en: { title: 'New passengers joined your trip', body: 'Trip {{mergedTripCode}} was merged into your trip {{tripCode}} on {{departureDate}}: {{joinedCount}} passengers joined. Please check the new boarding list.' },
+      ur: { title: 'آپ کے سفر میں نئے مسافر شامل ہوئے', body: 'سفر {{mergedTripCode}} کو {{departureDate}} کو آپ کے سفر {{tripCode}} میں ضم کر دیا گیا: {{joinedCount}} مسافر شامل ہوئے۔ نئی سواری کی فہرست دیکھیں۔' },
+    },
+  },
+  CREW_TRIP_MERGED_AWAY: {
+    audience: 'STAFF',
+    group: 'طاقم الرحلة',
+    label: 'دمج رحلة مسندة في رحلة أخرى',
+    trigger: 'عند دمج رحلتك في رحلة أخرى، فلا تخرج بباصك',
+    title: 'دُمجت رحلتك في رحلة أخرى',
+    body: 'دُمجت رحلة {{tripCode}} يوم {{departureDate}} في رحلة {{mergedTripCode}}، ونُقل ركابها إليها. لن تخرج هذه الرحلة.',
+    variables: [...TRIP, 'mergedTripCode'],
+    translations: {
+      en: { title: 'Your trip was merged into another', body: 'Trip {{tripCode}} on {{departureDate}} was merged into trip {{mergedTripCode}} and its passengers moved there. This trip will not run.' },
+      ur: { title: 'آپ کا سفر دوسرے سفر میں ضم ہو گیا', body: '{{departureDate}} کا سفر {{tripCode}} سفر {{mergedTripCode}} میں ضم کر دیا گیا اور اس کے مسافر وہاں منتقل ہو گئے۔ یہ سفر نہیں چلے گا۔' },
     },
   },
   CREW_TRIP_OPENED: {

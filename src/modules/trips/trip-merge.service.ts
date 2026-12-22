@@ -4,6 +4,11 @@ import { BookingStatus, Prisma, TripMergeKind, TripMergeMoney, TripStatus } from
 import { PrismaService } from '../../common/services/prisma.service';
 import { AppSettingsService } from '../../common/services/app-settings.service';
 import { BookingEventsService } from '../../common/services/booking-events.service';
+import { approvedWhatsAppTemplates, NotificationsService, templateWording } from '../../common/services/notifications.service';
+import { NotificationsCenterService, UpdateTemplateDto } from '../notifications/notifications.module';
+import { NOTIFICATION_CATALOG } from '../../common/notification-catalog';
+import { WhatsAppService } from '../../common/services/whatsapp.service';
+import { NotificationValues } from '../../common/notification-catalog';
 import { tripSeatLayout } from '../../common/utils/bus-layout.util';
 import { nextBookingNumber } from '../../common/utils/booking-number.util';
 import { lockTripsWithLinked, releaseLinkedSeats, returningBookingIds, ridesBack, takeLinkedSeats, takeTripCapacity, hasOtherLeg } from '../../common/utils/linked-seats.util';
@@ -43,7 +48,8 @@ const TRIP_SELECT = {
   convoyFollowers: { where: { tripStatus: { in: ['DRAFT', 'PUBLISHED'] as TripStatus[] } }, select: { id: true } },
   bus: { select: { plateNumber: true } },
   drivers: { orderBy: { isPrimary: 'desc' as const }, select: { user: { select: { name: true } } } },
-  supervisors: { orderBy: { isPrimary: 'desc' as const }, select: { user: { select: { name: true } } } },
+  supervisors: { orderBy: { isPrimary: 'desc' as const }, select: { user: { select: { name: true, phone: true } } } },
+  busRentalPrice: true,
   boardingPoints: { select: { id: true, name: true, time: true } },
 } satisfies Prisma.TripSelect;
 type MergeTrip = Prisma.TripGetPayload<{ select: typeof TRIP_SELECT }>;
@@ -89,14 +95,19 @@ export type MergeRequest = {
   seats?: Record<string, string>;
   /** The returns' seats (WITH_RETURN), the same way. */
   returnSeats?: Record<string, string>;
-  notify?: Prisma.InputJsonValue;
+  /** Who hears of it: the customers in the app and on WhatsApp (each as the template allows), with the employee's note. */
+  notify?: MergeNotify;
 };
+
+export type MergeNotify = { inApp?: boolean; whatsapp?: boolean; crew?: boolean; note?: string | null };
 
 type Actor = { userId: string; name?: string | null };
 
 type Snapshot = {
   moved: { bookingId: string; fromTripId: string; toTripId: string; boardingPoint: { id: string | null; name: string | null; time: string | null }; passengers: { id: string; from: string | null; to: string }[]; linkedTaken: boolean }[];
   legRows: { bookingId: string; forBookingId: string; tripId: string; claimed: boolean; seats: string[]; groupSet: boolean; legSet: boolean }[];
+  /** The merged trip's bus rent before the merge: it has no bus of its own any more, so no rent while merged. */
+  rent?: { busRentalPrice: string | null };
 };
 
 const notDeparted = (trip: { tripStatus: TripStatus; liveStatus: string; executedAt: Date | null; departureTime: Date }, now = new Date()) =>
@@ -117,7 +128,41 @@ export class TripMergeService {
     private appSettings: AppSettingsService,
     private events: BookingEventsService,
     private config: ConfigService,
+    private notifications: NotificationsService,
+    private center: NotificationsCenterService,
+    private whatsapp: WhatsAppService,
   ) {}
+
+  // ------------------------------------------------------------------ the customers' message
+
+  /**
+   * The merge message as the merge page edits it: wording per language and its variables, plus where WhatsApp stands. With
+   * Meta, a language goes out on WhatsApp only once its template is approved as it reads now (an edit waits for approval);
+   * with UltraMsg the text goes as it is.
+   */
+  async message() {
+    const template = await this.center.templateOf('TRIP_MERGED');
+    const custom = await this.prisma.notificationTemplate.findUnique({ where: { event: 'TRIP_MERGED' } });
+    const wording = templateWording(NOTIFICATION_CATALOG.TRIP_MERGED, custom, 'TRIP_MERGED');
+    const [provider, configured, freeText, approved, submitted] = await Promise.all([
+      this.whatsapp.provider(),
+      this.whatsapp.isConfigured(),
+      this.whatsapp.isFreeText(),
+      approvedWhatsAppTemplates(this.prisma, 'TRIP_MERGED', (language) => wording(language).body),
+      this.prisma.whatsAppTemplate.findMany({ where: { event: 'TRIP_MERGED' }, orderBy: { submittedAt: 'desc' }, select: { language: true, status: true, rejectedReason: true } }),
+    ]);
+    const languages = (['ar', 'en', 'ur'] as const).map((language) => {
+      const last = submitted.find((row) => row.language === language);
+      const status = freeText ? 'FREE_TEXT' : approved.has(language) ? 'APPROVED' : last ? (last.status === 'APPROVED' ? 'OUTDATED' : last.status) : 'NOT_SUBMITTED';
+      return { language, status, rejectedReason: last?.rejectedReason ?? null };
+    });
+    return { ...template, whatsapp: { provider, configured, freeText, enabled: template.whatsappEnabled, languages } };
+  }
+
+  async saveMessage(dto: UpdateTemplateDto) {
+    await this.center.updateTemplate('TRIP_MERGED', dto);
+    return this.message();
+  }
 
   // ------------------------------------------------------------------ reading
 
@@ -392,7 +437,7 @@ export class TripMergeService {
           sourceStatus: plan.source.tripStatus,
           snapshot: {},
           passengers: plan.count,
-          notify: request.notify ?? Prisma.DbNull,
+          notify: request.notify ? (request.notify as Prisma.InputJsonValue) : Prisma.DbNull,
           createdById: actor.userId,
           createdByName: actor.name ?? null,
         },
@@ -427,7 +472,10 @@ export class TripMergeService {
         if (!unit.rider && !keepReturn) continue;
         const onTripId = unit.rider ? plan.target.id : plan.returnSource!.id;
         const seats = unit.booking.passengers.map((p) => (unit.rider ? plan.main.seats.get(p.id)! : p.seatNumber));
-        const line = await this.createReturnLine(tx, actor, unit.booking, onTripId, seats, references[referenceIndex++], recordFor(onTripId), secret);
+        const reference = references[referenceIndex++];
+        // Bookings changed between the two plans: the numbers taken before the transaction no longer cover them.
+        if (!reference) throw new ConflictException('تغيّرت حجوزات الرحلة أثناء الدمج، أعد المعاينة');
+        const line = await this.createReturnLine(tx, actor, unit.booking, onTripId, seats, reference, recordFor(onTripId), secret);
         // A rider moved to the target takes its seats there; KEEP_RETURN riders' seats on their own return are theirs already.
         if (unit.rider) await this.claimSeats(tx, plan.target, seats.filter((seat): seat is string => !!seat), now);
         snapshots.get(record.id)!.legRows.push({ bookingId: line.id, forBookingId: unit.booking.id, tripId: onTripId, claimed: unit.rider, seats: seats.filter((seat): seat is string => !!seat), groupSet: line.groupSet, legSet: line.legSet });
@@ -476,8 +524,42 @@ export class TripMergeService {
       }
 
       // 3. The merged trips: marked, and so their bus, crew and sales are free; the bookings were moved, not cancelled.
-      await tx.trip.update({ where: { id: plan.source.id }, data: { tripStatus: 'CANCELLED', mergedIntoId: plan.target.id } });
-      if (child) await tx.trip.update({ where: { id: plan.returnSource!.id }, data: { tripStatus: 'CANCELLED', mergedIntoId: plan.returnTarget!.id } });
+      // No bus goes out for them, so no rent either (it comes back with an undo).
+      snapshots.get(record.id)!.rent = { busRentalPrice: plan.source.busRentalPrice?.toString() ?? null };
+      await tx.trip.update({ where: { id: plan.source.id }, data: { tripStatus: 'CANCELLED', mergedIntoId: plan.target.id, busRentalPrice: null } });
+      if (child) {
+        snapshots.get(child.id)!.rent = { busRentalPrice: plan.returnSource!.busRentalPrice?.toString() ?? null };
+        await tx.trip.update({ where: { id: plan.returnSource!.id }, data: { tripStatus: 'CANCELLED', mergedIntoId: plan.returnTarget!.id, busRentalPrice: null } });
+      }
+
+      // 4. Who hears of it: the moved customers with their new trip, seats and ticket; the crews of both buses.
+      const notify = request.notify ?? {};
+      if (notify.inApp !== false || notify.whatsapp !== false) {
+        const extras = new Map<string, NotificationValues>();
+        const busOf = (tripId: string) => (tripId === plan.target.id ? plan.target : tripId === plan.returnTarget?.id ? plan.returnTarget : null);
+        const add = (bookingId: string, tripId: string) => {
+          const bus = busOf(tripId);
+          extras.set(bookingId, {
+            busPlate: bus?.bus?.plateNumber ?? null,
+            supervisorName: bus?.supervisors[0]?.user.name ?? null,
+            supervisorPhone: bus?.supervisors[0]?.user.phone ?? null,
+            mergeNote: notify.note?.trim() || null,
+          });
+        };
+        for (const snapshot of snapshots.values()) {
+          for (const moved of snapshot.moved) add(moved.bookingId, moved.toTripId);
+          for (const line of snapshot.legRows) if (line.claimed) add(line.bookingId, line.tripId);
+        }
+        await this.notifications.toBookingOwnersEach(tx, 'TRIP_MERGED', extras, { inApp: notify.inApp !== false, whatsapp: notify.whatsapp !== false });
+      }
+      if (notify.crew !== false) {
+        const pairs = [[plan.source, plan.target], ...(child ? [[plan.returnSource!, plan.returnTarget!]] : [])] as [MergeTrip, MergeTrip][];
+        for (const [from, to] of pairs) {
+          const joined = plan.units.filter((unit) => unit.toTripId === to.id).reduce((sum, unit) => sum + unit.booking.passengers.length, 0);
+          await this.notifications.toTripCrew(tx, 'CREW_TRIP_MERGED_IN', to.id, { exceptUserId: actor.userId, extra: { mergedTripCode: from.tripCode, joinedCount: joined } });
+          if (from.tripStatus === 'PUBLISHED') await this.notifications.toTripCrew(tx, 'CREW_TRIP_MERGED_AWAY', from.id, { exceptUserId: actor.userId, extra: { mergedTripCode: to.tripCode } });
+        }
+      }
       for (const [id, snapshot] of snapshots) await tx.tripMerge.update({ where: { id }, data: { snapshot: snapshot as unknown as Prisma.InputJsonValue } });
       return record.id;
     }, TX);
@@ -630,7 +712,15 @@ export class TripMergeService {
           }
           await this.events.record(tx, { bookingId: booking.id, action: 'TRIP_MERGE_UNDONE', actorId: actor.userId, after: { tripId: moved.fromTripId, tripCode: source.tripCode } });
         }
-        await tx.trip.update({ where: { id: row.sourceTripId }, data: { tripStatus: row.sourceStatus, mergedIntoId: null } });
+        await tx.trip.update({
+          where: { id: row.sourceTripId },
+          data: { tripStatus: row.sourceStatus, mergedIntoId: null, ...(snapshot.rent && { busRentalPrice: snapshot.rent.busRentalPrice === null ? null : new Prisma.Decimal(snapshot.rent.busRentalPrice) }) },
+        });
+        const back = snapshot.moved.map((moved) => moved.bookingId);
+        const notify = (root.notify ?? {}) as MergeNotify;
+        if (back.length && (notify.inApp !== false || notify.whatsapp !== false)) {
+          await this.notifications.toBookingOwners(tx, 'TRIP_MERGE_UNDONE', back, {}, { inApp: notify.inApp !== false, whatsapp: notify.whatsapp !== false });
+        }
         await tx.tripMerge.update({ where: { id: row.id }, data: { status: 'UNDONE', undoneAt: now, undoneById: actor.userId, undoneByName: actor.name ?? null } });
       }
     }, TX);
