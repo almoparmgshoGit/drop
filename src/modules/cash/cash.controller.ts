@@ -17,10 +17,10 @@ export class CashController {
   ) {}
 
   @Get('branches')
-  @RequirePermission('cash.view', 'collections.view', 'branches.manage', 'employees.manage')
+  @RequirePermission('cash.view', 'collections.view', 'collections.uncollected_decide', 'branches.manage', 'employees.manage')
   @ApiOperation({ summary: 'Branches whose drawer the caller can open; all=true lists every branch for managers' })
-  listBranches(@Req() req, @Query('all') all?: string, @Query('cityId') cityId?: string) {
-    return this.cash.listBranches(req.user, all === 'true', typeof cityId === 'string' && cityId ? cityId : undefined);
+  listBranches(@Req() req, @Query('all') all?: string, @Query('cityId') cityId?: string, @Query('for') purpose?: string) {
+    return this.cash.listBranches(req.user, all === 'true', typeof cityId === 'string' && cityId ? cityId : undefined, purpose === 'collections');
   }
 
   @Post('branches')

@@ -189,12 +189,14 @@ export class CashService {
   /**
    * Drawers the caller can open; with forAdministration, the branches a branch or employee manager administers. Behaviour
    * change (2026-12-13): branches.manage / employees.manage reach their own branch only, every branch of their cities when
-   * held «مدينته» — never every branch on their own.
+   * held «مدينته» — never every branch on their own. forCollections: the branches the collection pages may filter by, which
+   * follow the collection permissions' own level, not the drawer's (cash.view).
    */
-  async listBranches(actor: CashActor, forAdministration = false, cityId?: string) {
+  async listBranches(actor: CashActor, forAdministration = false, cityId?: string, forCollections = false) {
     const administers = forAdministration && ['branches.manage', 'employees.manage'].some((p) => actor.permissions.includes(p));
     const include = { cityRef: { select: { id: true, name: true, code: true, kind: true } } } satisfies Prisma.BranchInclude;
-    if (this.cityWide(actor, administers ? ['branches.manage', 'employees.manage', 'cash.view'] : 'cash.view')) {
+    const keys = forCollections ? ['collections.view', 'collections.uncollected_decide'] : administers ? ['branches.manage', 'employees.manage', 'cash.view'] : ['cash.view'];
+    if (this.cityWide(actor, keys)) {
       // «كل الفروع» reaches every branch of the employee's own cities, unless they hold every city.
       const limit = await actorCityAccess(this.prisma, actor);
       if (cityId) assertCity(limit, cityId);
