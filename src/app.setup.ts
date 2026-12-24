@@ -3,6 +3,7 @@ import { ConfigService } from '@nestjs/config';
 import { NestExpressApplication } from '@nestjs/platform-express';
 import helmet from 'helmet';
 import { join } from 'path';
+import { cashierInstaller } from './common/utils/cashier-installer.util';
 
 /**
  * Where the cashier program fetches its updates (its screens, and now and then a new installer). Linked from nowhere and
@@ -32,7 +33,9 @@ export function configureApp(app: INestApplication) {
   app.setGlobalPrefix('api/v1');
 
   // Files named by their content never change, so they may be cached; the list of the latest version never is.
-  (app as NestExpressApplication).useStaticAssets(join(__dirname, '..', 'public', 'cashier-updates'), {
+  const cashierUpdates = join(__dirname, '..', 'public', 'cashier-updates');
+  app.use(`/api/v1/${CASHIER_UPDATES_PATH}`, cashierInstaller(cashierUpdates));
+  (app as NestExpressApplication).useStaticAssets(cashierUpdates, {
     prefix: `/api/v1/${CASHIER_UPDATES_PATH}/`,
     index: false,
     redirect: false,
