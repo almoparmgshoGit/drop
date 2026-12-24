@@ -93,7 +93,7 @@ export const PUBLIC_TRIP_INCLUDE = {
     images: { select: { url: true } },
     services: SERVICE_SELECT,
     // A package's hotel with its photos, shown on the trip page before booking when the trip has no hotel booking of its own.
-    hotel: { select: { name: true, city: true, address: true, description: true, services: SERVICE_SELECT, images: GALLERY_SELECT } },
+    hotel: { select: { name: true, city: true, address: true, haramDistanceM: true, description: true, services: SERVICE_SELECT, images: GALLERY_SELECT } },
   }),
   services: { include: { service: true } },
   visits: { orderBy: { sortOrder: 'asc' } },
@@ -103,7 +103,7 @@ export const PUBLIC_TRIP_INCLUDE = {
     where: { status: 'CONFIRMED' },
     orderBy: { number: 'asc' },
     take: 1,
-    select: { hotel: { select: { name: true, city: true, address: true, description: true, services: SERVICE_SELECT, images: GALLERY_SELECT } } },
+    select: { hotel: { select: { name: true, city: true, address: true, haramDistanceM: true, description: true, services: SERVICE_SELECT, images: GALLERY_SELECT } } },
   },
   supervisors: { select: { isPrimary: true, user: { select: { name: true } } } },
   // When the trip comes back: the app shows the customer both days before booking (toPublicTrip's returnDepartureAt).

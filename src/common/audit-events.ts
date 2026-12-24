@@ -1,3 +1,4 @@
+import { WEBSITE_SETTING_SECTIONS } from '../modules/website/website-settings';
 import { INTEGRATION_FIELDS } from './services/integrations.service';
 
 const SECTIONS = {
@@ -338,6 +339,8 @@ export const AUDIT_EVENTS: Record<string, Event> = {
   'DELETE /services/:id': on('packages', 'حذف خدمة'),
 
   'PUT /settings': on('settings', 'تعديل إعدادات النظام'),
+  'PUT /website-settings': on('settings', 'تعديل إعدادات الموقع'),
+  'PUT /website-content': on('settings', 'تعديل محتوى الموقع'),
   'PUT /settings/vehicle-types': on('settings', 'تعديل أنواع المركبات'),
   'PUT /settings/integrations': on('settings', 'تعديل مفاتيح الخدمات الخارجية'),
   'POST /settings/integrations/routing/test': on('settings', 'اختبار ربط منصة الطرق'),
@@ -460,6 +463,10 @@ export function summarizeAuditDetails(action: string, details: unknown): string 
   if (key === 'PUT /settings' || key === 'PUT /settings/integrations') {
     const fields = key === 'PUT /settings' ? Object.keys(details) : ((details as { changed?: string[] }).changed ?? []);
     const names = fields.map((field) => SETTING_LABELS[field]).filter(Boolean);
+    return names.length ? names.join('، ') : null;
+  }
+  if (key === 'PUT /website-settings') {
+    const names = Object.keys(details).map((field) => WEBSITE_SETTING_SECTIONS[field as keyof typeof WEBSITE_SETTING_SECTIONS]).filter(Boolean);
     return names.length ? names.join('، ') : null;
   }
   const parts = Object.entries(DETAIL_LABELS).flatMap(([field, label]) => {

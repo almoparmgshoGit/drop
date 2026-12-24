@@ -151,6 +151,13 @@ export class CreateHotelDto {
   @Min(1)
   @Max(5)
   stars?: number | null;
+
+  /** Metres to the Haram (the Prophet's Mosque in Madinah); null clears it. */
+  @IsOptional()
+  @IsInt({ message: 'المسافة من الحرم بالمتر، رقم صحيح' })
+  @Min(0)
+  @Max(100000, { message: 'المسافة من الحرم 100 كم على الأكثر' })
+  haramDistanceM?: number | null;
 }
 
 export class UpdateHotelDto {
@@ -160,6 +167,13 @@ export class UpdateHotelDto {
   @Min(1)
   @Max(5)
   stars?: number | null;
+
+  /** Metres to the Haram (the Prophet's Mosque in Madinah); null clears it. */
+  @IsOptional()
+  @IsInt({ message: 'المسافة من الحرم بالمتر، رقم صحيح' })
+  @Min(0)
+  @Max(100000, { message: 'المسافة من الحرم 100 كم على الأكثر' })
+  haramDistanceM?: number | null;
 
   @IsOptional()
   @trimmed()

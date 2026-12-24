@@ -1996,6 +1996,8 @@ model Hotel {
   housingPricePeriod    HousingPricePeriod    @default(PER_STAY)
   /// The hotel's star class, 1 to 5, set by staff; null when not given.
   stars                 Int?
+  /// How far the hotel is from the Haram (the Prophet's Mosque in Madinah), in metres, shown to customers; null when not given.
+  haramDistanceM        Int?
   createdAt             DateTime              @default(now())
   bookings              HotelBooking[]
   complaints            HotelComplaint[]

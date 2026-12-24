@@ -184,7 +184,7 @@ export class UpdateContactMessageDto {
 // ─── Website content: من نحن, licences, our services, the site's fixed photos ───
 
 /** The fixed photos of the website the panel can replace (an empty value keeps the site's own photo). */
-export const WEBSITE_PHOTO_SLOTS = ['home', 'hotels', 'hotelsSide1', 'hotelsSide2', 'landmarks', 'login', 'notFound', 'about', 'services', 'fallback'] as const;
+export const WEBSITE_PHOTO_SLOTS = ['home', 'hotels', 'hotelsSide1', 'hotelsSide2', 'landmarks', 'login', 'notFound', 'about', 'services', 'fleet', 'fallback'] as const;
 const url = () => [IsOptional(), IsString(), MaxLength(500)];
 const apply = (decorators: PropertyDecorator[]): PropertyDecorator => (target, key) => decorators.forEach((d) => d(target, key));
 
@@ -192,6 +192,8 @@ export class WebsiteAboutDto {
   @IsOptional() @trimmed() @IsString() @MaxLength(120) title?: string;
   @IsOptional() @trimmed() @IsString() @MaxLength(400) intro?: string;
   @IsOptional() @trimmed() @IsString() @MaxLength(8000) body?: string;
+  @IsOptional() @trimmed() @IsString() @MaxLength(600) vision?: string;
+  @IsOptional() @trimmed() @IsString() @MaxLength(600) mission?: string;
   @apply(url()) image?: string;
 }
 
@@ -220,6 +222,7 @@ export class WebsitePhotosDto {
   @apply(url()) notFound?: string;
   @apply(url()) about?: string;
   @apply(url()) services?: string;
+  @apply(url()) fleet?: string;
   @apply(url()) fallback?: string;
 }
 

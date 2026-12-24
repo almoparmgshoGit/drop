@@ -39,6 +39,7 @@ const HOTEL_PRICE_SELECT = {
   city: true,
   address: true,
   stars: true,
+  haramDistanceM: true,
   isActive: true,
   offersSharedRoom: true,
   offersPrivateRoom: true,
@@ -52,7 +53,7 @@ const HOTEL_PRICE_SELECT = {
 type PricedHotel = Prisma.HotelGetPayload<{ select: typeof HOTEL_PRICE_SELECT }>;
 
 const STAY_INCLUDE = {
-  hotel: { select: { id: true, name: true, city: true, address: true, stars: true, images: { ...GALLERY_SELECT, take: 1 } } },
+  hotel: { select: { id: true, name: true, city: true, address: true, stars: true, haramDistanceM: true, images: { ...GALLERY_SELECT, take: 1 } } },
   rating: { select: { rating: true, comment: true } },
   branch: { select: { id: true, name: true } },
   collections: { orderBy: { createdAt: 'asc' as const }, select: { id: true, method: true, amount: true, reference: true, createdByName: true, createdAt: true } },
@@ -179,6 +180,7 @@ export class StaysService {
         city: hotel.city,
         address: hotel.address,
         stars: hotel.stars,
+        haramDistanceM: hotel.haramDistanceM,
         coverImage: hotel.images[0]?.url ?? null,
         rating: ratings.get(hotel.id) ?? NO_RATINGS,
         // Stays sell private rooms only, so a shared bed is never offered here.
@@ -223,6 +225,7 @@ export class StaysService {
       address: hotel.address,
       description: hotel.description,
       stars: hotel.stars,
+      haramDistanceM: hotel.haramDistanceM,
       images: hotel.images.map((image) => image.url),
       services: hotel.services.map((row) => row.service),
       rating: { average: count ? Math.round((sum / count) * 10) / 10 : null, count, breakdown },
@@ -414,6 +417,7 @@ export class StaysService {
         address: stay.hotel.address,
         coverImage: stay.hotel.images[0]?.url ?? null,
         stars: stay.hotel.stars,
+        haramDistanceM: stay.hotel.haramDistanceM,
       },
       checkIn: dayOf(stay.checkIn),
       checkOut: dayOf(stay.checkOut),

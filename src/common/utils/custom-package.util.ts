@@ -34,6 +34,7 @@ export const CUSTOM_PACKAGE_SELECT = {
       name: true,
       city: true,
       address: true,
+      haramDistanceM: true,
       description: true,
       isActive: true,
       offersSharedRoom: true,

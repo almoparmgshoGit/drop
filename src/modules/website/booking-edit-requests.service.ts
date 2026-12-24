@@ -17,6 +17,7 @@ const requestReach = (actor?: ScopeUser | null): Prisma.BookingEditRequestWhereI
   return scope.kind === 'ALL' ? {} : { booking: bookingWhere(scope) };
 };
 import { CreateBookingEditRequestDto, ListEditRequestsQuery, ResolveEditRequestDto } from './website.dto';
+import { WebsiteService } from './website.service';
 
 const HOUR_MS = 60 * 60 * 1000;
 /** No change is asked for less than this long before the bus leaves. */
@@ -94,6 +95,7 @@ export class BookingEditRequestsService {
     private prisma: PrismaService,
     private trips: TripsService,
     private notifications: NotificationsService,
+    private website: WebsiteService,
   ) {}
 
   private async ownBooking(userId: string, bookingId: string) {
@@ -169,6 +171,7 @@ export class BookingEditRequestsService {
 
   /** Why the booking cannot be changed from the website now, or null when it can. */
   private async refusal(booking: OwnBooking, freeEditsLeft: number) {
+    if (!(await this.website.websiteSettings()).features.editRequests) return 'طلب التعديل من الموقع متوقف حاليًا، تواصل مع خدمة العملاء.';
     if (booking.status !== 'CONFIRMED') return 'لا يمكن تعديل هذا الحجز لأنه غير مؤكد.';
     // The panel's rebook does not replace package bookings; their changes go through customer service.
     if (booking.packageId || booking.customPackageId) return 'حجوزات الباقات تُعدَّل بالتواصل مع خدمة العملاء.';

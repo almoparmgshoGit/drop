@@ -236,6 +236,7 @@ export const PERMISSION_GROUPS = [
       { key: 'website.faq', label: 'إدارة الأسئلة الشائعة في الموقع: إضافتها وتعديلها وترتيبها ونشرها' },
       { key: 'website.messages', label: 'عرض رسائل «تواصل معنا» من الموقع ومتابعتها' },
       { key: 'website.content', label: 'محتوى الموقع: «من نحن» والتراخيص و«خدماتنا» وصور الموقع الثابتة' },
+      { key: 'website.settings', label: 'إعدادات الموقع: تشغيله وإيقافه، والحجز منه، والصفحات والقائمة والرئيسية وأسفل الموقع والتواصل والشعار ومحركات البحث' },
     ],
   },
   {
@@ -435,7 +436,7 @@ const NOT_IN_CASHIER = new Set<string>([
   // Who enters the panel and their panel roles (user decision 2026-12-19)
   'panel.users',
   // Website, audit, system reset
-  'website.faq', 'website.messages', 'website.content', 'audit.view', 'system.reset',
+  'website.faq', 'website.messages', 'website.content', 'website.settings', 'audit.view', 'system.reset',
   // HR and payroll (the cashier has only the employee's own HR page, which needs no permission)
   'hr.view', 'hr.salaries', 'hr.manage', 'leaves.approve', 'leaves.manage', 'attendance.view',
   'attendance.manage', 'advances.approve', 'deductions.manage', 'payroll.prepare', 'payroll.approve', 'payroll.pay',

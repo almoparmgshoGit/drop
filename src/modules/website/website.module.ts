@@ -17,6 +17,7 @@ import {
   UpdateFaqItemDto,
   SaveWebsiteContentDto,
 } from './website.dto';
+import { SaveWebsiteSettingsDto } from './website-settings';
 import { WebsiteService } from './website.service';
 
 /** What the customer website reads without signing in. */
@@ -40,10 +41,24 @@ class WebsitePublicController {
   }
 
   @Public()
+  @Get('settings/website-config')
+  @ApiOperation({ summary: 'What the panel switched or rewrote on the website: status, pages, menu, home, contact, footer, logo, search engines' })
+  siteConfig() {
+    return this.website.websiteSettings();
+  }
+
+  @Public()
   @Get('public/branches')
   @ApiOperation({ summary: 'The active branches with their contact details and place on the map' })
   branches() {
     return this.website.publicBranches();
+  }
+
+  @Public()
+  @Get('public/website-facts')
+  @ApiOperation({ summary: 'Figures counted from the records for the website: trips this week, vehicles, travellers served, and the fleet by type' })
+  facts() {
+    return this.website.websiteFacts();
   }
 
   @Public()
@@ -127,6 +142,20 @@ class WebsiteStaffController {
   @ApiOperation({ summary: 'Save the website\'s «من نحن», licences, «خدماتنا» and fixed photos' })
   saveContent(@Body() dto: SaveWebsiteContentDto) {
     return this.website.saveWebsiteContent(dto);
+  }
+
+  @Get('website-settings')
+  @RequirePermission('website.settings')
+  @ApiOperation({ summary: 'إعدادات الموقع for the panel, with the defaults' })
+  getSettings() {
+    return this.website.staffWebsiteSettings();
+  }
+
+  @Put('website-settings')
+  @RequirePermission('website.settings')
+  @ApiOperation({ summary: 'Save the sections sent of إعدادات الموقع; the others stay as they are' })
+  saveSettings(@Body() dto: SaveWebsiteSettingsDto) {
+    return this.website.saveWebsiteSettings(dto);
   }
 
   @Get('faq-items')
