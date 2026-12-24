@@ -15,6 +15,12 @@ export const CASHIER_UPDATES_PATH = 'cx-0b31ab4b8629543f9d5db084';
 // 3002 is the customer website (durob-web). In production CORS_ORIGINS must list the website's domain too.
 const DEV_ORIGINS = ['http://localhost:3000', 'http://localhost:3002', 'http://localhost:8081'];
 
+/**
+ * The cashier's Android app (durob-cashier/mobile): its screens are inside the app and only carry this address, which is
+ * served nowhere else. Always allowed, whatever CORS_ORIGINS lists.
+ */
+const CASHIER_ANDROID_ORIGIN = 'https://cashier-app.durobalhijrah.tech';
+
 export function configureApp(app: INestApplication) {
   const config = app.get(ConfigService);
   const configuredOrigins = config.get<string>('CORS_ORIGINS');
@@ -25,7 +31,7 @@ export function configureApp(app: INestApplication) {
   app.use(helmet());
 
   app.enableCors({
-    origin: configuredOrigins ? configuredOrigins.split(',').map((origin) => origin.trim()) : DEV_ORIGINS,
+    origin: [...(configuredOrigins ? configuredOrigins.split(',').map((origin) => origin.trim()) : DEV_ORIGINS), CASHIER_ANDROID_ORIGIN],
     methods: 'GET,HEAD,PUT,PATCH,POST,DELETE,OPTIONS',
     credentials: true,
   });
