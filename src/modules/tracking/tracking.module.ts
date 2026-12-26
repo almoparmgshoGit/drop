@@ -33,6 +33,9 @@ const LATE_AFTER_MINUTES = 5;
 /** A trip leaving within this many hours with no supervisor is raised on the map, so there is time to assign one. */
 const SUPERVISOR_ALERT_HOURS = 12;
 const MAX_NOTICES = 10;
+/** Out and not arrived, whatever the timetable says. */
+const STARTED_STATUSES = ['AT_POINT', 'ON_ROAD', 'STOPPED'] as const;
+const hasStarted = (liveStatus: string) => (STARTED_STATUSES as readonly string[]).includes(liveStatus);
 /** Far more buses than the company runs at once; only a guard against an unbounded answer. */
 const MAX_LIVE_TRIPS = 300;
 const MAX_ALERTS = 20;
@@ -157,7 +160,9 @@ class TrackingService {
       },
     });
     if (!trip) throw new NotFoundException('Trip not found');
-    if (actor.role !== 'ADMIN' && !crewWindow(trip).isTripOpen) throw new ConflictException('لم تُفتح هذه الرحلة لك بعد');
+    // A trip that was started, early or late, is followed until it arrives; the opening times hold back only one that was not.
+    const started = hasStarted(trip.liveStatus);
+    if (actor.role !== 'ADMIN' && !started && !crewWindow(trip).isTripOpen) throw new ConflictException('لم تُفتح هذه الرحلة لك بعد');
     const now = Date.now();
     const limits = await this.appSettings.numbers('trackingOpensBeforeHours', 'trackingClosesAfterHours', 'arrivalRadiusMeters');
     // The crew said the trip is over (arrival also completes it), so a phone left broadcasting is told to stop tracking its owner.
@@ -165,8 +170,9 @@ class TrackingService {
     // Keeps a crew member's phone from being tracked outside the trip they are working.
     if (
       trip.tripStatus !== 'PUBLISHED' ||
-      now < trip.departureTime.getTime() - limits.trackingOpensBeforeHours * HOUR_MS ||
-      now > trip.arrivalTime.getTime() + limits.trackingClosesAfterHours * HOUR_MS
+      (!started &&
+        (now < trip.departureTime.getTime() - limits.trackingOpensBeforeHours * HOUR_MS ||
+          now > trip.arrivalTime.getTime() + limits.trackingClosesAfterHours * HOUR_MS))
     ) {
       throw new ConflictException(`بث الموقع متاح قبل الانطلاق ${withinHours(limits.trackingOpensBeforeHours)} وحتى بعد الوصول ${withinHours(limits.trackingClosesAfterHours)} فقط`);
     }
@@ -240,8 +246,8 @@ class TrackingService {
 
   /**
    * Every trip that is out now, for the operations map: the crew said it is on the road or at a point, or it is
-   * sending its position. Bounded by the same window the crew may broadcast in, so a trip nobody closed does not
-   * stay on the map for days. The map follows later positions over the staff tracking room.
+   * sending its position. Bounded by the panel's tracking window, so a trip nobody closed does not stay on the map
+   * for days; a started trip outside it stays only while its position keeps coming. The map follows later positions over the staff tracking room.
    */
   async live(actor?: { userId: string }) {
     const now = Date.now();
@@ -358,9 +364,14 @@ class TrackingService {
         ...inCity,
         tripStatus: 'PUBLISHED',
         liveStatus: { not: 'ARRIVED' },
-        departureTime: { lte: new Date(now + limits.trackingOpensBeforeHours * HOUR_MS) },
-        arrivalTime: { gte: new Date(now - limits.trackingClosesAfterHours * HOUR_MS) },
-        OR: [{ liveStatus: { in: ['AT_POINT', 'ON_ROAD'] } }, { location: { isNot: null } }],
+        OR: [
+          {
+            departureTime: { lte: new Date(now + limits.trackingOpensBeforeHours * HOUR_MS) },
+            arrivalTime: { gte: new Date(now - limits.trackingClosesAfterHours * HOUR_MS) },
+            OR: [{ liveStatus: { in: ['AT_POINT', 'ON_ROAD'] } }, { location: { isNot: null } }],
+          },
+          { liveStatus: { in: [...STARTED_STATUSES] }, location: { is: { recordedAt: { gte: new Date(now - limits.trackingClosesAfterHours * HOUR_MS) } } } },
+        ],
       },
       orderBy: { departureTime: 'asc' },
       take: MAX_LIVE_TRIPS,

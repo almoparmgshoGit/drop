@@ -208,6 +208,24 @@ describe('Supervisor app (e2e)', () => {
       expect(boarded.body.result).toBe('OUTSIDE_WINDOW');
     });
 
+    it('takes the position of a started trip whatever its times, and shows it on the live map', async () => {
+      const { trip, session } = await scenario();
+      const send = () => request(http()).post(`${API}/tracking/trips/${trip.id}/location`).set(session.auth).send({ lat: 21, lng: 39 });
+      // Open to its crew, but far from the two hours before departure.
+      await moveFar(trip.id, { crewOpensBeforeMinutes: 4 * 1440 });
+      await send().expect(409);
+      await prisma.trip.update({ where: { id: trip.id }, data: { liveStatus: 'ON_ROAD' } });
+      await send().expect(201);
+      const live = await request(http()).get(`${API}/tracking/live`).set(admin.auth).expect(200);
+      expect(live.body.trips.map((row: any) => row.id)).toContain(trip.id);
+
+      // Hours past its arrival time, still on the road.
+      await prisma.trip.update({ where: { id: trip.id }, data: { departureTime: new Date(Date.now() - 20 * 3_600_000), arrivalTime: new Date(Date.now() - 10 * 3_600_000) } });
+      await send().expect(201);
+      await prisma.trip.update({ where: { id: trip.id }, data: { liveStatus: 'ARRIVED' } });
+      await send().expect(409);
+    });
+
     it('opens according to the time set on the trip', async () => {
       const { trip, session } = await scenario();
       await moveFar(trip.id, { crewOpensBeforeMinutes: 4 * 1440 });
