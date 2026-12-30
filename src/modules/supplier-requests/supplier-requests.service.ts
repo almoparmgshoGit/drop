@@ -1,6 +1,7 @@
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma, SupplierRequest, SupplierRequestKind, SupplierRequestStatus } from '@prisma/client';
 import { AppSettingsService } from '../../common/services/app-settings.service';
+import { contactOf } from '../../common/utils/contact.util';
 import { InvoiceLedgerService } from '../../common/services/invoice-ledger.service';
 import { PrismaService } from '../../common/services/prisma.service';
 import { amountInWords } from '../../common/utils/invoice.util';
@@ -315,7 +316,8 @@ export class SupplierRequestsService {
       tripId: request.tripId,
       tripCode: request.tripCode,
       partyId: request.partyId,
-      party: request.party as Party,
+      // Letters written before phones were kept out of «عناية» print right too.
+      party: { ...(request.party as Party), ...contactOf((request.party as Party).attn, (request.party as Party).mobile) },
       contactName: request.contactName,
       lines,
       terms: request.terms,
@@ -497,7 +499,7 @@ export class SupplierRequestsService {
       const vat = Math.round((subtotal * vatRate) / 100);
       money = { subtotal: subtotal / 100, vatRate, vat: vat / 100, total: (subtotal + vat) / 100 };
     }
-    const party: Party = { name: dto.party.name, attn: dto.party.attn ?? null, mobile: dto.party.mobile ?? null, city: dto.party.city ?? null, vatNumber: dto.party.vatNumber ?? null };
+    const party: Party = { name: dto.party.name, ...contactOf(dto.party.attn, dto.party.mobile), city: dto.party.city ?? null, vatNumber: dto.party.vatNumber ?? null };
     return {
       date: toDate(dto.date),
       replyBy: dto.replyBy ? toDate(dto.replyBy) : null,
@@ -659,7 +661,7 @@ export class SupplierRequestsService {
         const office = await this.prisma.busOffice.findUnique({ where: { id: dto.busOfficeId }, select: { id: true, name: true, contactName: true, phone: true } });
         if (!office) throw new BadRequestException('مكتب الباصات غير موجود');
         busOfficeId = office.id;
-        busParty = { name: office.name, attn: office.contactName, mobile: office.phone, city: null, vatNumber: null };
+        busParty = { name: office.name, ...contactOf(office.contactName, office.phone), city: null, vatNumber: null };
       } else if (dto.busOfficeName && dto.busOfficeName.length >= 2) {
         busParty = { name: dto.busOfficeName, attn: null, mobile: null, city: null, vatNumber: null };
       } else {
@@ -706,7 +708,7 @@ export class SupplierRequestsService {
         const first = group[0];
         const hotel = first.hotelId ? hotels.get(first.hotelId) : null;
         const party: Party = hotel
-          ? { name: hotel.name, attn: hotel.contactName, mobile: hotel.phone, city: hotel.city, vatNumber: null }
+          ? { name: hotel.name, ...contactOf(hotel.contactName, hotel.phone), city: hotel.city, vatNumber: null }
           : { name: first.hotelName ?? '', attn: null, mobile: null, city: first.city ?? null, vatNumber: null };
         const rows: RoomLine[] = group.map((line) => ({
           roomType: line.roomType ?? '',

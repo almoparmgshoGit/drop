@@ -309,6 +309,7 @@ export class TripReportsService {
           bookingType: true,
           busType: true,
           tripStatus: true,
+          stage: true,
           totalSeats: true,
           availableSeats: true,
           liveStatus: true,

@@ -1,8 +1,9 @@
 import { Prisma, TripStopReason } from '@prisma/client';
+import { TRIP_STAGE_LABELS, TRIP_STAGE_TONES, tripStageView } from './trip-stage.util';
 
 /**
- * One status for a trip, read from its office workflow (tripStatus), where the bus is (liveStatus) and its sales, so the
- * dashboard and the staff app show the same word and offer the same next steps. The server decides; screens only draw it.
+ * How a trip's one status (its stage: مسودة، مفتوحة، في الطريق، منفذة، ملغاة) reads with its detail beside it, as where the
+ * bus is or that its sales are closed, and the next steps open from it. The server decides; screens only draw it.
  */
 
 export const TRIP_STOP_REASON_LABELS: Record<TripStopReason, string> = {
@@ -37,6 +38,7 @@ export const TRIP_STATUS_ACTIONS = [
   'AT_POINT',
   'ON_ROAD',
   'ARRIVED',
+  'EXECUTE',
   'STOP',
   'RESUME',
   'UNDO_ARRIVAL',
@@ -54,6 +56,9 @@ export const TRIP_STATUS_SELECT = {
   tripStatus: true,
   liveStatus: true,
   liveStatusAt: true,
+  stage: true,
+  stageAt: true,
+  stageByName: true,
   departureTime: true,
   arrivalTime: true,
   availableSeats: true,
@@ -73,34 +78,12 @@ export const TRIP_STATUS_SELECT = {
 
 export type TripStatusTrip = Prisma.TripGetPayload<{ select: typeof TRIP_STATUS_SELECT }>;
 
-const STATUS_LABELS: Record<TripStatusKey, string> = {
-  DRAFT: 'مسودة',
+/** What is worth saying beside the status word; the word itself is always the trip's stage. */
+const STATUS_DETAILS: Partial<Record<TripStatusKey, string>> = {
   BOOKING_SOON: 'الحجز يفتح لاحقًا',
-  OPEN: 'مفتوحة للحجز',
-  FULL: 'مكتملة العدد',
-  SALES_CLOSED: 'مغلقة للحجز',
+  FULL: 'اكتمل العدد',
+  SALES_CLOSED: 'الحجز مغلق',
   NOT_ON_SALE: 'غير معروضة للبيع',
-  AWAITING_START: 'تجاوزت موعدها ولم تنطلق',
-  AT_POINT: 'انطلقت',
-  ON_ROAD: 'في الطريق',
-  STOPPED: 'متوقفة',
-  COMPLETED: 'مكتملة',
-  CANCELLED: 'ملغاة',
-};
-
-const STATUS_TONES: Record<TripStatusKey, TripStatusTone> = {
-  DRAFT: 'neutral',
-  BOOKING_SOON: 'neutral',
-  OPEN: 'success',
-  FULL: 'info',
-  SALES_CLOSED: 'warning',
-  NOT_ON_SALE: 'warning',
-  AWAITING_START: 'danger',
-  AT_POINT: 'info',
-  ON_ROAD: 'info',
-  STOPPED: 'danger',
-  COMPLETED: 'success',
-  CANCELLED: 'danger',
 };
 
 export const ACTION_LABELS: Record<TripStatusAction, string> = {
@@ -112,11 +95,12 @@ export const ACTION_LABELS: Record<TripStatusAction, string> = {
   START: 'بدء الرحلة (انطلقت)',
   AT_POINT: 'الحافلة في نقطة تجمع',
   ON_ROAD: 'الحافلة في الطريق',
-  ARRIVED: 'وصلت (إنهاء الرحلة)',
+  ARRIVED: 'تأكيد الوصول (منفذة)',
+  EXECUTE: 'تسجيلها منفذة',
   STOP: 'إيقاف الرحلة',
   RESUME: 'استئناف الرحلة',
   UNDO_ARRIVAL: 'التراجع عن الوصول',
-  UNDO_START: 'إرجاعها لم تنطلق',
+  UNDO_START: 'التراجع عن بدء الرحلة (مفتوحة)',
   CANCEL: 'إلغاء الرحلة',
   RESTORE: 'استعادة الرحلة الملغاة',
 };
@@ -131,11 +115,12 @@ export const ACTION_EFFECTS: Record<TripStatusAction, string> = {
   START: 'تصبح الحافلة في أول نقطة تجمع، ويُبلَّغ مسافرو النقطة ويفتح مسح التذاكر.',
   AT_POINT: 'يُبلَّغ مسافرو هذه النقطة بوصول الحافلة، ومن فاتته نقطة سابقة يُبلَّغ بالنقاط المتبقية.',
   ON_ROAD: 'يُبلَّغ من لم يصعد بعد أن الحافلة في الطريق.',
-  ARRIVED: 'تكتمل الرحلة: يُهنَّأ الركاب بالوصول، ويتوقف التتبع، ويتحرر الباص والطاقم، وتُحتسب النقاط.',
+  EXECUTE: 'تصبح الرحلة منفذة عند الجميع دون المرور بخطوات الطريق، لرحلة سارت ولم يسجّل الطاقم انطلاقها أو وصولها. لا يُرسل للركاب إشعار وصول، ويتحرر الباص والطاقم، وتظهر حجوزاتها غير المحصّلة لاتخاذ القرار.',
+  ARRIVED: 'تصبح الرحلة منفذة: يُهنَّأ الركاب بالوصول، ويتوقف التتبع، ويتحرر الباص والطاقم، وتُحتسب النقاط.',
   STOP: 'يتجمد تحديث الحالة ومسح التذاكر. العطل والظرف الطارئ يُبلَّغ بهما المسافرون والمكتب، والإيقاف الإداري لا يُبلَّغ للمسافرين.',
   RESUME: 'تعود الرحلة من آخر مكان سجله الطاقم، ويُبلَّغ المسافرون إن كانوا قد أُبلغوا بالتوقف.',
   UNDO_ARRIVAL: 'تعود الرحلة جارية في الطريق ليُكمل الطاقم تحديثها. متاح قبل إقفال حسابها وخلال مهلة التتبع.',
-  UNDO_START: 'تعود الرحلة "لم تنطلق" كأنها لم تبدأ: يتوقف تحديث مكان الحافلة حتى تُبدأ من جديد، ويعود الحجز من التطبيق إن لم يحن موعدها. متاح فقط ما دام لم يصعد أي راكب.',
+  UNDO_START: 'تعود الرحلة «مفتوحة» كأنها لم تبدأ: يتوقف تحديث مكان الحافلة حتى تُبدأ من جديد، ويعود الحجز من التطبيق إن لم يحن موعدها. متاح فقط ما دام لم يصعد أي راكب.',
   CANCEL: 'تُلغى كل الحجوزات ويُعاد المبلغ للمحافظ، وتُلغى رحلة العودة وباقي الحافلات وحجوزات الفنادق، ويُبلَّغ الجميع.',
   RESTORE: 'تعود الرحلة مسودة بنفس بياناتها لتُنشر من جديد. حجوزاتها الملغاة تبقى ملغاة.',
 };
@@ -151,6 +136,7 @@ export const ACTION_PERMISSION: Record<TripStatusAction, 'trips.manage' | 'trips
   AT_POINT: 'trips.start',
   ON_ROAD: 'trips.start',
   ARRIVED: 'trips.start',
+  EXECUTE: 'trips.start',
   STOP: 'trips.start',
   RESUME: 'trips.start',
   UNDO_ARRIVAL: 'trips.start',
@@ -162,9 +148,9 @@ export const ACTION_PERMISSION: Record<TripStatusAction, 'trips.manage' | 'trips
 const isMoving = (trip: TripStatusTrip) => trip.liveStatus === 'AT_POINT' || trip.liveStatus === 'ON_ROAD';
 
 export function tripStatusKey(trip: TripStatusTrip, now = new Date()): TripStatusKey {
-  if (trip.tripStatus === 'CANCELLED') return 'CANCELLED';
-  if (trip.tripStatus === 'COMPLETED' || trip.liveStatus === 'ARRIVED') return 'COMPLETED';
-  if (trip.tripStatus === 'DRAFT') return 'DRAFT';
+  if (trip.stage === 'CANCELLED') return 'CANCELLED';
+  if (trip.stage === 'EXECUTED') return 'COMPLETED';
+  if (trip.stage === 'DRAFT') return 'DRAFT';
   if (trip.liveStatus === 'STOPPED') return 'STOPPED';
   if (trip.liveStatus === 'AT_POINT') return 'AT_POINT';
   if (trip.liveStatus === 'ON_ROAD') return 'ON_ROAD';
@@ -182,15 +168,18 @@ export function tripStatusView(trip: TripStatusTrip, now = new Date()) {
     trip.originalDepartureTime && trip.departureTime > trip.originalDepartureTime
       ? Math.round((trip.departureTime.getTime() - trip.originalDepartureTime.getTime()) / 60_000)
       : 0;
-  let label = STATUS_LABELS[key];
-  if (key === 'AT_POINT' && trip.currentBoardingPoint) label = `انطلقت · في ${trip.currentBoardingPoint.name}`;
-  if (key === 'STOPPED') label = `متوقفة · ${TRIP_STOP_REASON_LABELS[trip.stopReason ?? 'OFFICE']}`;
+  let detail = STATUS_DETAILS[key] ?? null;
+  if (key === 'AT_POINT' && trip.currentBoardingPoint) detail = `في ${trip.currentBoardingPoint.name}`;
+  if (key === 'STOPPED') detail = `موقوفة: ${TRIP_STOP_REASON_LABELS[trip.stopReason ?? 'OFFICE']}`;
+  const word = TRIP_STAGE_LABELS[trip.stage];
   // A delay matters until the bus leaves; after that the trip is simply under way.
   const showsDelay = delayMinutes > 0 && ['OPEN', 'FULL', 'SALES_CLOSED', 'NOT_ON_SALE', 'BOOKING_SOON', 'AWAITING_START', 'DRAFT'].includes(key);
   return {
     key,
-    label,
-    tone: STATUS_TONES[key],
+    label: detail ? `${word} · ${detail}` : word,
+    detail,
+    tone: (key === 'STOPPED' ? 'danger' : TRIP_STAGE_TONES[trip.stage]) as TripStatusTone,
+    ...tripStageView(trip, now),
     delayMinutes: showsDelay ? delayMinutes : 0,
     delayLabel: showsDelay ? `متأخرة ${formatDelay(delayMinutes)}` : null,
     delayReason: showsDelay ? trip.delayReason : null,
@@ -225,6 +214,8 @@ export function tripStatusActions(trip: TripStatusTrip, permissions: string[], o
   const notStarted = trip.liveStatus === 'NOT_STARTED';
   if (trip.tripStatus === 'DRAFT') open.push('PUBLISH', 'DELAY', 'CANCEL');
   if (trip.tripStatus === 'PUBLISHED') {
+    // It ran and nobody recorded it: the office marks it executed in one step, on the road or not.
+    if (trip.departureTime <= now && (notStarted || trip.liveStatus === 'STOPPED')) open.push('EXECUTE');
     if (notStarted) {
       open.push('START');
       open.push(trip.salesClosedAt ? 'OPEN_SALES' : 'CLOSE_SALES');
@@ -246,6 +237,9 @@ export function tripStatusActions(trip: TripStatusTrip, permissions: string[], o
   ) {
     open.push('UNDO_ARRIVAL');
   }
+  // Executed by the clock with nobody recording it leaving: if it never ran, the office may still cancel it (the server
+  // checks that nobody boarded).
+  if (trip.tripStatus === 'COMPLETED' && notStarted && !trip.financeClosedAt) open.push('CANCEL');
   if (trip.tripStatus === 'CANCELLED' && trip.departureTime > now) open.push('RESTORE');
   // The extra buses of a multi-bus trip follow the first on delays.
   const allowed = open.filter((action) => !(action === 'DELAY' && trip.convoyLeadId));

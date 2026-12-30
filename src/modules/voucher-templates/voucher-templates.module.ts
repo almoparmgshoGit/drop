@@ -3,6 +3,8 @@ import { ApiBearerAuth, ApiOperation, ApiTags, PartialType } from '@nestjs/swagg
 import { FinanceVoucherKind, Prisma } from '@prisma/client';
 import { Transform } from 'class-transformer';
 import { IsArray, IsBoolean, IsIn, IsNumber, IsOptional, IsString, Length, Matches, Max, MaxLength, Min } from 'class-validator';
+import { DESIGN_NEEDS } from '../../common/design-check';
+import { assertPrintable } from '../../common/design-guard';
 import { RequirePermission } from '../../common/decorators/auth.decorators';
 import { PrismaService } from '../../common/services/prisma.service';
 import { cleanElements, imageUrl } from '../room-cards/room-cards.module';
@@ -42,6 +44,8 @@ class CreateVoucherTemplateDto {
   @IsOptional() @IsNumber() @Min(0.3) @Max(3) ratio?: number;
   @IsOptional() @IsString() @Matches(COLOR) background?: string;
   @IsOptional() @IsString() @MaxLength(300) backgroundImage?: string | null;
+  /** The background staff confirmed as free of sample data. */
+  @IsOptional() @IsString() @MaxLength(300) confirmedBackground?: string | null;
   @IsOptional() @IsArray() elements?: unknown[];
 }
 
@@ -56,12 +60,15 @@ const SELECT = {
   ratio: true,
   background: true,
   backgroundImage: true,
+  confirmedBackground: true,
   elements: true,
   adoptedByName: true,
   adoptedAt: true,
   updatedByName: true,
   updatedAt: true,
 } satisfies Prisma.VoucherTemplateSelect;
+
+const RULES = { fields: VOUCHER_FIELDS, needs: DESIGN_NEEDS.VOUCHER };
 
 type Actor = { userId: string };
 
@@ -94,6 +101,7 @@ export class VoucherTemplatesService {
       ...(dto.ratio !== undefined && { ratio: dto.ratio }),
       ...(dto.background !== undefined && { background: dto.background }),
       ...(dto.backgroundImage !== undefined && { backgroundImage: imageUrl(dto.backgroundImage) }),
+      ...(dto.confirmedBackground !== undefined && { confirmedBackground: imageUrl(dto.confirmedBackground) }),
       ...(dto.elements !== undefined && { elements: clean(dto.elements) }),
     };
   }
@@ -117,7 +125,9 @@ export class VoucherTemplatesService {
         select: { id: true },
       });
       if (dto.isActive) await this.adopt(tx, row.id, dto.paper, dto.kind || null, name);
-      return tx.voucherTemplate.findUniqueOrThrow({ where: { id: row.id }, select: SELECT });
+      const saved = await tx.voucherTemplate.findUniqueOrThrow({ where: { id: row.id }, select: SELECT });
+      if (saved.isActive) assertPrintable(saved, RULES);
+      return saved;
     });
   }
 
@@ -132,7 +142,9 @@ export class VoucherTemplatesService {
       // Adopted now, or still adopted after moving to another paper or kind.
       const turned = dto.ratio !== undefined && (dto.ratio > 1) !== (current.ratio > 1);
       if (isActive && (!current.isActive || paper !== current.paper || kind !== current.kind || turned)) await this.adopt(tx, id, paper, kind, name);
-      return tx.voucherTemplate.findUniqueOrThrow({ where: { id }, select: SELECT });
+      const saved = await tx.voucherTemplate.findUniqueOrThrow({ where: { id }, select: SELECT });
+      if (saved.isActive) assertPrintable(saved, RULES, current);
+      return saved;
     });
   }
 
@@ -147,6 +159,7 @@ export class VoucherTemplatesService {
         ratio: source.ratio,
         background: source.background,
         backgroundImage: source.backgroundImage,
+        confirmedBackground: source.confirmedBackground,
         elements: source.elements as Prisma.InputJsonValue,
         updatedByName: await this.authorName(actor.userId),
       },

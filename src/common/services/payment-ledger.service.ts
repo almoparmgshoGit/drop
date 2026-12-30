@@ -10,6 +10,7 @@ const METHOD_LABELS: Record<string, string> = {
   network: 'الشبكة',
   transfer: 'التحويل البنكي',
   wallet_balance: 'المحفظة',
+  online: 'الدفع الإلكتروني',
   mixed: 'وسائل الدفع الأصلية',
 };
 
@@ -59,6 +60,25 @@ export class PaymentLedgerService {
         amount: input.amount,
         processedById: input.actorId,
         processedByName: actor?.name,
+        processedAt: new Date(),
+      },
+    });
+  }
+
+  /** A held amount already handed back, in cash or by the original method: born settled, with who paid it back. */
+  settledRefund(tx: Db, input: { bookingId: string; amount: number; method: string | null; branchId?: string | null; reference?: string | null; actorId: string; actorName?: string | null }) {
+    return tx.paymentTransaction.create({
+      data: {
+        type: 'REFUND',
+        status: 'SUCCEEDED',
+        destination: 'ORIGINAL',
+        bookingId: input.bookingId,
+        amount: input.amount,
+        method: input.method,
+        branchId: input.branchId ?? null,
+        gatewayReference: input.reference || null,
+        processedById: input.actorId,
+        processedByName: input.actorName ?? null,
         processedAt: new Date(),
       },
     });

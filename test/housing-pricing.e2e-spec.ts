@@ -1,6 +1,7 @@
 import { INestApplication } from '@nestjs/common';
 import * as request from 'supertest';
 import { PrismaService } from '../src/common/services/prisma.service';
+import { returnTwinCode } from '../src/common/utils/linked-return.util';
 import { TripsService } from '../src/modules/trips/trips.service';
 import { API, createStaff, createTestApp, loginPassenger, loginStaff, resetDatabase, tripPayload } from './helpers';
 
@@ -117,12 +118,17 @@ describe('Housing prices chosen by the admin', () => {
     await request(http()).post(`${API}/bookings/quote`).set(customer.auth).send({ legs: [{ tripId: trip.id, seats: ['1'], roomChoice: 'PRIVATE' }] }).expect(400);
   });
 
-  it('charges nothing more on a trip sold through an all-inclusive package', async () => {
-    const pkg = await prisma.package.create({ data: { name: 'باقة شاملة', price: 900, price2: 1800, price3: 2700, price4: 3600, nights: 3 } });
+  it('charges nothing more on a trip sold through an all-inclusive package, and its own prices when it is sold as an ordinary trip', async () => {
+    const pkg = await prisma.package.create({ data: { name: 'باقة شاملة', price: 900, price2: 1800, price3: 2700, price4: 3600, nights: 3, status: 'PUBLISHED' } });
     const trip = await createTrip(await createHotel(), { ...ADDED, packageId: pkg.id });
-    const body = await quote(trip, ['1', '2'], 'PRIVATE');
+    const legs = [{ tripId: trip.id, seats: ['1', '2'], roomChoice: 'PRIVATE' }];
+    const body = (await request(http()).post(`${API}/bookings/quote`).set(customer.auth).send({ packageId: pkg.id, legs }).expect(201)).body;
     expect(body.legs[0].housingAmount).toBe(0);
     expect(body.subtotal).toBe(1800);
+
+    const ordinary = await quote(trip, ['1', '2'], 'PRIVATE');
+    expect(ordinary.legs[0].housingAmount).toBe(900);
+    expect(ordinary.subtotal).toBe(1300);
   });
 
   it('saves the housing amount on the booking, and a later price change leaves it alone', async () => {
@@ -130,7 +136,8 @@ describe('Housing prices chosen by the admin', () => {
     const created = await request(http())
       .post(`${API}/bookings`)
       .set(customer.auth)
-      .send({ paymentMethod: 'mada', legs: [{ tripId: trip.id, seats: ['1', '2'], roomChoice: 'SHARED' }], passengers: [{ fullName: 'مسافر أول' }, { fullName: 'مسافر ثان' }] })
+      // A family is given a private room, so the two who share are booked as singles.
+      .send({ paymentMethod: 'mada', category: 'SINGLES', legs: [{ tripId: trip.id, seats: ['31', '32'], roomChoice: 'SHARED' }], passengers: [{ fullName: 'مسافر أول' }, { fullName: 'مسافر ثان' }] })
       .expect(201);
     const booking = created.body.bookings[0];
     expect(Number(booking.housingAmount)).toBe(200);
@@ -150,17 +157,18 @@ describe('Housing prices chosen by the admin', () => {
       .send({ paymentMethod: 'mada', legs: [{ tripId: trip.id, seats: ['3', '1', '2'], roomChoice: 'PRIVATE' }], passengers: [{ fullName: 'صاحب الحجز' }, { fullName: 'مرافق أول' }, { fullName: 'مرافق ثان' }] })
       .expect(201);
     const booking = created.body.bookings[0];
-    expect(Number(booking.housingAmount)).toBe(300);
-    expect(Number(booking.totalPrice)).toBe(900);
+    // 300 a night for the trip's three nights, once for the whole booking.
+    expect(Number(booking.housingAmount)).toBe(900);
+    expect(Number(booking.totalPrice)).toBe(1500);
 
     const inventory = (await request(http()).get(`${API}/manifests/${trip.id}/inventory`).set(admin.auth).expect(200)).body;
     const priceOf = (name: string) => inventory.rows.find((row: any) => row.fullName === name).price;
-    expect(priceOf('صاحب الحجز')).toBe(500);
+    expect(priceOf('صاحب الحجز')).toBe(1100);
     expect(priceOf('مرافق أول')).toBe(200);
     expect(priceOf('مرافق ثان')).toBe(200);
 
     const found = (await request(http()).get(`${API}/bookings/admin/search?q=${booking.bookingReference}`).set(admin.auth).expect(200)).body;
-    expect(found.items.map((row: any) => [row.fullName, row.price])).toEqual([['صاحب الحجز', 500], ['مرافق أول', 200], ['مرافق ثان', 200]]);
+    expect(found.items.map((row: any) => [row.fullName, row.price])).toEqual([['صاحب الحجز', 1100], ['مرافق أول', 200], ['مرافق ثان', 200]]);
   });
 
   it('refuses a booking when housing is added but the trip has no hotel', async () => {
@@ -201,8 +209,10 @@ describe('Housing prices chosen by the admin', () => {
     });
 
     it('leaves out only the trip whose hotel the customer skipped on a round trip', async () => {
+      // A round trip comes back on the trip linked to its outbound: D001 → R001.
       const outbound = await createTrip(await createHotel(), ADDED);
       const inbound = await createTrip(await createHotel(), { ...ADDED, origin: 'مكة المكرمة', destination: 'ينبع' });
+      await prisma.trip.update({ where: { id: inbound.id }, data: { tripCode: returnTwinCode(outbound.tripCode) } });
       // A traveller alone sits with the singles.
       const legs = [
         { tripId: outbound.id, seats: ['31'], roomChoice: 'SHARED' },
@@ -213,8 +223,8 @@ describe('Housing prices chosen by the admin', () => {
       const created = await send('', { category: 'SINGLES', legs, passengers: people(1) }).expect(201);
       const rows = await prisma.booking.findMany({ where: { groupReference: created.body.groupReference }, orderBy: { tripId: 'asc' } });
       const byTrip = Object.fromEntries(rows.map((row) => [row.tripId, row]));
-      expect(byTrip[outbound.id]).toMatchObject({ kind: null, roomChoice: 'SHARED' });
-      expect(byTrip[inbound.id]).toMatchObject({ kind: 'TRANSPORT_RETURN', roomChoice: null });
+      expect(byTrip[outbound.id]).toMatchObject({ kind: 'PACKAGE_ROUND_STAY', leg: 'OUTBOUND', roomChoice: 'SHARED' });
+      expect(byTrip[inbound.id]).toMatchObject({ kind: 'TRANSPORT_ROUND', leg: 'RETURN', roomChoice: null });
       expect(Number(byTrip[inbound.id].housingAmount)).toBe(0);
     });
 
@@ -225,8 +235,11 @@ describe('Housing prices chosen by the admin', () => {
 
       const pkg = await prisma.package.create({ data: { name: 'باقة كاملة', price: 900, price2: 1800, price3: 2700, price4: 3600, status: 'PUBLISHED' } });
       const packaged = await createTrip(await createHotel(), { ...ADDED, packageId: pkg.id });
-      expect((await quote(packaged, ['1'])).legs[0].housing.canSkip).toBe(false);
-      await send('/quote', { legs: [{ tripId: packaged.id, seats: ['1'], withoutHousing: true }] }).expect(400);
+      const asPackage = (await send('/quote', { packageId: pkg.id, legs: [{ tripId: packaged.id, seats: ['1'] }] }).expect(201)).body;
+      expect(asPackage.legs[0].housing.canSkip).toBe(false);
+      await send('/quote', { packageId: pkg.id, legs: [{ tripId: packaged.id, seats: ['1'], withoutHousing: true }] }).expect(400);
+      // Outside the package the same trip is an ordinary one, whose hotel can be left out.
+      expect((await quote(packaged, ['1'])).legs[0].housing.canSkip).toBe(true);
     });
 
     it('books a package the customer builds without its stay as plain transport', async () => {
@@ -247,12 +260,15 @@ describe('Housing prices chosen by the admin', () => {
       });
       const legs = (stay: object) => [{ tripId: outbound.id, seats: ['1', '2'], ...stay }, { tripId: inbound.id, seats: ['1', '2'] }];
 
-      const withStay = (await send('/quote', { customPackageId: pkg.id, legs: legs({ roomChoice: 'SHARED' }) }).expect(201)).body;
-      expect(withStay.legs[0].housingAmount).toBe(200);
+      // A built package has private rooms only: 200 a night for two nights.
+      await send('/quote', { customPackageId: pkg.id, legs: legs({ roomChoice: 'SHARED' }) }).expect(400);
+      const withStay = (await send('/quote', { customPackageId: pkg.id, legs: legs({ roomChoice: 'PRIVATE' }) }).expect(201)).body;
+      expect(withStay.legs[0].housingAmount).toBe(400);
       const without = (await send('/quote', { customPackageId: pkg.id, legs: legs({ withoutHousing: true }) }).expect(201)).body;
       expect(without.legs[0].housingAmount).toBe(0);
       expect(without.subtotal).toBe(360);
-      expect(without.legs[0].housing).toMatchObject({ canSkip: true, withoutHousing: true, choice: null, optionAmounts: { SHARED: 200, PRIVATE: 400 } });
+      expect(without.legs[0].housing).toMatchObject({ canSkip: true, withoutHousing: true, choice: null, optionAmounts: { PRIVATE: 400 } });
+      expect(without.legs[0].housing.optionAmounts).not.toHaveProperty('SHARED');
 
       const created = await send('', { customPackageId: pkg.id, legs: legs({ withoutHousing: true }), passengers: people(2) }).expect(201);
       const rows = await prisma.booking.findMany({ where: { groupReference: created.body.groupReference } });
@@ -276,15 +292,17 @@ describe('Housing prices chosen by the admin', () => {
 
   it('rejects prices that cannot be calculated', async () => {
     const hotel = await createHotel();
-    const refuse = (overrides: object) =>
+    const create = (overrides: object) =>
       request(http())
         .post(`${API}/trips`)
         .set(admin.auth)
-        .send(tripPayload({ bookingType: 'WITH_HOTEL', accommodation: { name: hotel.name, nights: 1, hotelId: hotel.id }, ...overrides }))
-        .expect(400);
-    await refuse({ housingPriceMode: 'ADDED_TO_BASE' });
-    await refuse({ privateRoomPrice: 300 });
-    await request(http()).post(`${API}/hotels`).set(admin.auth).send({ name: 'بلا سعة', city: 'مكة', privateRoomPrice: 300 }).expect(400);
+        .send(tripPayload({ bookingType: 'WITH_HOTEL', accommodation: { name: hotel.name, nights: 1, hotelId: hotel.id }, ...overrides }));
+    await create({ housingPriceMode: 'ADDED_TO_BASE' }).expect(400);
+    // A private room is one price for the booking, so its capacity is optional: without one, a group is told it needs one room.
+    const trip = (await create({ privateRoomPrice: 300 }).expect(201)).body;
+    const five = await quote(trip, FIVE, 'PRIVATE');
+    expect(five.legs[0]).toMatchObject({ housingAmount: 300, housing: { privateRoomsNeeded: 1 } });
+    await request(http()).post(`${API}/hotels`).set(admin.auth).send({ name: 'بلا سعة', city: 'مكة', privateRoomPrice: 300 }).expect(201);
   });
 
   it('keeps hotel prices and details so a trip can copy them', async () => {

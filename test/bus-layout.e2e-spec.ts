@@ -86,9 +86,11 @@ describe('Fixed bus plan (e2e)', () => {
     await prisma.trip.update({ where: { id: trip.id }, data: { reverseEnabled: true, reverseOpenPercent: 1, reverseDepartureAt: new Date(departure + 8 * 3_600_000), reversePrice: 90 } });
     const user = await loginPassenger(app);
     const seats = Array.from({ length: 5 }, (_, idx) => String(idx + 26));
-    await request(http()).post(`${API}/bookings`).set(user.auth)
+    const sold = await request(http()).post(`${API}/bookings`).set(user.auth)
       .send({ paymentMethod: 'mada', category: 'SINGLES', legs: [{ tripId: trip.id, seats }], passengers: seats.map((seat) => ({ fullName: `راكب ${seat}` })) })
       .expect(201);
+    // They ride back, as every booking saved before the direction was recorded does; a ذهاب فقط would leave its seat on sale.
+    await prisma.booking.update({ where: { id: sold.body.bookings[0].id }, data: { kind: null } });
     const reverse = (await request(http()).post(`${API}/trips/${trip.id}/open-reverse`).set(admin.auth).send({ boardingPointName: 'مكة' }).expect(201)).body;
 
     const map = (await request(http()).get(`${API}/bookings/seat-map/${reverse.id}`).set(user.auth).expect(200)).body;

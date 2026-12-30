@@ -2,7 +2,7 @@ import { INestApplication } from '@nestjs/common';
 import * as request from 'supertest';
 import { PrismaService } from '../src/common/services/prisma.service';
 import { SosEscalationService } from '../src/modules/trip-reports/sos-escalation.service';
-import { API, createStaff, createTestApp, loginPassenger, loginStaff, nextPhone, openBoarding, resetDatabase, tripPayload } from './helpers';
+import { API, createStaff, createTestApp, loginBranchStaff, loginPassenger, loginStaff, openBoarding, resetDatabase, tripPayload } from './helpers';
 
 const JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 0, 0, 0]);
 const MP4 = Buffer.concat([Buffer.from([0, 0, 0, 0x18]), Buffer.from('ftypisom'), Buffer.alloc(16)]);
@@ -35,6 +35,8 @@ describe('Bus position, ticket points and crew reports', () => {
     return { trip, points, passenger, other, atFirst, atSecond, staff, driver, crew: await loginStaff(app, staff.phone), driverSession: await loginStaff(app, driver.phone) };
   };
 
+  /** The supervisor's start button: the bus goes to its first point. Until it is pressed no status can be set. */
+  const start = (session: any, tripId: string) => request(http()).post(`${API}/tickets/trips/${tripId}/start`).set(session.auth).expect(201);
   const setStatus = (session: any, tripId: string, body: object) => request(http()).post(`${API}/tickets/trips/${tripId}/status`).set(session.auth).send(body);
   const tokenOf = (booking: any) => booking.passengers[0].ticket.signedToken;
   const scan = (session: any, tripId: string, booking: any, extra: object = {}) =>
@@ -47,7 +49,6 @@ describe('Bus position, ticket points and crew reports', () => {
 
   afterAll(async () => {
     await resetDatabase(prisma);
-    await prisma.rank.deleteMany({ where: { id: { startsWith: 'test-report-' } } });
     await app.close();
   });
 
@@ -59,7 +60,7 @@ describe('Bus position, ticket points and crew reports', () => {
   describe('where the bus is', () => {
     it('moves the bus, keeps the history, and tells only the passengers who board at that point', async () => {
       const { trip, points, passenger, other, atFirst, crew, driverSession, driver } = await setup();
-      const res = await setStatus(crew, trip.id, { status: 'AT_POINT', boardingPointId: points[0].id }).expect(201);
+      const res = await start(crew, trip.id);
       expect(res.body).toMatchObject({ liveStatus: 'AT_POINT', changed: true });
 
       expect((await eventsFor(passenger.user.id, 'BUS_AT_YOUR_POINT'))[0].body).toContain('فرع الرياض');
@@ -77,7 +78,7 @@ describe('Bus position, ticket points and crew reports', () => {
 
     it('does not notify again on a repeated tap', async () => {
       const { trip, points, passenger, crew } = await setup();
-      await setStatus(crew, trip.id, { status: 'AT_POINT', boardingPointId: points[0].id }).expect(201);
+      await start(crew, trip.id);
       const again = await setStatus(crew, trip.id, { status: 'AT_POINT', boardingPointId: points[0].id }).expect(201);
       expect(again.body.changed).toBe(false);
       expect(await eventsFor(passenger.user.id, 'BUS_AT_YOUR_POINT')).toHaveLength(1);
@@ -86,7 +87,7 @@ describe('Bus position, ticket points and crew reports', () => {
 
     it('tells those still waiting when it leaves, and everyone when it arrives', async () => {
       const { trip, points, passenger, other, atFirst, crew } = await setup();
-      await setStatus(crew, trip.id, { status: 'AT_POINT', boardingPointId: points[0].id }).expect(201);
+      await start(crew, trip.id);
       await scan(crew, trip.id, atFirst);
       await setStatus(crew, trip.id, { status: 'ON_ROAD' }).expect(201);
       expect(await eventsFor(passenger.user.id, 'BUS_ON_ROAD')).toHaveLength(0);
@@ -104,6 +105,7 @@ describe('Bus position, ticket points and crew reports', () => {
     it('refuses a point of another trip, a missing point, and going back to not started', async () => {
       const { trip, crew } = await setup();
       const another = await setup();
+      await start(crew, trip.id);
       await setStatus(crew, trip.id, { status: 'AT_POINT', boardingPointId: another.points[0].id }).expect(400);
       await setStatus(crew, trip.id, { status: 'AT_POINT' }).expect(400);
       await setStatus(crew, trip.id, { status: 'NOT_STARTED' }).expect(400);
@@ -118,7 +120,7 @@ describe('Bus position, ticket points and crew reports', () => {
 
     it('keeps the bus at its point when editing the trip recreates the points', async () => {
       const { trip, points, atFirst, crew } = await setup();
-      await setStatus(crew, trip.id, { status: 'AT_POINT', boardingPointId: points[0].id }).expect(201);
+      await start(crew, trip.id);
       await request(http()).put(`${API}/trips/${trip.id}`).set(admin.auth).send({ boardingPoints: POINTS }).expect(200);
 
       const stored = await prisma.trip.findUniqueOrThrow({ where: { id: trip.id }, include: { currentBoardingPoint: true } });
@@ -153,7 +155,7 @@ describe('Bus position, ticket points and crew reports', () => {
       expect(near.meters).toBeGreaterThan(100);
       expect(near.meters).toBeLessThan(120);
 
-      await setStatus(crew, trip.id, { status: 'AT_POINT', boardingPointId: points[0].id }).expect(201);
+      await start(crew, trip.id);
       expect((await send(crew, trip.id, { lat: RIYADH.lat + 0.001, lng: RIYADH.lng }).expect(201)).body.nearPoint).toBeNull();
     });
 
@@ -179,6 +181,7 @@ describe('Bus position, ticket points and crew reports', () => {
     it('stops counting the distance once the bus has been at the point', async () => {
       const { trip, points, atSecond, other, crew } = await liveTrip();
       await send(crew, trip.id, RIYADH).expect(201);
+      await start(crew, trip.id);
       await setStatus(crew, trip.id, { status: 'AT_POINT', boardingPointId: points[1].id }).expect(201);
       expect((await track(other, atSecond.id)).distanceToMyPointKm).toBeNull();
     });
@@ -193,6 +196,7 @@ describe('Bus position, ticket points and crew reports', () => {
     it('ends tracking when the crew says the bus has arrived', async () => {
       const { trip, atFirst, passenger, crew } = await liveTrip();
       await send(crew, trip.id, RIYADH).expect(201);
+      await start(crew, trip.id);
       await setStatus(crew, trip.id, { status: 'ARRIVED' }).expect(201);
       // 409 is what tells a phone left broadcasting to stop.
       await send(crew, trip.id, RIYADH).expect(409);
@@ -211,7 +215,7 @@ describe('Bus position, ticket points and crew reports', () => {
   describe('scanning against the bus position', () => {
     it('boards a ticket whose point is where the bus is', async () => {
       const { trip, points, atFirst, crew } = await setup();
-      await setStatus(crew, trip.id, { status: 'AT_POINT', boardingPointId: points[0].id }).expect(201);
+      await start(crew, trip.id);
       const res = await scan(crew, trip.id, atFirst);
       expect(res.body.result).toBe('BOARDED');
       expect(res.body.ticket.boardingPointName).toBe('فرع الرياض');
@@ -219,7 +223,7 @@ describe('Bus position, ticket points and crew reports', () => {
 
     it('warns about a ticket from another point, without boarding it', async () => {
       const { trip, points, atSecond, crew } = await setup();
-      await setStatus(crew, trip.id, { status: 'AT_POINT', boardingPointId: points[0].id }).expect(201);
+      await start(crew, trip.id);
       const res = await scan(crew, trip.id, atSecond);
       expect(res.body.result).toBe('WRONG_POINT');
       expect(res.body.ticket).toMatchObject({ boardingPointName: 'فرع الخرج', bus: { liveStatus: 'AT_POINT', pointName: 'فرع الرياض' } });
@@ -229,6 +233,7 @@ describe('Bus position, ticket points and crew reports', () => {
     it('warns when no point has been chosen yet or the bus is on the road', async () => {
       const { trip, atFirst, crew } = await setup();
       expect((await scan(crew, trip.id, atFirst)).body.result).toBe('WRONG_POINT');
+      await start(crew, trip.id);
       await setStatus(crew, trip.id, { status: 'ON_ROAD' }).expect(201);
       const onRoad = await scan(crew, trip.id, atFirst);
       expect(onRoad.body.result).toBe('WRONG_POINT');
@@ -237,7 +242,7 @@ describe('Bus position, ticket points and crew reports', () => {
 
     it('boards after the crew accepts the warning, and leaves that on the record', async () => {
       const { trip, points, atSecond, crew } = await setup();
-      await setStatus(crew, trip.id, { status: 'AT_POINT', boardingPointId: points[0].id }).expect(201);
+      await start(crew, trip.id);
       expect((await scan(crew, trip.id, atSecond, { allowOtherPoint: true })).body.result).toBe('BOARDED');
       const event = await prisma.bookingEvent.findFirstOrThrow({ where: { bookingId: atSecond.id, action: 'BOARDED' } });
       expect((event.after as any).otherPoint).toEqual({ ticket: 'فرع الخرج', bus: 'فرع الرياض' });
@@ -245,7 +250,7 @@ describe('Bus position, ticket points and crew reports', () => {
 
     it('applies to manual boarding from the list too', async () => {
       const { trip, points, atSecond, crew } = await setup();
-      await setStatus(crew, trip.id, { status: 'AT_POINT', boardingPointId: points[0].id }).expect(201);
+      await start(crew, trip.id);
       const number = atSecond.passengers[0].ticket.ticketNumber;
       const warned = await request(http()).post(`${API}/tickets/${number}/board`).set(crew.auth).send({ tripId: trip.id }).expect(201);
       expect(warned.body.result).toBe('WRONG_POINT');
@@ -262,7 +267,7 @@ describe('Bus position, ticket points and crew reports', () => {
 
     it('still reports a used ticket as used, whatever the bus position', async () => {
       const { trip, points, atFirst, crew } = await setup();
-      await setStatus(crew, trip.id, { status: 'AT_POINT', boardingPointId: points[0].id }).expect(201);
+      await start(crew, trip.id);
       await scan(crew, trip.id, atFirst);
       await setStatus(crew, trip.id, { status: 'AT_POINT', boardingPointId: points[1].id }).expect(201);
       expect((await scan(crew, trip.id, atFirst)).body.result).toBe('ALREADY_USED');
@@ -275,6 +280,7 @@ describe('Bus position, ticket points and crew reports', () => {
 
     it('files with the location and the bus position at that moment, and reaches the office and the crew', async () => {
       const { trip, points, crew, driver } = await setup();
+      await start(crew, trip.id);
       await setStatus(crew, trip.id, { status: 'AT_POINT', boardingPointId: points[1].id }).expect(201);
       const created = (await report(crew, trip.id, { category: 'HELP', lat: 24.7, lng: 46.6, accuracy: 12 }).expect(201)).body;
       expect(created.code).toMatch(/^BL-\d{4,}$/);
@@ -355,7 +361,12 @@ describe('Bus position, ticket points and crew reports', () => {
       expect(await eventsFor(driver.id, 'CREW_REPORT_UPDATED')).toHaveLength(1);
 
       const seen = (await request(http()).get(`${API}/crew/reports/${created.id}`).set(crew.auth).expect(200)).body;
-      expect(seen.updates.map((row: any) => [row.status, row.note, row.fromOffice])).toEqual([['IN_PROGRESS', 'أرسلنا فني صيانة', true], [null, 'وصل الفني', false]]);
+      expect(seen.updates.map((row: any) => [row.status, row.note, row.fromOffice])).toEqual([
+        // The office's first answer is also its word that the report was received.
+        [null, 'تم استلام البلاغ من المكتب (ADMIN user)', true],
+        ['IN_PROGRESS', 'أرسلنا فني صيانة', true],
+        [null, 'وصل الفني', false],
+      ]);
     });
 
     it('refuses an office update that says nothing new, and a crew member changing the state', async () => {
@@ -371,7 +382,7 @@ describe('Bus position, ticket points and crew reports', () => {
       // Inside the two hours before departure, when the location may be broadcast.
       await prisma.trip.update({ where: { id: trip.id }, data: { departureTime: new Date(Date.now() + 3_600_000), arrivalTime: new Date(Date.now() + 5 * 3_600_000) } });
       await request(http()).post(`${API}/tracking/trips/${trip.id}/location`).set(crew.auth).send({ lat: 24.1, lng: 46.2 }).expect(201);
-      await setStatus(crew, trip.id, { status: 'AT_POINT', boardingPointId: points[0].id }).expect(201);
+      await start(crew, trip.id);
       await scan(crew, trip.id, atFirst);
       await request(http()).post(`${API}/tickets/trips/${trip.id}/notices`).set(crew.auth).send({ message: 'تأخرنا نصف ساعة' }).expect(201);
       const earlier = (await report(crew, trip.id, { details: 'بلاغ سابق' }).expect(201)).body;
@@ -412,9 +423,8 @@ describe('Bus position, ticket points and crew reports', () => {
     });
 
     it('separates reading reports from handling them', async () => {
-      await prisma.rank.upsert({ where: { id: 'test-report-reader' }, create: { id: 'test-report-reader', name: 'test-report-reader', role: 'STAFF', jobId: 'job-office', permissions: ['reports.view'] }, update: {} });
       const { trip, crew } = await setup();
-      const reader = await loginStaff(app, (await createStaff(prisma, 'STAFF', nextPhone(), 'test-report-reader')).phone);
+      const reader = await loginBranchStaff(app, prisma, { panelPermissions: ['reports.view'] });
       const created = (await report(crew, trip.id).expect(201)).body;
       await request(http()).get(`${API}/trip-reports/${created.id}`).set(reader.auth).expect(200);
       await request(http()).post(`${API}/trip-reports/${created.id}/updates`).set(reader.auth).send({ status: 'RESOLVED' }).expect(403);

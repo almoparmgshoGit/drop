@@ -216,6 +216,27 @@ export class JourneyStayDto {
   checkOut: string;
 }
 
+/** «تعديل السعر»: a new price for the outbound tickets, the return tickets or the stay, each for all travellers together. */
+export class PartPricesDto {
+  @IsOptional()
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0)
+  @Max(MAX_AMOUNT)
+  outbound?: number;
+
+  @IsOptional()
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0)
+  @Max(MAX_AMOUNT)
+  return?: number;
+
+  @IsOptional()
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0)
+  @Max(MAX_AMOUNT)
+  stay?: number;
+}
+
 /** Everything the price depends on; the screen sends this and shows what comes back. */
 export class JourneyQuoteDto {
   @IsEnum(BookingKind)
@@ -240,7 +261,13 @@ export class JourneyQuoteDto {
   @Max(MAX_AMOUNT)
   finalTotal?: number;
 
-  /** Required with a final total that differs from the listed price, and kept on the booking with the employee's name. */
+  /** Or new prices for its parts, instead of one total; a part left out keeps its listed price. */
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => PartPricesDto)
+  partPrices?: PartPricesDto;
+
+  /** Required with a price that differs from the listed one, and kept on the booking with the employee's name. */
   @IsOptional()
   @trimmed()
   @IsString()
@@ -417,7 +444,10 @@ export class RebookDto extends CreateJourneyDto {
   @MaxLength(300, { message: 'سبب التعديل 300 حرف على الأكثر' })
   reason: string;
 
-  /** When the edited booking costs less than was paid: the difference stays in the customer's wallet, or is handed back in cash now. */
+  /**
+   * Sent by older screens when the edited booking costs less than was paid: CASH hands the difference back now from the
+   * employee's box. Otherwise it is held for the customer («معلّق للعميل») until someone chooses; WALLET no longer credits the wallet.
+   */
   @IsOptional()
   @IsIn(['WALLET', 'CASH'])
   excess?: 'WALLET' | 'CASH';

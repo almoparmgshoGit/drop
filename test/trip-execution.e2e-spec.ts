@@ -142,14 +142,21 @@ describe('Post-trip states: executed trips, no-shows and financial closing', () 
     expect((await awaiting()).body.items).toEqual([]);
     await request(http()).post(`${API}/trip-accounts/${trip.id}/close`).set(admin.auth).expect(409);
 
+    // The hour after departure settles its no-shows only: its account closes once the trip itself is «منفذة».
     await departedMinutesAgo(trip.id, 61);
     await execution.sweep();
+    expect((await awaiting()).body.items).toEqual([]);
+    await request(http()).post(`${API}/trip-status/${trip.id}`).set(admin.auth).send({ action: 'EXECUTE' }).expect(201);
 
     const listed = (await awaiting()).body;
     expect(listed.items.map((row: any) => row.id)).toEqual([trip.id]);
     expect(listed.items[0].closing).toBe('AWAITING_CLOSE');
     expect(listed.summary.awaitingClose).toBe(1);
 
+    // No closing while the bus rent is missing.
+    await prisma.trip.update({ where: { id: trip.id }, data: { busRentalPrice: null } });
+    await request(http()).post(`${API}/trip-accounts/${trip.id}/close`).set(admin.auth).expect(409);
+    await prisma.trip.update({ where: { id: trip.id }, data: { busRentalPrice: 1000 } });
     await request(http()).post(`${API}/trip-accounts/${trip.id}/close`).set(admin.auth).expect(201);
     expect((await awaiting()).body.items).toEqual([]);
     const detail = (await request(http()).get(`${API}/trip-accounts/${trip.id}`).set(admin.auth).expect(200)).body;
@@ -158,6 +165,22 @@ describe('Post-trip states: executed trips, no-shows and financial closing', () 
 
     await request(http()).post(`${API}/trip-accounts/${trip.id}/reopen`).set(admin.auth).expect(201);
     expect((await awaiting()).body.items.map((row: any) => row.id)).toEqual([trip.id]);
+  });
+
+  it('keeps one status with the road stage, and logs who changed it and from where', async () => {
+    const { trip } = await setup();
+    const read = async () => (await request(http()).get(`${API}/trip-status/${trip.id}`).set(admin.auth).expect(200)).body;
+    expect((await read()).status).toMatchObject({ stage: 'OPEN', stageLabel: 'مفتوحة', stageAlert: null });
+
+    await departedMinutesAgo(trip.id, 10);
+    expect((await read()).status.stageAlert).toBeTruthy();
+
+    await request(http()).post(`${API}/trip-status/${trip.id}`).set(admin.auth).set('X-Durob-Screen', '/trips').send({ action: 'EXECUTE' }).expect(201);
+    expect(await prisma.trip.findUniqueOrThrow({ where: { id: trip.id } })).toMatchObject({ stage: 'EXECUTED', tripStatus: 'COMPLETED' });
+    const executed = await read();
+    expect(executed.status).toMatchObject({ stage: 'EXECUTED', stageLabel: 'منفذة', stageAlert: null });
+    expect(executed.stageLog[0]).toMatchObject({ toStage: 'EXECUTED' });
+    expect(executed.stageLog[0].actorName).toBeTruthy();
   });
 
   it('boarding a no-show afterwards clears the mark', async () => {

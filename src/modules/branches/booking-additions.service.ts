@@ -22,7 +22,9 @@ import { recordIntercityDue } from '../../common/utils/intercity.util';
 import { normalizeSaudiPhone } from '../../common/utils/phone.util';
 import { assertCategoryMatchesGenders } from '../../common/utils/singles-seats.util';
 import { signTicketToken } from '../../common/utils/ticket-token.util';
-import { allocate, BookingsService, holdAvailableTo, randomCode, toSar } from '../bookings/bookings.service';
+import { isLinkedReturn } from '../../common/utils/linked-return.util';
+import { shareWhole, splitRoundOverLegs, spreadWhole } from '../../common/utils/money-split.util';
+import { BookingsService, holdAvailableTo, randomCode, toSar } from '../bookings/bookings.service';
 import { CashActor, CashService } from '../cash/cash.service';
 import { CollectionsService } from '../cash/collections.service';
 import { AddPassengersDto, AddPassengersQuoteDto } from './booking-additions.dto';
@@ -437,10 +439,14 @@ export class BookingAdditionsService {
     const chunks: number[] = [];
     for (let rest = count - here; rest > 0; rest -= chunk) chunks.push(Math.min(chunk, rest));
 
-    // A round journey costs the outbound's seat price once, shared by its two tickets, the same rule as a new sale.
+    // A round journey on the linked return costs the outbound's seat price once, shared by its two tickets; a return chosen on
+    // another trip is its own ticket at its own price. The same rules as a new sale.
     const units = legs.map((leg) => seatPricing(routedTrip(leg)).price);
+    const out = legs.find((leg) => leg.leg === 'OUTBOUND');
+    const back = legs.find((leg) => leg.leg === 'RETURN');
+    const linked = legs.length === 2 && !!out && !!back && (await isLinkedReturn(db, out.trip, back.trip));
     const transportFor = (persons: number) =>
-      legs.length === 2 ? allocate(units[0] * persons, units.map((unit) => unit * persons)) : units.map((unit) => unit * persons);
+      linked ? splitRoundOverLegs(units[legs.indexOf(out!)], persons, legs) : units.map((unit) => unit * persons);
     const housing = await Promise.all(legs.map((leg) => this.housingTerms(db, leg, legs)));
 
     const parts: Omit<Part, 'total' | 'vat'>[] = [];
@@ -472,7 +478,7 @@ export class BookingAdditionsService {
 
     const listTotal = parts.reduce((sum, part) => sum + part.listTotal, 0);
     const total = finalTotal === undefined ? listTotal : halalas(finalTotal);
-    const totals = allocate(total, listTotal > 0 ? parts.map((part) => part.listTotal) : parts.map(() => 1));
+    const totals = total === listTotal ? parts.map((part) => part.listTotal) : spreadWhole(total, parts.map((part) => part.listTotal));
     const vatRate = await this.invoices.vatRate(db);
     return {
       legs,

@@ -107,7 +107,9 @@ export class TicketCompensationService {
     });
     // Money handed back to the customer, so the books record it like any refund to the wallet.
     await this.ledger.walletRefund(tx, { bookingId: booking.id, amount, actorId: details.actor?.userId });
-    await tx.booking.update({ where: { id: booking.id }, data: { refundAmount: { increment: amount } } });
+    // An empty refund stays empty when incremented, so the sum is written whole.
+    const refunded = await tx.booking.findUnique({ where: { id: booking.id }, select: { refundAmount: true } });
+    await tx.booking.update({ where: { id: booking.id }, data: { refundAmount: (halalas(refunded?.refundAmount ?? 0) + halalas(amount)) / 100 } });
     // Points were credited on the whole payment; the share now handed back takes its points with it.
     await this.loyalty.withdrawEarned(tx, booking.id);
     await this.invoices.credit(tx, { bookingId: booking.id, amount: halalas(amount), reason: 'تعويض تذكرة موقوفة', actorId: details.actor?.userId });
@@ -167,7 +169,8 @@ export class TicketCompensationService {
       compensation: { is: null },
       tickets: { some: { isBoarded: false, status: 'CONFIRMED' } },
       user: { blockedAt: null },
-      trip: { tripStatus: 'COMPLETED', arrivalTime: { gte: switchedOnAt }, bookings: { some: { tickets: { some: { isBoarded: true } } } } },
+      // A trip nobody recorded leaving is closed by the clock, which says nothing of who missed it: money waits for an employee.
+      trip: { tripStatus: 'COMPLETED', liveStatus: { not: 'NOT_STARTED' }, arrivalTime: { gte: switchedOnAt }, bookings: { some: { tickets: { some: { isBoarded: true } } } } },
       // Nothing paid means nothing to give back.
       OR: [
         { payment: { status: { in: PAID_PAYMENT_STATUSES } } },

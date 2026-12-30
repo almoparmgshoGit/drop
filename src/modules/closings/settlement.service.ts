@@ -1,4 +1,5 @@
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import { hiddenJourneyIds } from '../../common/utils/trip-account-lock.util';
 import { CashTransferKind, GeneralExpenseCategory, Prisma } from '@prisma/client';
 import { InvoiceLedgerService } from '../../common/services/invoice-ledger.service';
 import { NotificationsService } from '../../common/services/notifications.service';
@@ -119,15 +120,16 @@ export class SettlementService {
    * Each column's revenue and costs over a period. A trip's revenue and its costs reach the columns whose bookings sold it,
    * by their share of its tickets, as posted when the trip's account was closed (TripProfitPosting): a trip not closed yet
    * adds nothing. Head-office costs are then shared by every column's share of the revenue.
+   * hidden: journeys locked by a number to whoever is reading; their sales, costs and profit are left out.
    */
-  async figures(from: string, to: string) {
+  async figures(from: string, to: string, hidden: ReadonlySet<string> = new Set()) {
     const range = riyadhDaysRange(from, to);
     if (!range) throw new BadRequestException('التاريخ غير صحيح');
     const days = { gte: new Date(`${from}T00:00:00Z`), lte: new Date(`${to}T00:00:00Z`) };
     const months = monthsFrom(from.slice(0, 7), to.slice(0, 7));
 
     const [trips, branches, vatRate] = await Promise.all([
-      this.accounts.list({ view: 'month', date: from, from, to }),
+      this.accounts.list({ view: 'month', date: from, from, to }, undefined, hidden),
       this.prisma.branch.findMany({ select: { id: true, name: true, isActive: true, cityRef: { select: { id: true, name: true, kind: true } } }, orderBy: { name: 'asc' } }),
       this.ledger.vatRate(this.prisma),
     ]);
@@ -149,7 +151,7 @@ export class SettlementService {
     // Accounts closed before profits were posted are posted now, dated when they were closed.
     await this.accounts.postMissing();
     const [postings, bookings, generals, custodies, fixedRows, runs, settlements, sessions, waivers] = await Promise.all([
-      this.prisma.tripProfitPosting.findMany({ where: { postedAt: range }, select: { columnKey: true, revenue: true, costs: true } }),
+      this.prisma.tripProfitPosting.findMany({ where: { postedAt: range, ...(hidden.size > 0 && { tripId: { notIn: [...hidden] } }) }, select: { columnKey: true, revenue: true, costs: true } }),
       legOf.size
         ? this.prisma.booking.findMany({
             where: { tripId: { in: [...legOf.keys()] } },
@@ -163,6 +165,7 @@ export class SettlementService {
               vatAmount: true,
               refundAmount: true,
               externalRefunded: true,
+              heldForCustomer: true,
               payment: { select: { amount: true, walletAmount: true, status: true } },
               collections: { select: { amount: true } },
               cashMovements: { where: { type: 'BOOKING_REFUND' }, select: { amount: true } },
@@ -287,8 +290,8 @@ export class SettlementService {
   }
 
   /** One branch's profit statement for a period, in riyals: the same rows and figures as the monthly settlement's column. */
-  async branchProfit(branchId: string, from: string, to: string) {
-    const data = await this.figures(from, to);
+  async branchProfit(branchId: string, from: string, to: string, hidden?: ReadonlySet<string>) {
+    const data = await this.figures(from, to, hidden);
     const f = data.figures.get(branchId) ?? zero();
     const value = (key: keyof Figures | 'net') => (key === 'net' ? netOf(f) : f[key]);
     return {
@@ -310,7 +313,7 @@ export class SettlementService {
   private async cashFlow(columns: Column[], range: { gte: Date; lt: Date }, withWaiting: boolean, cityIds: string[] | null = null) {
     const hasMarketers = columns.some((column) => column.kind === 'MARKETERS');
     const [collections, online, remitted, marketerSettled, marketerHeld, waivers] = await Promise.all([
-      this.prisma.bookingCollection.groupBy({ by: ['branchId', 'method'], where: { createdAt: range }, _sum: { amount: true } }),
+      this.prisma.bookingCollection.groupBy({ by: ['branchId', 'method'], where: { createdAt: range, carriedBookingId: null }, _sum: { amount: true } }),
       this.prisma.paymentTransaction.aggregate({ where: { type: 'CHARGE', status: 'SUCCEEDED', processedById: null, createdAt: range }, _sum: { amount: true } }),
       this.remittances.periodFigures(range),
       // Marketers' custody reaches the company by cash at a branch (that branch's cash), a bank transfer, or off their commission.
@@ -414,7 +417,7 @@ export class SettlementService {
   }
 
   async monthly(month = riyadhDate(new Date()).slice(0, 7), actor?: ScopedActor, cityId?: string | null) {
-    const view = await this.monthlyView(month);
+    const view = await this.monthlyView(month, await this.hiddenIn(`${month}-01`, lastDayOf(month), actor));
     const visible = await this.visibleScope(actor, cityId);
     if (!visible) return view;
     // Only the columns in reach, with the totals and headline figures worked out from them alone.
@@ -453,7 +456,16 @@ export class SettlementService {
     };
   }
 
-  private async monthlyView(month: string) {
+  /** The journeys locked to someone that would show in a period: run in it, or with a profit posted in it. */
+  private async hiddenIn(from: string, to: string, actor?: ScopedActor): Promise<Set<string>> {
+    const hidden = await hiddenJourneyIds(this.prisma, actor);
+    const range = hidden.size ? riyadhDaysRange(from, to) : null;
+    if (!range) return new Set();
+    const rows = await this.prisma.trip.findMany({ where: { id: { in: [...hidden] }, OR: [{ departureTime: range }, { profitPostings: { some: { postedAt: range } } }] }, select: { id: true } });
+    return new Set(rows.map((row) => row.id));
+  }
+
+  private async monthlyView(month: string, hidden: ReadonlySet<string> = new Set()) {
     const today = riyadhDate(new Date());
     const from = `${month}-01`;
     const to = lastDayOf(month);
@@ -463,13 +475,14 @@ export class SettlementService {
     const { closing, approval } = await this.standing(month);
 
     const saved = (closing?.report as { settlement?: Record<string, unknown> } | null)?.settlement;
-    const data = await this.figures(from, to);
+    const data = await this.figures(from, to, hidden);
     const live = {
       kpis: this.kpis(data, month, today),
       statement: this.statement(data),
       cashFlow: await this.cashFlow(data.columns, range, true),
     };
-    const steps = await this.steps(month, data, today);
+    // What holds the month back is checked on every trip, whoever reads it; only the sums they see leave the locked ones out.
+    const steps = await this.steps(month, hidden.size ? await this.figures(from, to) : data, today, hidden);
     const blocking = steps.filter((step) => step.state === 'todo');
     return {
       month,
@@ -483,8 +496,10 @@ export class SettlementService {
       state: approval ? 'LOCKED' : closing ? 'AWAITING_OWNER' : 'OPEN',
       closing: closing && { id: closing.id, number: closing.number, createdAt: closing.createdAt, createdByName: closing.createdByName, note: closing.note },
       ownerApproval: approval && { approvedByName: approval.approvedByName, approvedAt: approval.approvedAt },
-      // Once approved, the month reads as it was approved; the steps stay live so a later change still shows.
-      ...(saved ? { kpis: saved.kpis, statement: saved.statement, cashFlow: saved.cashFlow, frozen: true } : { ...live, frozen: false }),
+      lockedTrips: hidden.size,
+      // Once approved, the month reads as it was approved; the steps stay live so a later change still shows. The approved
+      // totals hold the locked trips' profit, so whoever may not see them reads the month worked out without them.
+      ...(saved && !hidden.size ? { kpis: saved.kpis, statement: saved.statement, cashFlow: saved.cashFlow, frozen: true } : { ...live, frozen: false }),
       steps,
       canApprove: ended && !closing && blocking.length === 0,
       blockers: blocking.map((step) => step.title),
@@ -505,7 +520,7 @@ export class SettlementService {
   }
 
   /** The eight checks of the month. A "todo" step holds the approval back; a "review" step is shown but does not. */
-  private async steps(month: string, data: Awaited<ReturnType<SettlementService['figures']>>, today: string): Promise<Step[]> {
+  private async steps(month: string, data: Awaited<ReturnType<SettlementService['figures']>>, today: string, hidden: ReadonlySet<string> = new Set()): Promise<Step[]> {
     const from = `${month}-01`;
     const to = lastDayOf(month);
     const range = riyadhDaysRange(from, to)!;
@@ -587,7 +602,7 @@ export class SettlementService {
     });
 
     // 4. What customers still owe.
-    const owing = data.trips.filter((trip) => trip.remaining > 0 && riyadhDate(new Date(trip.departureTime)) < today);
+    const owing = data.trips.filter((trip) => !hidden.has(trip.id) && trip.remaining > 0 && riyadhDate(new Date(trip.departureTime)) < today);
     const owed = owing.reduce((sum, trip) => sum + halalas(trip.remaining), 0);
     steps.push({
       key: 'remaining',
@@ -755,10 +770,12 @@ export class SettlementService {
     const current = this.periodOf(period, month);
     const previous = this.periodOf(period, current.previous);
     const lastYear = this.periodOf(period, current.lastYear);
-    const [now, before, yearAgo, closings] = await Promise.all([
-      this.figures(current.from, current.to).then(shape),
-      this.figures(previous.from, previous.to).then(shape),
-      this.figures(lastYear.from, lastYear.to).then(shape),
+    const hidden = await hiddenJourneyIds(this.prisma, actor);
+    const [lockedNow, now, before, yearAgo, closings] = await Promise.all([
+      this.hiddenIn(current.from, current.to, actor),
+      this.figures(current.from, current.to, hidden).then(shape),
+      this.figures(previous.from, previous.to, hidden).then(shape),
+      this.figures(lastYear.from, lastYear.to, hidden).then(shape),
       this.prisma.accountClosing.findMany({
         where: { voidedAt: null, kind: 'COMPREHENSIVE', period: 'MONTH', fromDate: { gte: new Date(`${current.from}T00:00:00Z`), lte: new Date(`${current.to}T00:00:00Z`) } },
         select: { fromDate: true },
@@ -811,6 +828,7 @@ export class SettlementService {
         yearChange: percent(nowTotal.revenue - yearAgoTotal.revenue, yearAgoTotal.revenue),
       },
       rows: shownRows,
+      lockedTrips: lockedNow.size,
       estimated: estimated.map((key) => ({ key, label: monthName(key) })),
     };
   }

@@ -11,6 +11,7 @@ import { recordIntercityDue } from '../../common/utils/intercity.util';
 import { journeyLegs, legOwed } from '../../common/utils/journey-money.util';
 import { PAID_PAYMENT_STATUSES, paymentFigures } from '../../common/utils/payment.util';
 import { riyadhDayRange, startOfRiyadhDay } from '../../common/utils/time.util';
+import { awaitsDecision, countJourneys, DECISION_MODE_LABELS, DECISION_MODE_SHORT, decisionCode, suggestedEmployeeOf, tripEndedAt } from '../../common/utils/uncollected.util';
 import { toHalalas, toSar } from '../bookings/bookings.service';
 import { CashActor, CashService } from './cash.service';
 import { assertBranchInScope, bookingInScope, bookingWhere, branchIdWhere, loadScopeFor } from '../../common/utils/permission-scope.util';
@@ -27,7 +28,7 @@ const TX_OPTIONS = { maxWait: 10_000, timeout: 30_000 };
 const COLLECTIBLE: BookingStatus[] = ['PENDING', 'CONFIRMED', 'BOARDED'];
 /** A marketer's booking still waiting for a cashier's approval is not owed yet. */
 const NOT_AWAITING_APPROVAL: Prisma.BookingWhereInput = { OR: [{ marketerApproval: null }, { marketerApproval: { not: 'PENDING' } }] };
-const PAYMENT_METHOD: Record<CollectionMethod, string> = { CASH: 'cash', NETWORK: 'network', TRANSFER: 'transfer', SALARY_DEDUCTION: 'salary_deduction' };
+const PAYMENT_METHOD: Record<CollectionMethod, string> = { CASH: 'cash', NETWORK: 'network', TRANSFER: 'transfer', SALARY_DEDUCTION: 'salary_deduction', ONLINE: 'online' };
 
 const periodFilter = (period: CollectionPeriod, now: Date): Prisma.DateTimeFilter | undefined => {
   const today = startOfRiyadhDay(now);
@@ -58,6 +59,21 @@ const phoneDigits = (text: string) => {
   return digits.startsWith('966') ? digits.slice(3) : digits.replace(/^0/, '');
 };
 
+/** «القرار» on a row: what was decided on its unpaid balance, on whom, by whom and when. */
+export type DecisionBrief = {
+  id: string;
+  code: string;
+  mode: string;
+  modeLabel: string;
+  modeShort: string;
+  amountDue: number;
+  deducted: number;
+  waived: number;
+  employeeName: string | null;
+  decidedByName: string | null;
+  decidedAt: Date;
+};
+
 type ListRow = {
   journey: string | null;
   /** Names, phones and references of the row, lowered, for the search box. */
@@ -75,7 +91,13 @@ type ListRow = {
   /** Who made each leg's booking and who collected on it so far, each name once. */
   createdBy: string[];
   collectedBy: string[];
+  /** When its last trip ended. */
+  finishedAt: Date;
 };
+
+/** How long a booking closed by a decision stays in the past-trips list; every decision stays in «قُرر فيها». */
+const DECIDED_SHOWN_DAYS = 60;
+const DECIDED_CAP = 500;
 
 /** The most assigned records read at once for «المسندة لي» and for the assignment report; past it the answer says it was cut. */
 const ASSIGNED_CAP = 5000;
@@ -108,10 +130,42 @@ function mergeJourneys<T extends ListRow>(rows: T[]): T[] {
     lead.createdBy = [...new Set([...lead.createdBy, ...row.createdBy])];
     lead.collectedBy = [...new Set([...lead.collectedBy, ...row.collectedBy])];
     lead.passengerCount = Math.max(lead.passengerCount, row.passengerCount);
+    if (row.finishedAt > lead.finishedAt) lead.finishedAt = row.finishedAt;
     lead.searchText = `${lead.searchText} ${row.searchText}`;
   }
   return merged;
 }
+
+/** What a row of the list reads from a booking. */
+const ROW_SELECT = {
+  id: true,
+  bookingReference: true,
+  groupReference: true,
+  customPackageId: true,
+  packageId: true,
+  totalPrice: true,
+  branchId: true,
+  source: true,
+  status: true,
+  marketerApproval: true,
+  createdById: true,
+  createdByName: true,
+  collectionAssigneeId: true,
+  collectionAssigneeName: true,
+  collectionAssignedByName: true,
+  collectionAssignedAt: true,
+  collectionAssignNote: true,
+  // Today's names of the accounts; the copied names stand in when an account is gone.
+  collectionAssignee: { select: { name: true } },
+  collectionAssignedBy: { select: { name: true } },
+  branch: { select: { name: true } },
+  user: { select: { phone: true, name: true } },
+  trip: { select: { id: true, tripCode: true, departureTime: true, arrivalTime: true, estimatedArrivalAt: true, tripStatus: true, origin: true, destination: true } },
+  passengers: { where: { cancelled: false }, select: { fullName: true, phone: true, seatNumber: true }, orderBy: { seatNumber: 'asc' } },
+  payment: { select: { amount: true, walletAmount: true, status: true, followUpNote: true } },
+  collections: { select: { amount: true, createdByName: true }, orderBy: { createdAt: 'asc' } },
+} satisfies Prisma.BookingSelect;
+type RowBooking = Prisma.BookingGetPayload<{ select: typeof ROW_SELECT }>;
 
 @Injectable()
 export class CollectionsService {
@@ -146,41 +200,16 @@ export class CollectionsService {
       ...(departure && { trip: { departureTime: departure } }),
     };
 
-    const select = {
-      id: true,
-      bookingReference: true,
-      groupReference: true,
-      customPackageId: true,
-      packageId: true,
-      totalPrice: true,
-      branchId: true,
-      source: true,
-      createdByName: true,
-      collectionAssigneeId: true,
-      collectionAssigneeName: true,
-      collectionAssignedByName: true,
-      collectionAssignedAt: true,
-      collectionAssignNote: true,
-      // Today's names of the accounts; the copied names stand in when an account is gone.
-      collectionAssignee: { select: { name: true } },
-      collectionAssignedBy: { select: { name: true } },
-      branch: { select: { name: true } },
-      user: { select: { phone: true, name: true } },
-      trip: { select: { id: true, tripCode: true, departureTime: true, origin: true, destination: true } },
-      passengers: { where: { cancelled: false }, select: { fullName: true, phone: true, seatNumber: true }, orderBy: { seatNumber: 'asc' } },
-      payment: { select: { amount: true, walletAmount: true, status: true, followUpNote: true } },
-      collections: { select: { amount: true, createdByName: true }, orderBy: { createdAt: 'asc' } },
-    } satisfies Prisma.BookingSelect;
     const [totals, inPeriod, overdue] = await Promise.all([
       this.prisma.booking.aggregate({ where, _sum: { totalPrice: true } }),
       this.prisma.booking.findMany({
         where: { ...where, payment: { status: { notIn: PAID_PAYMENT_STATUSES } } },
         orderBy: [{ trip: { departureTime: 'asc' } }, { createdAt: 'asc' }],
-        select,
+        select: ROW_SELECT,
       }),
       this.prisma.booking.findMany({
         where: { AND: [scope, NOT_AWAITING_APPROVAL], status: { in: COLLECTIBLE }, trip: { departureTime: periodFilter('overdue', now) }, payment: { status: { notIn: PAID_PAYMENT_STATUSES } } },
-        select: { payment: { select: { amount: true, walletAmount: true, status: true } }, collections: { select: { amount: true } } },
+        select: { id: true, groupReference: true, payment: { select: { amount: true, walletAmount: true, status: true } }, collections: { select: { amount: true } } },
       }),
     ]);
     // A booking is owed as one total: its other records (the return, a package's legs) join the row even when their
@@ -189,13 +218,21 @@ export class CollectionsService {
     const siblings = groups.length
       ? await this.prisma.booking.findMany({
           where: { groupReference: { in: groups }, id: { notIn: inPeriod.map((booking) => booking.id) }, AND: [NOT_AWAITING_APPROVAL], status: { in: COLLECTIBLE }, payment: { status: { notIn: PAID_PAYMENT_STATUSES } } },
-          select,
+          select: ROW_SELECT,
         })
       : [];
     const unpaid = [...inPeriod, ...siblings];
+    // A decision covers the whole booking, so its paid and reviewed records count too when asking whether all its trips ended.
+    const allLegs = groups.length
+      ? await this.prisma.booking.findMany({
+          where: { groupReference: { in: groups }, status: { not: 'CANCELLED' } },
+          select: { groupReference: true, status: true, marketerApproval: true, trip: { select: { tripStatus: true } } },
+        })
+      : [];
+    const legsOfGroup = new Map<string, typeof allLegs>();
+    for (const leg of allLegs) legsOfGroup.set(leg.groupReference!, [...(legsOfGroup.get(leg.groupReference!) ?? []), leg]);
 
-    const rows = unpaid
-      .map((booking) => {
+    const toRow = (booking: RowBooking) => {
         const figures = paymentFigures(booking.payment, booking.collections);
         const passenger = booking.passengers[0];
         const booker = booking.createdByName ?? (booking.source === 'APP' ? 'التطبيق' : booking.branch?.name ?? 'غير محدد');
@@ -246,9 +283,14 @@ export class CollectionsService {
             assigneeName,
             ...booking.passengers.flatMap((p) => [p.fullName, p.phone && phoneDigits(p.phone)]),
           ].filter(Boolean).join(' ').toLowerCase(),
+          /** Its trips are all over and it still owes: «اتخاذ قرار» is open on it, as in «غير محصّل بعد الرحلة». */
+          awaitingDecision: awaitsDecision((booking.groupReference && legsOfGroup.get(booking.groupReference)) || [booking]),
+          finishedAt: tripEndedAt(booking.trip),
+          suggestedEmployee: suggestedEmployeeOf(booking),
+          decision: null as DecisionBrief | null,
         };
-      })
-      .filter((row) => row.remaining > 0);
+    };
+    const rows = unpaid.map(toRow).filter((row) => row.remaining > 0);
 
     const remaining = rows.reduce((sum, row) => sum + toHalalas(row.remaining), 0);
     const total = toHalalas(totals._sum.totalPrice ?? 0);
@@ -270,7 +312,11 @@ export class CollectionsService {
       matches(row) && (query.state === 'unpaid' ? !row.hasPaidAnything : query.state === 'partial' ? row.hasPaidAnything : true),
     );
     const stageCounts = Object.fromEntries(STAGE_KEYS.map((key) => [key, searched.filter((row) => row.stage === key).length]));
-    const journeys = query.stage && query.stage !== 'all' ? searched.filter((row) => row.stage === query.stage) : searched;
+    const journeys = query.stage && query.stage !== 'all' ? searched.filter((row) => row.stage === query.stage) : [...searched];
+    // Closed by a decision, they owe nothing: after the ones still waiting, and in no total.
+    const wantsDecided = !!query.decided && !query.state && ['overdue', 'all'].includes(query.period ?? 'week') && (!query.stage || ['all', 'overdue'].includes(query.stage));
+    const decided = wantsDecided ? await this.decidedRows(scope, now, toRow) : [];
+    journeys.push(...decided.filter(matches));
     const page = query.page ?? 1;
     return {
       summary: {
@@ -279,7 +325,8 @@ export class CollectionsService {
         collected: toSar(collected),
         rate: total > 0 ? Math.round((collected / total) * 1000) / 10 : null,
         nearest: nearest ?? null,
-        overdueCount: overdue.filter((row) => paymentFigures(row.payment, row.collections).remaining > 0).length,
+        // One booking is one alert, however many records (outbound, return) still owe.
+        overdueCount: countJourneys(overdue.filter((row) => paymentFigures(row.payment, row.collections).remaining > 0)),
       },
       items: journeys.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE).map(({ journey, searchText, ...row }) => row),
       total: journeys.length,
@@ -287,6 +334,44 @@ export class CollectionsService {
       stageCounts: { all: searched.length, ...stageCounts },
       page,
     };
+  }
+
+  /** The recent decisions on bookings of past trips, each as a row of the list with nothing left to collect. */
+  private async decidedRows<R extends ListRow & { decision: DecisionBrief | null; finishedAt: Date }>(
+    scope: Prisma.BookingWhereInput,
+    now: Date,
+    toRow: (booking: RowBooking) => R,
+  ) {
+    const decisions = await this.prisma.uncollectedDecision.findMany({
+      where: { status: 'DECIDED', decidedAt: { gte: new Date(now.getTime() - DECIDED_SHOWN_DAYS * DAY_MS) }, booking: scope },
+      orderBy: { decidedAt: 'desc' },
+      take: DECIDED_CAP,
+      select: { id: true, number: true, mode: true, bookingId: true, bookingIds: true, amountDue: true, deducted: true, waived: true, employeeName: true, decidedByName: true, decidedAt: true },
+    });
+    if (decisions.length === 0) return [];
+    const bookings = await this.prisma.booking.findMany({ where: { id: { in: decisions.flatMap((row) => row.bookingIds) } }, select: ROW_SELECT });
+    const byId = new Map(bookings.map((booking) => [booking.id, booking]));
+    return decisions.flatMap((decision) => {
+      const records = decision.bookingIds.map((id) => byId.get(id)).filter((booking) => !!booking);
+      if (records.length === 0) return [];
+      // One decision is one row, whether or not its records share a group.
+      const [row] = mergeJourneys(records.map((booking) => ({ ...toRow(booking), journey: decision.id })));
+      const brief: DecisionBrief = {
+        id: decision.id,
+        code: decisionCode(decision.number),
+        mode: decision.mode,
+        modeLabel: DECISION_MODE_LABELS[decision.mode] ?? decision.mode,
+        modeShort: DECISION_MODE_SHORT[decision.mode] ?? decision.mode,
+        amountDue: Number(decision.amountDue),
+        deducted: Number(decision.deducted),
+        waived: Number(decision.waived),
+        employeeName: decision.employeeName,
+        decidedByName: decision.decidedByName,
+        decidedAt: decision.decidedAt,
+      };
+      const settled = toHalalas(decision.deducted) + toHalalas(decision.waived);
+      return [{ ...row, paid: toSar(toHalalas(row.price) - settled), remaining: 0, awaitingDecision: false, stage: 'overdue' as Stage, decision: brief }];
+    });
   }
 
   /** A booking in the collector's reach is collected; the cash goes into the collector's own box under their name. */

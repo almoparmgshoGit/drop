@@ -210,6 +210,9 @@ describe('Realtime delivery', () => {
       const { trip, passenger, booking, crew } = await setup();
       const socket = await connected(passenger.accessToken);
       await subscribe(socket, booking.id);
+      const started = next(socket, 'trip:changed');
+      await request(http()).post(`${API}/tickets/trips/${trip.id}/start`).set(crew.auth).expect(201);
+      expect(await started).toEqual({ tripId: trip.id });
       const changed = next(socket, 'trip:changed');
       await request(http()).post(`${API}/tickets/trips/${trip.id}/status`).set(crew.auth).send({ status: 'ON_ROAD' }).expect(201);
       expect(await changed).toEqual({ tripId: trip.id });

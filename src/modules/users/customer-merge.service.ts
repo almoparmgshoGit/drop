@@ -182,6 +182,7 @@ export class CustomerMergeService {
         bookings: (await tx.booking.updateMany({ where, data: { userId: primaryId } })).count,
         walletTransactions: (await tx.walletTransaction.updateMany({ where, data: { userId: primaryId } })).count,
         loyaltyTransactions: (await tx.loyaltyTransaction.updateMany({ where, data: { userId: primaryId } })).count,
+        walletDepositRequests: (await tx.walletDepositRequest.updateMany({ where: { customerId: duplicateId }, data: { customerId: primaryId } })).count,
         complaints: (await tx.customerComplaint.updateMany({ where, data: { userId: primaryId } })).count,
         notifications: (await tx.notification.updateMany({ where, data: { userId: primaryId } })).count,
         messageDeliveries: (await tx.messageDelivery.updateMany({ where, data: { userId: primaryId } })).count,

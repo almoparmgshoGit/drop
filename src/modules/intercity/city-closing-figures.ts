@@ -42,6 +42,7 @@ export async function cityClosingFigures(db: Db, cityId: string, month: string) 
         status: true,
         refundAmount: true,
         externalRefunded: true,
+        heldForCustomer: true,
         payment: { select: { amount: true, walletAmount: true, status: true } },
         collections: { select: { amount: true } },
         cashMovements: { where: { type: 'BOOKING_REFUND' }, select: { amount: true } },

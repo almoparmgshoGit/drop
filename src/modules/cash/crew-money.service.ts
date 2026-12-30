@@ -1,4 +1,5 @@
 import { ConflictException, ForbiddenException, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { assertTripUnlocked } from '../../common/utils/trip-account-lock.util';
 import { Prisma, TripIncomeType } from '@prisma/client';
 import { formatSar } from '../../common/services/notifications.service';
 import { PrismaService } from '../../common/services/prisma.service';
@@ -265,6 +266,8 @@ export class CrewMoneyService {
       if (!found || (!asOffice && found.createdById !== actor.userId)) throw new NotFoundException('هذا الإيراد غير موجود');
       // The office voids on the trips of its cities only (Trip.ownerCityId; 2026-12-13).
       if (asOffice && !canReachTrip(await completeScopeUser(tx, actor), found.trip)) throw new NotFoundException('هذا الإيراد غير موجود');
+      // Outside the transaction's client, so a refusal still leaves its line in the lock's log.
+      if (asOffice) await assertTripUnlocked(this.prisma, actor, found.tripId);
       if (found.voidedAt) throw new ConflictException('هذا الإيراد ملغى مسبقًا');
       if (found.trip.financeClosedAt) throw new ConflictException('أُقفلت حسابات هذه الرحلة، فلا يمكن إلغاء إيرادها');
       if (!asOffice && Date.now() - found.createdAt.getTime() > SELF_VOID_MS) throw new ForbiddenException('مضى وقت الإلغاء من التطبيق، اطلب من المكتب إلغاءه');

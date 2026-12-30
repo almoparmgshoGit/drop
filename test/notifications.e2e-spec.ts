@@ -1,7 +1,7 @@
 import { INestApplication } from '@nestjs/common';
 import * as request from 'supertest';
 import { PrismaService } from '../src/common/services/prisma.service';
-import { API, createStaff, createTestApp, loginPassenger, loginStaff, openBoarding, resetDatabase, tripPayload } from './helpers';
+import { API, cashierKeys, createStaff, createTestApp, loginPassenger, loginStaff, openBoarding, resetDatabase, tripPayload } from './helpers';
 
 describe('Notifications (e2e)', () => {
   let app: INestApplication;
@@ -304,9 +304,15 @@ describe('Notifications (e2e)', () => {
     let rankCounter = 0;
 
     /** A signed-in employee whose rank holds exactly these permissions. */
-    const employee = async (permissions: string[]) => {
-      const rank = await prisma.rank.create({ data: { name: `رتبة ${++rankCounter}`, role: 'STAFF', jobId: 'job-office', permissions } });
+    let branchId: string;
+    beforeAll(async () => {
+      branchId = (await prisma.branch.create({ data: { name: 'فرع المراسلات' } })).id;
+    });
+    /** All work at one branch: a message reaches the sender's own branch. */
+    const employee = async (permissions: string[], branch = branchId) => {
+      const rank = await prisma.rank.create({ data: { name: `رتبة ${++rankCounter}`, role: 'STAFF', jobId: 'job-office', permissions: cashierKeys(permissions) } });
       const user = await createStaff(prisma, 'STAFF', undefined, rank.id);
+      await prisma.user.update({ where: { id: user.id }, data: { branchId: branch } });
       return { user, session: await loginStaff(app, user.phone) };
     };
     const send = (session: any, body: object) => request(http()).post(`${API}/notifications/staff-messages`).set(session.auth).send({ title: 'اجتماع', body: 'الساعة 5', ...body });
@@ -316,8 +322,12 @@ describe('Notifications (e2e)', () => {
       const sender = await employee(['bookings.view', 'notifications.send']);
       const colleague = await employee(['cancellations.review']);
       const outsider = await employee(['hotels.view']);
+      const elsewhere = await employee(['cancellations.review'], (await prisma.branch.create({ data: { name: 'فرع مراسلات آخر' } })).id);
 
+      // The general manager is in every section, and is reached here as staff of the sender's branch.
+      await prisma.user.update({ where: { id: adminUser.id }, data: { branchId } });
       const sent = await send(sender.session, { section: SECTION }).expect(201);
+      await prisma.user.update({ where: { id: adminUser.id }, data: { branchId: null } });
       expect(sent.body.recipients).toBeGreaterThanOrEqual(2);
 
       const [message] = await messagesOf(colleague.user.id);
@@ -327,6 +337,7 @@ describe('Notifications (e2e)', () => {
       expect(message.body).toContain(SECTION);
       expect(await messagesOf(adminUser.id)).toHaveLength(1);
       expect(await messagesOf(outsider.user.id)).toHaveLength(0);
+      expect(await messagesOf(elsewhere.user.id)).toHaveLength(0);
       expect(await messagesOf(sender.user.id)).toHaveLength(0);
     });
 

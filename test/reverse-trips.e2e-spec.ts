@@ -3,7 +3,7 @@ import * as request from 'supertest';
 import { PrismaService } from '../src/common/services/prisma.service';
 import { TripsService } from '../src/modules/trips/trips.service';
 import { BookingCancellationService } from '../src/common/services/booking-cancellation.service';
-import { API, createStaff, createTestApp, loginPassenger, loginStaff, resetDatabase, tripPayload } from './helpers';
+import { API, createStaff, createTestApp, loginPassenger, loginStaff, nextPhone, resetDatabase, tripPayload } from './helpers';
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -65,6 +65,16 @@ describe('Reverse trips (e2e)', () => {
     return { user, booking: res.body.bookings[0] };
   };
 
+  /**
+   * A booking that rides back on the outbound's own ticket: one saved before bookings recorded their direction. A booking the
+   * app makes now on the way there alone is ذهاب فقط and never rides back; its round trips hold a ticket for each way.
+   */
+  const bookRider = async (tripId: string, seats: string[]) => {
+    const made = await book(tripId, seats);
+    await prisma.booking.update({ where: { id: made.booking.id }, data: { kind: null } });
+    return made;
+  };
+
   const openReverse = async (tripId: string, body: Record<string, unknown> = {}) =>
     (await request(http()).post(`${API}/trips/${tripId}/open-reverse`).set(admin.auth).send({ boardingPointName: 'فندق العزيزية', ...body }).expect(201)).body;
 
@@ -89,7 +99,7 @@ describe('Reverse trips (e2e)', () => {
   describe('a round trip passenger riding back', () => {
     const riding = async () => {
       const trip = await createOutbound('ROUND_TRIP');
-      const { user, booking } = await book(trip.id, ['1', '2']);
+      const { user, booking } = await bookRider(trip.id, ['1', '2']);
       const reverse = await openReverse(trip.id);
       const supervisor = await createStaff(prisma, 'STAFF', undefined, 'rank-supervisor');
       await prisma.tripSupervisor.create({ data: { tripId: reverse.id, userId: supervisor.id, isPrimary: true } });
@@ -167,8 +177,8 @@ describe('Reverse trips (e2e)', () => {
     it('is told about the way back in its own words', async () => {
       const { reverse, user, session } = await riding();
       await opensBoardingNow(reverse.id);
-      const point = (await prisma.boardingPoint.findFirstOrThrow({ where: { tripId: reverse.id } })).id;
-      await request(http()).post(`${API}/tickets/trips/${reverse.id}/status`).set(session.auth).send({ status: 'AT_POINT', boardingPointId: point });
+      // Starting the trip puts the bus at its first point.
+      await request(http()).post(`${API}/tickets/trips/${reverse.id}/start`).set(session.auth).expect(201);
       const notified = await prisma.notification.findFirst({ where: { userId: user.user.id, event: 'BUS_AT_YOUR_POINT' } });
       expect(notified?.body).toContain('فندق العزيزية');
     });
@@ -227,8 +237,6 @@ describe('Reverse trips (e2e)', () => {
       await book(trip.id, ['1', '2']);
       const reverse = await openReverse(trip.id);
 
-      await edit(reverse.id, { busId: second.body.id }).expect(409);
-
       const driver = await createStaff(prisma, 'DRIVER');
       await edit(trip.id, { busId: second.body.id, driverIds: [driver.id] }).expect(200);
       const followed = await prisma.trip.findUniqueOrThrow({ where: { id: reverse.id }, include: { drivers: true } });
@@ -242,12 +250,18 @@ describe('Reverse trips (e2e)', () => {
       await edit(trip.id, { driverIds: [newest.id] }).expect(200);
       const kept = await prisma.tripDriver.findMany({ where: { tripId: reverse.id } });
       expect(kept.map((d) => d.userId)).toEqual([own.id]);
+
+      // The same for a bus of its own: the outbound's changes no longer reach it.
+      const third = (await request(http()).post(`${API}/buses`).set(admin.auth).send({ plateNumber: `ص ${Date.now()}`, model: 'مان' }).expect(201)).body;
+      await edit(reverse.id, { busId: third.id }).expect(200);
+      await edit(trip.id, { busId: first.body.id }).expect(200);
+      expect((await prisma.trip.findUniqueOrThrow({ where: { id: reverse.id } })).busId).toBe(third.id);
     });
 
     it('lets a bus be replaced once the outbound has left, for that way only', async () => {
       const replacement = (await request(http()).post(`${API}/buses`).set(admin.auth).send({ plateNumber: `ت ${Date.now()}`, model: 'مان' }).expect(201)).body;
       const trip = await createOutbound('ROUND_TRIP');
-      await book(trip.id, ['5', '6']);
+      await bookRider(trip.id, ['5', '6']);
       const reverse = await openReverse(trip.id);
       await prisma.trip.update({ where: { id: trip.id }, data: { departureTime: new Date(Date.now() - HOUR), arrivalTime: new Date(Date.now() + 30 * DAY), estimatedArrivalAt: new Date(Date.now() + HOUR) } });
 
@@ -263,7 +277,7 @@ describe('Reverse trips (e2e)', () => {
   describe('cancelling and opening again', () => {
     it('protects riders from a silent cancellation, tells them when it goes ahead, and can reopen', async () => {
       const trip = await createOutbound('ROUND_TRIP');
-      const { user } = await book(trip.id, ['26']);
+      const { user } = await bookRider(trip.id, ['26']);
       const reverse = await openReverse(trip.id);
       await book(reverse.id, ['27']);
 
@@ -284,17 +298,23 @@ describe('Reverse trips (e2e)', () => {
       expect(reopened.boardingPoints.map((p: any) => p.name)).toEqual(['نقطة جديدة']);
       const { booking } = await book(reverse.id, ['27']);
       expect(booking.status).toBe('CONFIRMED');
-      expect(await prisma.seat.findFirstOrThrow({ where: { tripId: trip.id, seatNumber: '27' } })).toMatchObject({ isBooked: true });
+      // Riding only the way back, they were never on the way there: seat 27 stays on sale on it.
+      expect(await prisma.seat.findFirstOrThrow({ where: { tripId: trip.id, seatNumber: '27' } })).toMatchObject({ isBooked: false });
     });
 
-    it('corrects a wrong direction through a cancellation', async () => {
+    it('corrects a wrong direction through a cancellation, while nothing is sold on the way there', async () => {
       const trip = await createOutbound('ONE_WAY');
-      await book(trip.id, ['1', '2']);
       const reverse = await openReverse(trip.id);
-      await edit(trip.id, { direction: 'ROUND_TRIP' }).expect(409);
-
+      const turn = () => edit(trip.id, { direction: 'ROUND_TRIP' });
+      expect((await turn().expect(409)).body.message).toContain('رحلة عكسية مفتوحة');
       await request(http()).post(`${API}/trips/${reverse.id}/cancel`).set(admin.auth).send({}).expect(201);
-      await edit(trip.id, { direction: 'ROUND_TRIP' }).expect(200);
+
+      // What was sold depends on the direction, so a sale holds it until cancelled.
+      const sold = await book(trip.id, ['1', '2']);
+      expect((await turn().expect(409)).body.message).toContain('بعد بيع مقاعد');
+      await request(http()).post(`${API}/bookings/${sold.booking.id}/admin-cancel`).set(admin.auth).send({ note: 'قرار' }).expect(201);
+      await turn().expect(200);
+      await bookRider(trip.id, ['1', '2']);
       const reopened = await openReverse(trip.id);
       expect(reopened.availableSeats).toBe(47);
     });
@@ -331,9 +351,16 @@ describe('Reverse trips (e2e)', () => {
 
       const reverse = await prisma.trip.findFirstOrThrow({ where: { reverseOfTripId: trip.id } });
       expect(reverse.totalSeats).toBe(trip.totalSeats);
-      // A seat the outbound sells afterwards is kept for its passenger on the way back.
+      const available = async (id: string) => (await prisma.trip.findUniqueOrThrow({ where: { id } })).availableSeats;
+      // A ذهاب فقط passenger gets off there: the seat is still sold on the way back.
       await book(trip.id, ['26']);
-      expect((await prisma.trip.findUniqueOrThrow({ where: { id: reverse.id } })).availableSeats).toBe(trip.totalSeats - 1);
+      expect([await available(trip.id), await available(reverse.id)]).toEqual([trip.totalSeats - 1, trip.totalSeats]);
+      // A round trip takes its seat both ways, once each.
+      const traveller = await loginPassenger(app);
+      await request(http()).post(`${API}/bookings`).set(traveller.auth)
+        .send({ paymentMethod: 'mada', category: 'SINGLES', legs: [{ tripId: trip.id, seats: ['27'] }, { tripId: reverse.id, seats: ['27'] }], passengers: [{ fullName: 'راكب ذهاب وعودة' }] })
+        .expect(201);
+      expect([await available(trip.id), await available(reverse.id)]).toEqual([trip.totalSeats - 2, trip.totalSeats - 1]);
     });
   });
 
@@ -379,9 +406,9 @@ describe('Reverse trips (e2e)', () => {
   describe('the reverse screen', () => {
     it('counts real bookings, not seats closed by the link', async () => {
       const trip = await createOutbound('ROUND_TRIP');
-      await book(trip.id, ['26']);
+      await bookRider(trip.id, ['26']);
+      await bookRider(trip.id, ['27']);
       const reverse = await openReverse(trip.id);
-      await book(trip.id, ['27']);
       await book(reverse.id, ['28']);
       await edit(reverse.id, { price: 200 }).expect(200);
 
@@ -493,14 +520,24 @@ describe('Reverse trips (e2e)', () => {
         .send(tripPayload({ origin: 'مكة المكرمة', destination: 'ينبع', departureTime, arrivalTime })).expect(201)).body;
       const seatOnReverse = () => prisma.seat.findFirstOrThrow({ where: { tripId: reverse.id, seatNumber: '30' } });
 
-      const customer = await loginPassenger(app);
-      const journey = (await request(http()).post(`${API}/bookings`).set(customer.auth)
-        .send({ paymentMethod: 'mada', category: 'SINGLES', legs: [{ tripId: trip.id, seats: ['30'] }, { tripId: later.id, seats: ['30'] }], passengers: [{ fullName: 'راكب يعود لاحقًا' }] })
-        .expect(201)).body;
+      // The app comes back only on the linked trip; the counter may send the customer home on any later one.
+      const branch = (await request(http()).post(`${API}/branches`).set(admin.auth).send({ name: 'فرع العودة' }).expect(201)).body;
+      await request(http()).post(`${API}/branch-bookings`).set(admin.auth)
+        .send({
+          branchId: branch.id,
+          kind: 'TRANSPORT_ROUND',
+          category: 'SINGLES',
+          legs: [{ leg: 'OUTBOUND', tripId: trip.id, seats: ['30'] }, { leg: 'RETURN', tripId: later.id, seats: ['30'] }],
+          customer: { name: 'راكب يعود لاحقًا', phone: nextPhone().replace('+966', '0'), nationality: 'مصري', city: 'جدة', gender: 'MALE', birthDate: '1990-01-01', idType: 'PASSPORT', idNumber: 'A7654321' },
+          passengers: [{ fullName: 'راكب يعود لاحقًا' }],
+          payments: [],
+          idempotencyKey: 'later-return',
+        })
+        .expect(201);
       // Coming home on the later trip, so seat 30 on this journey's way back can be sold to someone else.
       expect(await seatOnReverse()).toMatchObject({ isBooked: false });
 
-      const returnLeg = journey.bookings.find((booking: any) => booking.tripId === later.id);
+      const returnLeg = await prisma.booking.findFirstOrThrow({ where: { tripId: later.id } });
       await prisma.$transaction((tx) => app.get(BookingCancellationService).cancel(tx, returnLeg.id, { refundAmount: 0 }));
       // With that leg gone, the passenger rides back on the journey's own way back again.
       expect(await seatOnReverse()).toMatchObject({ isBooked: true });

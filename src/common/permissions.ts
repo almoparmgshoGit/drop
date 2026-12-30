@@ -161,6 +161,7 @@ export const PERMISSION_GROUPS = [
       { key: 'tax.view', label: 'عرض التقرير الضريبي للشركة كلها وتصديره' },
       { key: 'trip_accounts.view', label: 'عرض حساب الرحلات وإيراداتها وتكاليفها' },
       { key: 'trip_accounts.manage', label: 'تسجيل مصاريف الرحلات وإلغاؤها وإدارة بنودها' },
+      { key: 'trip_accounts.lock', label: 'المدير العام: قفل حساب الرحلة برقم سري وفكه وتحديد المسموح لهم وأرقامهم (يعمل بنطاق «مدينته» لرحلات مدينته أو لكل المدن؛ نطاق «فرعه» لا يتجاوز القفل)' },
     ],
   },
   {
@@ -199,6 +200,7 @@ export const PERMISSION_GROUPS = [
       { key: 'remittances.match', label: 'مطابقة الإيداعات مع كشف البنك وتسجيل الفروقات وتبريرها' },
       { key: 'owner.confirm', label: 'المالك: تأكيد استلام التوريدات والاعتماد النهائي للتصفية وإقفال الشهر وإعادة فتح حساب رحلة رُحّل ربحها' },
       { key: 'performance.view', label: 'عرض أداء الفروع وكشف ربح كل فرع' },
+      { key: 'periodic_report.manage', label: 'التقرير الدوري: إدخال بيانات ما قبل النظام وتعديلها وإلغاؤها، وتعديل حدود الأهداف' },
       { key: 'fixed_expenses.view', label: 'عرض المصاريف الثابتة وعقود الإيجار والمستحقات وسجل الدفعات' },
       { key: 'fixed_expenses.manage', label: 'إضافة المصاريف الثابتة وعقود الإيجار وتعديلها وإيقافها' },
       { key: 'fixed_expenses.pay', label: 'تسجيل دفعات المصاريف الثابتة وإلغاؤها بقيد عكسي' },
@@ -214,6 +216,7 @@ export const PERMISSION_GROUPS = [
       { key: 'wallet.adjust', label: 'تعديل أرصدة المحافظ ضمن الحد اليومي' },
       { key: 'wallet.adjust_unlimited', label: 'تعديل أرصدة المحافظ فوق الحد اليومي' },
       { key: 'wallet.adjust_self', label: 'تعديل رصيد محفظته الشخصية' },
+      { key: 'wallet.deposit_approve', label: 'اعتماد طلبات الإيداع في المحفظة ورفضها (لا يعتمد أحد طلبه بنفسه)' },
       { key: 'customers.block', label: 'حظر العملاء ورفع الحظر عنهم' },
     ],
   },
@@ -428,7 +431,7 @@ const NOT_IN_CASHIER = new Set<string>([
   'branches.staff', 'branches.delete',
   // Reports, closings, branch performance, fixed expenses, statement designs
   'analytics.view', 'closings.view', 'closings.approve', 'statements.design', 'print.design',
-  'performance.view',
+  'performance.view', 'periodic_report.manage',
   'fixed_expenses.view', 'fixed_expenses.manage', 'fixed_expenses.pay',
   // Deleting and promotions
   'customers.delete', 'employees.delete', 'coupons.delete', 'offers.manage', 'offers.delete',

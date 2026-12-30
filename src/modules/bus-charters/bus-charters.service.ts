@@ -35,7 +35,7 @@ const DEFAULT_PAGE_SIZE = 25;
 /** The permissions of the section; whichever is held «مدينته» opens every branch of the employee's cities. */
 export const CHARTER_KEYS = ['charters.view', 'charters.create', 'charters.costs', 'charters.cancel'];
 
-const METHOD_LABELS = { CASH: 'نقدًا', NETWORK: 'شبكة', TRANSFER: 'تحويل بنكي', SALARY_DEDUCTION: 'خصم من الراتب' } as const;
+const METHOD_LABELS = { CASH: 'نقدًا', NETWORK: 'شبكة', TRANSFER: 'تحويل بنكي', SALARY_DEDUCTION: 'خصم من الراتب', ONLINE: 'دفع إلكتروني' } as const;
 export const CHARTER_STATE_LABELS = { UPCOMING: 'لم يبدأ', ACTIVE: 'جارٍ الآن', ENDED: 'منتهٍ', CANCELLED: 'ملغى' } as const;
 type CharterState = keyof typeof CHARTER_STATE_LABELS;
 

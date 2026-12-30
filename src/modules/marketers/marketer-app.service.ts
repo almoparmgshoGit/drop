@@ -494,6 +494,7 @@ const PAY_SELECT = {
   totalPrice: true,
   refundAmount: true,
   externalRefunded: true,
+  heldForCustomer: true,
   payment: { select: { amount: true, walletAmount: true, status: true } },
   collections: { select: { amount: true } },
   cashMovements: { where: { type: 'BOOKING_REFUND' as const }, select: { amount: true } },

@@ -14,6 +14,8 @@
     "db:migrate": "prisma migrate deploy",
     "admin:set": "ts-node prisma/set-admin.ts",
     "returns:fix": "ts-node prisma/fix-returns.ts",
+    "trip-stages:fix": "ts-node prisma/fix-old-trip-stages.ts",
+    "test:unit": "jest --config ./test/jest-unit.json",
     "test:e2e": "jest --config test/jest-e2e.json --runInBand"
   },
   "dependencies": {

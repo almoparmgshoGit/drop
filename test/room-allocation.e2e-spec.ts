@@ -26,11 +26,11 @@ describe('Room type at booking time (e2e)', () => {
   const quote = async (session: any, trip: any, seats: string[], roomChoice?: string) =>
     (await request(http()).post(`${API}/bookings/quote`).set(session.auth).send({ legs: [{ tripId: trip.id, seats, roomChoice }] }).expect(201)).body;
 
-  const book = (session: any, trip: any, seats: string[], roomChoice?: string) =>
+  const book = (session: any, trip: any, seats: string[], roomChoice?: string, category = seats.length === 1 ? 'SINGLES' : 'FAMILY') =>
     request(http())
       .post(`${API}/bookings`)
       .set(session.auth)
-      .send({ paymentMethod: 'mada', category: seats.length === 1 ? 'SINGLES' : 'FAMILY', legs: [{ tripId: trip.id, seats, roomChoice }], passengers: seats.map((s) => ({ fullName: `مسافر ${s}` })) });
+      .send({ paymentMethod: 'mada', category, legs: [{ tripId: trip.id, seats, roomChoice }], passengers: seats.map((s) => ({ fullName: `مسافر ${s}` })) });
 
   beforeAll(async () => {
     ({ app, prisma } = await createTestApp());
@@ -58,6 +58,11 @@ describe('Room type at booking time (e2e)', () => {
       options: ['SHARED', 'PRIVATE'],
       optionAmounts: { SHARED: 0, PRIVATE: 0 },
       choice: null,
+      // How many private rooms the group needs and what one costs; no capacity was set for this hotel.
+      privateRooms: 1,
+      privateRoomsNeeded: 1,
+      privateRoomCapacity: null,
+      privateRoomAmount: 0,
       // The stay is part of this trip's price, so it cannot be left out.
       canSkip: false,
       withoutHousing: false,
@@ -113,7 +118,8 @@ describe('Room type at booking time (e2e)', () => {
 
   it('shows staff what each customer asked for, and staff then set the room and its capacity', async () => {
     const trip = await tripWithHotel(await createHotel());
-    const res = await book(await loginPassenger(app), trip, ['1', '2'], 'SHARED').expect(201);
+    // A family is always given a private room, so the two who share are booked as singles.
+    const res = await book(await loginPassenger(app), trip, ['31', '32'], 'SHARED', 'SINGLES').expect(201);
     const rooming = await request(http()).get(`${API}/hotels/trips/${trip.id}`).set(admin.auth).expect(200);
     expect(rooming.body.passengers.map((p: any) => p.roomChoice)).toEqual(['SHARED', 'SHARED']);
 

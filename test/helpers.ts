@@ -1,6 +1,7 @@
 import { INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import * as argon2 from 'argon2';
+import { randomUUID } from 'crypto';
 import * as request from 'supertest';
 import { AppModule } from '../src/app.module';
 import { configureApp } from '../src/app.setup';
@@ -98,3 +99,49 @@ export function validIqama(seed: number) {
 let identityCounter = Math.floor(Date.now() / 1000) % 1_000_000;
 /** The official details every new employee or driver now has to be registered with. */
 export const officialDetails = () => ({ nationality: 'باكستاني', gender: 'MALE', idType: 'IQAMA', idNumber: validIqama(++identityCounter), birthDate: '1990-05-01', idIssueDate: '2024-01-15', idExpiryDate: '2030-06-30' });
+
+/** Permissions as an ordinary rank stores them for the cashier program: panel keys on an ordinary rank open nothing. "x@city" reaches the whole city. */
+export const cashierKeys = (keys: string[]) => keys.map((key) => `cashier:${key}`);
+
+/** Lets an employee into the control panel with exactly these permissions: a panel role held as an additional rank, as «مستخدمو لوحة التحكم» gives it. */
+export async function givePanelRole(prisma: PrismaService, userId: string, permissions: string[]) {
+  const id = `test-panel-${userId}`;
+  await prisma.rank.upsert({ where: { id }, create: { id, name: id, role: 'STAFF', jobId: 'job-panel', panel: true, permissions }, update: { permissions } });
+  await prisma.userRank.upsert({ where: { userId_rankId: { userId, rankId: id } }, create: { userId, rankId: id }, update: {} });
+  return id;
+}
+
+/**
+ * Opens a cashier's own box: booking cash goes through one only, never through the branch's main box. The branch's main
+ * box must be open and hold the float. The holder must work at the branch and book (bookings.create).
+ */
+export async function openCashierBox(app: INestApplication, auth: Record<string, string>, branchId: string, holderId: string, openingBalance = 0) {
+  const res = await request(app.getHttpServer()).post(`${API}/cash/branches/${branchId}/cashier-boxes`).set(auth).send({ holderId, openingBalance }).expect(201);
+  return res.body as { id: string };
+}
+
+/** An active branch of a city: staff permissions work on the employee's own branch, or («@city») on every branch of its city. */
+export const createBranch = (prisma: PrismaService, cityId = 'city-yanbu') =>
+  prisma.branch.create({ data: { name: `فرع اختبار ${randomUUID().slice(0, 8)}`, cityId } });
+
+/**
+ * Signs in an employee who works at a branch, as every real one does. `permissions` gives them a rank of their own holding
+ * exactly these stored keys ("cashier:bookings.view@city", "team:crew.board"); without it they hold `rankId`.
+ * `panelPermissions` are held through a panel role, the only way into the panel.
+ */
+export async function loginBranchStaff(
+  app: INestApplication,
+  prisma: PrismaService,
+  options: { rankId?: string; permissions?: string[]; panelPermissions?: string[]; branchId?: string } = {},
+) {
+  const makeRank = (permissions: string[], panel: boolean) => {
+    const id = `test-rank-${randomUUID()}`;
+    return prisma.rank.create({ data: { id, name: id, role: 'STAFF', jobId: panel ? 'job-panel' : 'job-office', panel, permissions } });
+  };
+  const rankId = options.permissions || options.panelPermissions ? (await makeRank(options.permissions ?? [], false)).id : options.rankId;
+  const user = await createStaff(prisma, 'STAFF', nextPhone(), rankId);
+  const branchId = options.branchId ?? (await createBranch(prisma)).id;
+  await prisma.user.update({ where: { id: user.id }, data: { branchId } });
+  if (options.panelPermissions) await prisma.userRank.create({ data: { userId: user.id, rankId: (await makeRank(options.panelPermissions, true)).id } });
+  return { ...(await loginStaff(app, user.phone)), staff: user, branchId };
+}

@@ -1,4 +1,5 @@
 import { Prisma } from '@prisma/client';
+import { ticketShare } from './money-split.util';
 import { halalas, paymentFigures } from './payment.util';
 
 type Db = Pick<Prisma.TransactionClient, 'booking'>;
@@ -22,7 +23,7 @@ export async function cancelledTicketsTake(db: Db, bookingId: string) {
 /**
  * What cancelling one ticket of a booking moves, in halalas. A ticket is worth an equal share of the booking's invoiced price
  * (the price before any ticket was cancelled), and of what was paid it owns an equal share of what the active tickets still
- * hold. The unpaid rest of its price is no longer owed. Cancelling the last active ticket is cancelling the booking.
+ * hold, both in whole riyals (ticketShare). The unpaid rest of its price is no longer owed. Cancelling the last active ticket is cancelling the booking.
  */
 export async function ticketCancelFigures(db: Db, bookingId: string) {
   const booking = await db.booking.findUniqueOrThrow({
@@ -50,8 +51,7 @@ export async function ticketCancelFigures(db: Db, bookingId: string) {
   const debited = booking.debitNotes.reduce((sum, note) => sum + halalas(note.total), 0);
   // A record sharing its booking's one invoice was sold at its own part of it.
   const sold = booking.invoicedAmount !== null ? halalas(booking.invoicedAmount) + debited : booking.invoice ? halalas(booking.invoice.total) + debited : halalas(booking.totalPrice);
-  const price = Math.round(sold / Math.max(1, all));
-  const paidShare = active <= 1 ? pool : Math.min(price, Math.floor(pool / Math.max(1, active)));
+  const { price, paidShare } = ticketShare({ sold, all, active, pool });
   const debtCut = isPaid ? 0 : Math.min(remaining, Math.max(0, price - paidShare));
   return { all, active, price, paidShare, debtCut, received, taken };
 }

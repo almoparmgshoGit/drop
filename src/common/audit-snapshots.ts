@@ -29,7 +29,8 @@ export type AuditRecordType =
   | 'package'
   | 'bus'
   | 'hotel'
-  | 'busOffice';
+  | 'busOffice'
+  | 'periodicHistory';
 
 /** What the log's filter lists, in this order. */
 export const AUDIT_RECORD_TYPES: Record<AuditRecordType, string> = {
@@ -50,6 +51,7 @@ export const AUDIT_RECORD_TYPES: Record<AuditRecordType, string> = {
   bus: 'الباصات',
   hotel: 'الفنادق',
   busOffice: 'مكاتب الباصات',
+  periodicHistory: 'بيانات ما قبل النظام',
 };
 
 export type AuditTarget = { type: AuditRecordType; id: string };
@@ -83,6 +85,7 @@ const RULES: { pattern: RegExp; type: AuditRecordType; id: (params: Params) => s
   { pattern: /^\/buses\/:id$/, type: 'bus', id: (p) => p.id },
   { pattern: /^\/hotels\/:id$/, type: 'hotel', id: (p) => p.id },
   { pattern: /^\/bus-offices\/:id$/, type: 'busOffice', id: (p) => p.id },
+  { pattern: /^\/reports\/periodic\/history\/:id(\/void)?$/, type: 'periodicHistory', id: (p) => p.id },
 ];
 
 const API_PREFIX = /^\/api\/v\d+(?=\/)/;
@@ -294,6 +297,11 @@ const LOADERS: Record<AuditRecordType, Loader> = {
     const row = await db.busOffice.findUnique({ where: { id } });
     return row && { label: `مكتب ${row.name}`, values: scalars(row) };
   },
+
+  async periodicHistory(db, id) {
+    const row = await db.periodicReportHistory.findUnique({ where: { id } });
+    return row && { label: `بيانات ما قبل النظام ${row.fromDate.toISOString().slice(0, 10)}`, values: scalars(row, ['createdById', 'createdByName', 'updatedByName']) };
+  },
 };
 
 /** Never throws: a log that cannot read the record still records the write, only without the comparison. */
@@ -403,6 +411,7 @@ const TYPE_LABELS: Partial<Record<AuditRecordType, Record<string, string>>> = {
     cancelReviewedAt: 'وقت مراجعة الإلغاء',
     refundAmount: 'المسترد للمحفظة',
     externalRefunded: 'المسترد خارج المحفظة',
+    heldForCustomer: 'المعلّق للعميل',
     pointsRedeemed: 'النقاط المستبدلة',
     pointsDiscount: 'خصم النقاط',
     tripCode: 'الرحلة',
@@ -433,7 +442,9 @@ const TYPE_LABELS: Partial<Record<AuditRecordType, Record<string, string>>> = {
     unpaidBoarding: 'صعود غير المسددين',
     manifestSentAt: 'إرسال الكشف',
     manifestSentByName: 'أرسل الكشف',
-    executedAt: 'تنفيذ الرحلة',
+    executedAt: 'إغلاق الصعود',
+    stage: 'الحالة عند الجميع',
+    stageAt: 'آخر تغيير للحالة',
     financeClosedAt: 'إقفال حساب الرحلة',
     financeClosedByName: 'أقفل الحساب',
     tripStatus: 'حالة الرحلة',
@@ -549,6 +560,7 @@ const TYPE_LABELS: Partial<Record<AuditRecordType, Record<string, string>>> = {
   bus: { plateNumber: 'رقم اللوحة', model: 'الطراز', color: 'اللون', company: 'الشركة', kind: 'نوع المركبة', seatCount: 'عدد المقاعد', singlesFromSeat: 'بداية مقاعد الأفراد', singlesToSeat: 'نهاية مقاعد الأفراد' },
   hotel: { nightlyRate: 'سعر الليلة', haramDistanceM: 'المسافة من الحرم (م)', privateNightlyRate: 'تكلفة ليلة الغرفة الخاصة', earlyCheckInRate: 'سعر الدخول المبكر', offersSharedRoom: 'غرف مشتركة', offersPrivateRoom: 'غرف خاصة', rateUnit: 'وحدة السعر', bedPrice: 'سعر السرير', privateRoomPrice: 'سعر الغرفة الخاصة', privateRoomCapacity: 'سعة الغرفة الخاصة' },
   busOffice: { contractNumber: 'رقم العقد' },
+  periodicHistory: { kind: 'نوع الإدخال', fromDate: 'من', toDate: 'إلى', cityId: 'المدينة', branchId: 'الفرع', code: 'الرمز', tripType: 'نوع الرحلة', trips: 'عدد الرحلات', losingTrips: 'الرحلات الخاسرة', seatsPerTrip: 'المقاعد للرحلة في الاتجاه', revenue: 'الإيراد', busCost: 'إيجار الباصات', hotelCost: 'الفنادق', driverCost: 'السائقون', adminCost: 'مصاريف إدارية', otherCost: 'مصاريف أخرى', uncollected: 'غير المحصّل', voidedAt: 'أُلغي في', voidedByName: 'ألغاه', voidReason: 'سبب الإلغاء' },
 };
 
 const PASSENGER_LABELS: Record<string, string> = {
@@ -578,7 +590,8 @@ const STATUS_LABELS: Partial<Record<AuditRecordType, Record<string, string>>> = 
 };
 
 const VALUE_LABELS: Record<string, Record<string, string>> = {
-  tripStatus: { DRAFT: 'مسودة', PUBLISHED: 'منشورة', CANCELLED: 'ملغاة', COMPLETED: 'مكتملة' },
+  tripStatus: { DRAFT: 'مسودة', PUBLISHED: 'منشورة', CANCELLED: 'ملغاة', COMPLETED: 'منفذة' },
+  stage: { DRAFT: 'مسودة', OPEN: 'مفتوحة', ON_ROAD: 'في الطريق', EXECUTED: 'منفذة', CANCELLED: 'ملغاة' },
   role: { PASSENGER: 'عميل', DRIVER: 'سائق', STAFF: 'موظف', ADMIN: 'مدير نظام' },
   gender: { MALE: 'ذكر', FEMALE: 'أنثى' },
   serviceType: BOOKING_TYPE_LABELS,

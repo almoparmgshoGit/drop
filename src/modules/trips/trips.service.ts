@@ -1,4 +1,5 @@
 import { assertTripAccountOpen } from '../../common/utils/trip-account-lock.util';
+import { hiddenTripIds } from '../../common/utils/trip-account-lock.util';
 import {
   BadRequestException,
   ConflictException,
@@ -46,6 +47,7 @@ import { cityTripWhere, servedCity } from '../../common/utils/branch-city.util';
 import { loadCityAccess, scopedCityIds } from '../../common/utils/city-scope.util';
 import { recordIntercityDue } from '../../common/utils/intercity.util';
 import { PublicService, SERVICE_SELECT, withHotelServices } from '../../common/utils/services.util';
+import { recordTripStage } from '../../common/utils/trip-stage.util';
 import { assignTripCode, codePeriodOf, draftPlaceholderCode, lockPeriods, journeyCodeOf, renumberPeriods, reverseCodeOf, syncTripCode } from '../../common/utils/trip-code.util';
 import { approvedLeaveWhere, charterOverlapWhere, crewClashResources, scheduleOverlapWhere } from '../../common/utils/schedule-conflict.util';
 import { oneBusPerConvoy } from '../../common/utils/convoy.util';
@@ -56,6 +58,11 @@ import { citySaleStopped, matchBoardingCity, matchDestination, pricedForRoute, r
 
 const DEFAULT_TRIP_DURATION_MS = 8 * 60 * 60 * 1000;
 const COMPLETION_SWEEP_MS = 5 * 60 * 1000;
+/**
+ * How long after its end the sweep still executes a trip nobody recorded leaving. Older ones, from before this rule, are
+ * corrected by hand after a look: prisma/fix-old-trip-stages.ts.
+ */
+const NEVER_STARTED_SWEEP_DAYS = 3;
 const CREW_WINDOW_SWEEP_MS = 60 * 1000;
 // Trip writes touch many tables over a remote database, well past Prisma's 5s default.
 const TRIP_TX_OPTIONS = { maxWait: 10_000, timeout: 30_000 };
@@ -195,6 +202,8 @@ const sharedConvoyEdit = (dto: UpdateTripDto): UpdateTripDto => {
 };
 
 const INTERNAL_TRIP_FIELDS = [
+  'stageById',
+  'stageByName',
   'busRentalPrice',
   'busRentManual',
   'busRentRoundTotal',
@@ -396,6 +405,16 @@ type OutboundTimes = { direction: string; departureTime: Date; arrivalTime: Date
 /** When the bus reaches the destination. A round trip's arrivalTime is the end of its return, so without an estimate only its departure is known. */
 const reachesDestinationAt = (trip: OutboundTimes) =>
   trip.estimatedArrivalAt ?? (trip.direction === 'ONE_WAY' ? trip.arrivalTime : trip.departureTime);
+
+/**
+ * When the clock executes a trip nobody recorded leaving. A round trip's arrivalTime is the end of its return and says nothing
+ * of the way there, so without an estimate the usual length of a trip stands for it.
+ */
+export const neverStartedClosesAt = (trip: OutboundTimes, graceMs: number) => {
+  const usual = trip.departureTime.getTime() + DEFAULT_TRIP_DURATION_MS;
+  const arrives = trip.estimatedArrivalAt?.getTime() ?? (trip.direction === 'ONE_WAY' ? trip.arrivalTime.getTime() : Math.min(usual, trip.arrivalTime.getTime()));
+  return arrives + graceMs;
+};
 
 /**
  * A landmarks tour (زيارة معالم فقط) tours one city and brings its passengers back to the gathering point: its destination is
@@ -816,19 +835,40 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
   async completeFinishedTrips() {
     const now = Date.now();
     const graceHours = await this.appSettings.number('trackingClosesAfterHours');
+    const graceMs = graceHours * 60 * 60 * 1000;
     // A late bus the crew still reports as moving stays open, so they can still report its arrival; only a bus gone silent long past the limit is closed.
-    // A trip nobody started is never completed by the clock: it stays "not started" for the office to start or cancel.
-    const completed = await this.prisma.trip.updateMany({
+    const over = await this.prisma.trip.findMany({
       where: {
         tripStatus: 'PUBLISHED',
         OR: [
           // Arrival completes a trip at once; this also closes any left open from before that rule.
           { liveStatus: 'ARRIVED' },
-          { arrivalTime: { lt: new Date(now - graceHours * 60 * 60 * 1000) }, liveStatus: { in: ['AT_POINT', 'ON_ROAD'] } },
+          { arrivalTime: { lt: new Date(now - graceMs) }, liveStatus: { in: ['AT_POINT', 'ON_ROAD'] } },
         ],
       },
-      data: { tripStatus: 'COMPLETED' },
+      select: { id: true },
     });
+    // A trip nobody recorded leaving stays open with its alert for as long as the crew may still be late; once its arrival is
+    // long past it is executed too, or its unpaid bookings would never reach «غير محصّل بعد الرحلة». Its liveStatus is left
+    // as it is, so the log says honestly that the system closed it.
+    const silent = await this.prisma.trip.findMany({
+      where: { tripStatus: 'PUBLISHED', liveStatus: 'NOT_STARTED', departureTime: { lt: new Date(now - graceMs), gt: new Date(now - (NEVER_STARTED_SWEEP_DAYS + 7) * DAY_MS) } },
+      select: { id: true, direction: true, departureTime: true, arrivalTime: true, estimatedArrivalAt: true },
+    });
+    const forgotten = silent.filter((trip) => {
+      const closesAt = neverStartedClosesAt(trip, graceMs);
+      return closesAt <= now && closesAt > now - NEVER_STARTED_SWEEP_DAYS * DAY_MS;
+    });
+    const closeTrips = (ids: string[], where: Prisma.TripWhereInput, note?: string) =>
+      this.prisma.$transaction(async (tx) => {
+        const { count } = await tx.trip.updateMany({ where: { AND: [{ id: { in: ids }, tripStatus: 'PUBLISHED' }, where] }, data: { tripStatus: 'COMPLETED' } });
+        if (count > 0) await recordTripStage(tx, ids, { note });
+        return count;
+      }, TRIP_TX_OPTIONS);
+    const completed = { count: 0 };
+    // The condition is checked again on the write: a crew that stopped or started the trip meanwhile wins.
+    if (over.length) completed.count += await closeTrips(over.map((trip) => trip.id), { liveStatus: { in: ['ARRIVED', 'AT_POINT', 'ON_ROAD'] } }, 'انتهى وقت الرحلة');
+    if (forgotten.length) completed.count += await closeTrips(forgotten.map((trip) => trip.id), { liveStatus: 'NOT_STARTED' }, 'انتهى وقت الرحلة ولم يسجّل الطاقم انطلاقها');
     // Finished trips are on their bus office's statement now, with their rent stored from the price table if none was entered.
     if (completed.count > 0) await fillContractRent(this.prisma, { tripStatus: 'COMPLETED' });
     await this.loyalty.settleCompletedTrips();
@@ -1685,13 +1725,16 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
       }),
       this.metrics.revenueByTrip(where),
     ]);
-    const [ratings, manifest] = await Promise.all([
+    const [ratings, manifest, locked] = await Promise.all([
       tripRatingSummaries(this.prisma, trips.map((trip) => trip.id)),
       manifestSeatsByTrip(this.prisma, trips),
+      actor.userId ? hiddenTripIds(this.prisma, { ...actor, userId: actor.userId }) : new Set<string>(),
     ]);
     return trips.map((trip) => ({
       ...withoutRentFor(actor, withSeatPrice(trip)),
-      expectedRevenue: (revenue.get(trip.id) ?? 0) / 100,
+      // «قفل حساب الرحلة برقم سري»: the trip is listed, its revenue is not.
+      accountLocked: locked.has(trip.id),
+      expectedRevenue: locked.has(trip.id) ? null : (revenue.get(trip.id) ?? 0) / 100,
       // The passengers its manifest lists; seats taken (totalSeats - availableSeats) also counts seats closed by the linked trip.
       passengerSeats: manifest.seats.get(trip.id) ?? 0,
       // The bookings those passengers came on: one booking can carry several passengers.
@@ -1711,8 +1754,9 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
     return {
       OR: [
         { financeClosedAt: null, OR: [{ reverseOfTripId: null }, { reverseOf: { is: { financeClosedAt: null } } }], arrivalTime: { gt: endedCutoff } },
-        { financeClosedAt: { gt: closedCutoff } },
-        { reverseOf: { is: { financeClosedAt: { gt: closedCutoff } } } },
+        // «not null» is spelled out for the hidden view, which negates this: SQL drops a row whose comparison is with null.
+        { financeClosedAt: { not: null, gt: closedCutoff } },
+        { reverseOf: { is: { financeClosedAt: { not: null, gt: closedCutoff } } } },
       ],
     };
   }
@@ -2261,6 +2305,7 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
       await this.syncDraftReverse(tx, trip.id);
       // The month's numbers follow the departure dates, so a trip made later for an earlier day takes the earlier number.
       await renumberPeriods(tx, [trip.codePeriod]);
+      await recordTripStage(tx, [trip.id]);
       return withSeatPrice(await tx.trip.findUniqueOrThrow({ where: { id: trip.id }, include: ADMIN_TRIP_INCLUDE }));
     }, dto.extraBuses?.length ? CONVOY_TX_OPTIONS : TRIP_TX_OPTIONS);
     if (seriesId) this.extendSeriesLater(seriesId);
@@ -2417,6 +2462,7 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
     await tx.hotelBooking.updateMany({ where: { tripId: id, status: 'CONFIRMED' }, data: { status: 'CANCELLED', cancelReason: 'إزالة الباص من الرحلة' } });
     if (bus.tripStatus === 'PUBLISHED') await this.notifications.toTripCrew(tx, 'CREW_TRIP_CANCELLED', id);
     await tx.trip.update({ where: { id }, data: { tripStatus: 'CANCELLED' } });
+    await recordTripStage(tx, [id], { note: 'إزالة الباص من الرحلة' });
   }
 
   /**
@@ -2971,6 +3017,14 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
         await this.syncReverseRoute(tx, id, existing.reverseTrip.id);
       }
 
+      // Marking it executed is the bus's arrival too, so the road never says "not started" of an executed trip.
+      if (dto.tripStatus === 'COMPLETED' && existing.tripStatus === 'PUBLISHED' && existing.liveStatus !== 'ARRIVED') {
+        await tx.trip.update({ where: { id }, data: { liveStatus: 'ARRIVED', liveStatusAt: now, currentBoardingPointId: null, stopReason: null, stopNote: null } });
+        if (actor) await tx.tripStatusUpdate.create({ data: { tripId: id, status: 'ARRIVED', actorId: actor.userId, actorName: actor.name } });
+        await fillContractRent(tx, { id });
+      }
+      if (dto.tripStatus && dto.tripStatus !== existing.tripStatus) await recordTripStage(tx, [id]);
+
       const updated = await tx.trip.findUniqueOrThrow({ where: { id }, include: ADMIN_TRIP_INCLUDE });
       return withSeatPrice(updated);
     }
@@ -3407,6 +3461,7 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
         actor,
         'فتح الرحلة العكسية بطاقم الذهاب',
       );
+      await recordTripStage(tx, [reverse.id], { note: 'فتح رحلة العودة' });
       // Its rent: half the outbound's round-trip rent, or the bus's one-way price for the way back.
       if (await syncTripRent(tx, { id: reverse.id })) reverse.busRentalPrice = (await tx.trip.findUniqueOrThrow({ where: { id: reverse.id }, select: { busRentalPrice: true } })).busRentalPrice;
       await this.notifications.toTripCrew(tx, 'CREW_TRIP_ASSIGNED', reverse.id);
@@ -3537,6 +3592,7 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
       },
       include: ADMIN_TRIP_INCLUDE,
     });
+    await recordTripStage(tx, [reverse.id], { note: 'فتح رحلة العودة' });
     // The way back comes back on the outbound's bus; with no rent of its own yet it takes the bus's price, or half the outbound's round-trip rent.
     if (await syncTripRent(tx, { id: reverse.id })) reverse.busRentalPrice = (await tx.trip.findUniqueOrThrow({ where: { id: reverse.id }, select: { busRentalPrice: true } })).busRentalPrice;
     await this.notifications.toTripCrew(tx, 'CREW_TRIP_ASSIGNED', reverse.id);
@@ -3670,6 +3726,7 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
         leaveCheckIds: [],
       });
       await tx.trip.update({ where: { id }, data: { tripStatus: 'DRAFT', liveStatus: 'NOT_STARTED', liveStatusAt: null, stopReason: null, stopNote: null } });
+      await recordTripStage(tx, [id], { note: 'استعادة الرحلة الملغاة' });
       return { tripStatus: 'DRAFT' as const };
     }, TRIP_TX_OPTIONS);
   }
@@ -3700,7 +3757,9 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
         const trip = await tx.trip.findUnique({ where: { id }, include: { reverseTrip: { select: { id: true, tripStatus: true } } } });
         if (!trip) throw new NotFoundException('Trip not found');
         if (trip.tripStatus === 'CANCELLED') throw new ConflictException('الرحلة ملغاة مسبقًا');
-        if (trip.tripStatus === 'COMPLETED') throw new ConflictException('لا يمكن إلغاء رحلة مكتملة');
+        // One the clock executed without anyone recording it leaving may never have run: the office can still say so, while its
+        // account is open. (Nobody boarded: checked below.)
+        if (trip.tripStatus === 'COMPLETED' && (trip.liveStatus !== 'NOT_STARTED' || trip.financeClosedAt)) throw new ConflictException('لا يمكن إلغاء رحلة منفذة');
 
         // Their money sits in the outbound booking and no rule splits it between the two ways, so nobody is refunded blindly: staff must say they know.
         const returning = trip.reverseOfTripId ? await returningBookingIds(tx, trip.reverseOfTripId) : [];
@@ -3742,6 +3801,7 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
         }
 
         await tx.trip.updateMany({ where: { id: { in: tripIds } }, data: { tripStatus: 'CANCELLED' } });
+        await recordTripStage(tx, tripIds, { note: reason?.trim() || undefined });
         return { success: true, cancelledBookings: bookings.length, returningBookings: returning.length };
       },
       { timeout: 60_000 },
@@ -3852,6 +3912,9 @@ export class TripsService implements OnModuleInit, OnModuleDestroy {
   private async purgeOne(tripId: string) {
     if ((await this.keptTaxInvoices(tripId)) > 0) throw new ConflictException(TAX_RECORDS_KEPT_MESSAGE);
     if ((await this.signedZatcaDocuments(tripId)) > 0) throw new ConflictException('عليها فواتير مُرسلة لهيئة الزكاة، وحذفها يُفسد تسلسل الفواتير القادمة');
+    // Money still owed back to a customer would disappear with its booking.
+    const held = await this.prisma.customerHold.count({ where: { status: { in: ['HELD', 'REQUESTED'] }, booking: { tripId } } });
+    if (held > 0) throw new ConflictException('عليها مبالغ معلّقة لعملاء لم تُرد بعد. ردّها أو اعتمد إيداعها في المحفظة أولًا');
     await this.prisma.$transaction(async (tx) => {
       const bookingIds = (await tx.booking.findMany({ where: { tripId }, select: { id: true } })).map((booking) => booking.id);
       const custodyIds = (await tx.custody.findMany({ where: { tripId }, select: { id: true } })).map((custody) => custody.id);

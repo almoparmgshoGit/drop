@@ -365,7 +365,8 @@ export class OperationsService {
       return minutes < 1 ? 'الآن' : `قبل ${minutesLabel(minutes)}`;
     };
     let note: string;
-    if (done) note = `وصلت ${formatRiyadhTime(trip.liveStatusAt ?? scheduledArrival)}`;
+    // When and by whom it became executed; one nobody recorded arriving says so instead of inventing an arrival time.
+    if (done) note = trip.liveStatus === 'ARRIVED' ? `منفذة · وصلت ${formatRiyadhTime(trip.liveStatusAt ?? scheduledArrival)}` : `منفذة · لم يُسجَّل وقت الوصول${trip.stageByName ? ` · ${trip.stageByName}` : ''}`;
     else if (trip.liveStatus === 'STOPPED') note = `${view.label}${trip.stopNote ? ` · ${trip.stopNote}` : ''}`;
     else if (trip.liveStatus === 'AT_POINT') note = `الحافلة في ${trip.currentBoardingPoint?.name ?? 'نقطة التجمع'}${startedAt ? ` منذ ${formatRiyadhTime(startedAt)}` : ''} · الانطلاق ${formatRiyadhTime(trip.departureTime)}`;
     else if (trip.liveStatus === 'ON_ROAD') {
@@ -398,6 +399,12 @@ export class OperationsService {
       state,
       statusLabel: view.label,
       statusKey: view.key,
+      stage: view.stage,
+      stageLabel: view.stageLabel,
+      stageTone: view.stageTone,
+      stageAlert: view.stageAlert,
+      stageAt: view.stageAt,
+      stageByName: view.stageByName,
       liveStatus: trip.liveStatus,
       bus: trip.bus,
       drivers,

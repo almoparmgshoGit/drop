@@ -210,7 +210,8 @@ class LoyaltyAdminService {
 
   async adjust(actorUser: ScopeUser & { userId: string; permissions: string[] }, userId: string, dto: AdjustPointsDto) {
     const { userId: actorId, permissions } = actorUser;
-    await assertCustomerInScope(this.prisma, loyaltyScope(actorUser, 'loyalty.adjust'), userId);
+    // Their own points are no customer in reach: loyalty.adjust_self alone decides it, below.
+    if (actorId !== userId) await assertCustomerInScope(this.prisma, loyaltyScope(actorUser, 'loyalty.adjust'), userId);
     if (dto.points === 0) throw new BadRequestException('أدخل عدد النقاط');
     // Points buy discounts and vouchers, so they carry the same limits as wallet credit.
     if (actorId === userId && !permissions.includes('loyalty.adjust_self')) {

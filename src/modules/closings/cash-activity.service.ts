@@ -1,4 +1,5 @@
 import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { ENTRY_BOX_INCLUDE, entryPartyName } from '../invoices/trip-entry-payment.util';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../common/services/prisma.service';
 import { branchLimitOf, FINANCE_ALL_BRANCHES } from '../../common/utils/branch-scope.util';
@@ -15,7 +16,8 @@ const money = (value: Prisma.Decimal | number | null | undefined) => (value === 
 
 const METHOD: Record<string, string> = { CASH: 'نقدًا', NETWORK: 'شبكة / مدى', TRANSFER: 'تحويل بنكي', SALARY_DEDUCTION: SALARY_DEDUCTION_LABEL };
 /** Only money an employee took in counts as their collections; a salary deduction («غير محصّل») is listed under decisions. */
-const TAKEN: Prisma.BookingCollectionWhereInput = { method: { in: [...MONEY_COLLECTION_METHODS] } };
+// Without the mirrored rows an edit writes when it moves a payment: they cancel out, and nobody took money then.
+const TAKEN: Prisma.BookingCollectionWhereInput = { carriedBookingId: null, method: { in: [...MONEY_COLLECTION_METHODS] } };
 const BOOKING_STATUS: Record<string, string> = {
   PENDING: 'بانتظار الدفع',
   CONFIRMED: 'مؤكد',
@@ -311,9 +313,9 @@ export class CashActivityService {
         select: { id: true, number: true, createdById: true, createdByName: true, createdAt: true, category: true, description: true, supplierName: true, method: true, amount: true, voidedAt: true, trip: { select: { tripCode: true } } },
       }),
       this.prisma.tripAccountEntry.findMany({
-        where: { createdById: { in: userIds }, createdAt: window, chargedTo: 'OFFICE' },
+        where: { createdById: { in: userIds }, createdAt: window, category: { group: { not: 'INCOME' } }, OR: [{ chargedTo: 'OFFICE' }, { method: { not: null } }] },
         orderBy: { createdAt: 'asc' },
-        select: { id: true, createdById: true, createdByName: true, createdAt: true, notes: true, supplierName: true, method: true, settlement: true, amount: true, voidedAt: true, category: { select: { name: true } }, trip: { select: { tripCode: true } } },
+        select: { id: true, createdById: true, createdByName: true, createdAt: true, notes: true, supplierName: true, chargedTo: true, method: true, settlement: true, amount: true, voidedAt: true, category: { select: { name: true } }, ...ENTRY_BOX_INCLUDE },
       }),
     ]);
     const of = (userId: string) => {
@@ -405,8 +407,9 @@ export class CashActivityService {
         kind: 'مصروف رحلة',
         item: e.category.name,
         description: [e.trip ? `رحلة ${e.trip.tripCode}` : null, e.notes].filter(Boolean).join(' · ') || null,
-        supplier: e.supplierName,
-        method: e.settlement === 'DUE_MONTH_END' && !e.method ? 'آجل نهاية الشهر' : (METHOD[e.method ?? 'CASH'] ?? e.method ?? 'نقدًا'),
+        supplier: entryPartyName(e),
+        // A paid line recorded before the method was asked for says so; it is never taken for cash.
+        method: e.method ? (METHOD[e.method] ?? e.method) : e.settlement === 'DUE_MONTH_END' ? 'آجل نهاية الشهر' : 'غير محدد',
         amount: money(e.amount),
         voided: !!e.voidedAt,
         by: e.createdByName,

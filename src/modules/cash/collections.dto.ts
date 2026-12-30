@@ -89,6 +89,14 @@ export class CollectionsQuery {
   @IsOptional()
   @IsIn(['1', 'true'])
   mine?: string;
+
+  /**
+   * Also the bookings of past trips closed by a decision («مقفل بقرار»): they owe nothing any more, so only a screen that
+   * shows the decision column asks for them.
+   */
+  @IsOptional()
+  @IsIn(['1', 'true'])
+  decided?: string;
 }
 
 export class CollectPaymentDto {

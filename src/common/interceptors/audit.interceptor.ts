@@ -6,7 +6,7 @@ import { AuditChanges, AuditTarget, diffAuditSnapshots, resolveAuditTarget, snap
 import { SKIP_AUDIT_KEY } from '../decorators/auth.decorators';
 import { PrismaService } from '../services/prisma.service';
 
-const SENSITIVE_FIELDS = new Set(['password', 'passwordHash', 'refreshToken', 'signedToken', 'code']);
+const SENSITIVE_FIELDS = new Set(['password', 'passwordHash', 'refreshToken', 'signedToken', 'code', 'pin']);
 
 function sanitize(body: any) {
   if (!body || typeof body !== 'object') return undefined;

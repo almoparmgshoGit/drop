@@ -59,6 +59,9 @@ export const imageUrl = (value: unknown) => (typeof value === 'string' && /^(\/t
 /** What another design (a printed voucher) allows: its layer types, the fields a code may carry, and its images. */
 export type CleanOptions = { types?: readonly string[]; fields?: readonly string[]; image?: (value: unknown) => string | null };
 
+/** «نص ثابت» on a printed design's layer (fixedMark in common/design-check.ts); a room card never carries one. */
+export const fixedTextMark = (value: unknown) => (typeof value === 'string' && /^[0-9a-z]{1,8}-[0-9a-z]{1,8}$/.test(value) ? value : undefined);
+
 /** Keeps only known keys with values in range, so a card saved from a bad request can never break the app that draws it. */
 export function cleanElements(raw: unknown, options: CleanOptions = {}) {
   if (!Array.isArray(raw)) throw new BadRequestException('طبقات الكارت غير صالحة');
@@ -85,6 +88,7 @@ export function cleanElements(raw: unknown, options: CleanOptions = {}) {
     if (type === 'text') {
       return {
         ...base,
+        fixedText: fixedTextMark(item?.fixedText),
         text: text(item?.text, 500),
         fontSize: num(item?.fontSize, 0.01, 0.4, 0.05),
         color: color(item?.color, '#FFFFFF'),
@@ -108,7 +112,7 @@ export function cleanElements(raw: unknown, options: CleanOptions = {}) {
       return { ...base, field: oneOf(item?.field, fields, defaultField), color: color(item?.color, '#000000'), showText: item?.showText !== false };
     }
     if (type === 'image') {
-      return { ...base, src: image(item?.src), fit: oneOf(item?.fit, FITS, 'contain'), radius: num(item?.radius, 0, 0.5, 0) };
+      return { ...base, fixedText: fixedTextMark(item?.fixedText), src: image(item?.src), fit: oneOf(item?.fit, FITS, 'contain'), radius: num(item?.radius, 0, 0.5, 0) };
     }
     if (type === 'guests') {
       return {

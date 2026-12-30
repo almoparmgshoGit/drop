@@ -7,11 +7,13 @@ import { RoomAllocationService } from './room-allocation.service';
 import { WalletService } from './wallet.service';
 import { InvoiceLedgerService } from './invoice-ledger.service';
 import { PaymentLedgerService, refundMethodLabel } from './payment-ledger.service';
+import { HoldLedgerService } from './hold-ledger.service';
 import { WaitlistService } from './waitlist.service';
 import { hasOtherLeg, lockTripsWithLinked, releaseLinkedPlaces, releaseLinkedSeats, retakeReturnSeats, ridesBack, takeLinkedPlaces } from '../utils/linked-seats.util';
 import { recordIntercityDue } from '../utils/intercity.util';
 import { halalas, netBookingFigures, paymentFigures, splitOriginalRefund } from '../utils/payment.util';
 import { cancelledTicketsTake, ticketCancelFigures } from '../utils/ticket-cancel.util';
+import { CarryPlan, splitHeldRefund } from '../utils/booking-carry.util';
 import { BannerRewardsService } from './banner-rewards.service';
 
 /**
@@ -33,7 +35,7 @@ export async function lockBookingWithTrip(tx: Prisma.TransactionClient, bookingI
 interface CancelOptions {
   /** SAR given back; defaults to everything the customer paid. */
   refundAmount?: number;
-  /** ORIGINAL leaves a refund for staff to execute instead of crediting the wallet. */
+  /** ORIGINAL leaves a refund for staff to execute; otherwise money received is held for the customer («معلّق للعميل»). */
   refundDestination?: RefundDestination;
   /** Written by the reviewer for the customer to read in the notification. */
   customerNote?: string;
@@ -48,6 +50,8 @@ interface CancelOptions {
    * booking may take the same seats.
    */
   rebook?: boolean;
+  /** With rebook: what of its paid money goes to the booking that replaces it, back to the wallet it came from, or on hold (halalas). */
+  carry?: CarryPlan['sources'][number];
 }
 
 @Injectable()
@@ -62,9 +66,13 @@ export class BookingCancellationService {
     private ledger: PaymentLedgerService,
     private waitlist: WaitlistService,
     private bannerRewards: BannerRewardsService,
+    private holds: HoldLedgerService,
   ) {}
 
-  /** Frees the seats, refunds to the wallet and marks the booking cancelled. Run inside a transaction. */
+  /**
+   * Frees the seats and marks the booking cancelled. What was paid from the wallet returns to it; money really received is held
+   * for the customer until a cashier hands it back or a wallet deposit is approved. Run inside a transaction.
+   */
   async cancel(tx: Prisma.TransactionClient, bookingId: string, options: CancelOptions = {}) {
     // Without the lock, two simultaneous cancellations would both pass the checks and refund twice.
     await lockBookingWithTrip(tx, bookingId);
@@ -93,7 +101,8 @@ export class BookingCancellationService {
     // on their own already gave back or kept as a fee is not this booking's to give back again.
     const taken = await cancelledTicketsTake(tx, bookingId);
     const paid = Math.max(0, received + wallet - halalas(booking.compensation?.amount ?? 0) - taken) / 100;
-    const refund = options.refundAmount ?? paid;
+    const carry = options.carry;
+    const refund = carry ? (carry.walletBack + carry.held) / 100 : options.refundAmount ?? paid;
     if (refund < 0 || refund > paid) {
       throw new BadRequestException(`مبلغ الاسترداد يجب أن يكون بين 0 و ${paid.toFixed(2)} ر.س`);
     }
@@ -102,7 +111,11 @@ export class BookingCancellationService {
     if (toOriginal && refund > 0 && received === 0) {
       throw new BadRequestException('دُفع هذا الحجز من المحفظة، فلا يعود مبلغه إلا إليها');
     }
-    const split = toOriginal ? splitOriginalRefund(halalas(refund), Math.max(0, received - taken), booking.collections) : { wallet: halalas(refund), cash: 0, external: 0 };
+    const split = carry
+      ? { wallet: carry.walletBack, held: carry.held, cash: 0, external: 0 }
+      : toOriginal
+        ? { ...splitOriginalRefund(halalas(refund), Math.max(0, received - taken), booking.collections), held: 0 }
+        : { ...splitHeldRefund(halalas(refund), received - taken - halalas(booking.compensation?.amount ?? 0)), cash: 0, external: 0 };
     const walletRefund = split.wallet / 100;
 
     // A passenger whose ticket was cancelled on its own already gave back its seat and place.
@@ -129,7 +142,7 @@ export class BookingCancellationService {
     if (walletRefund > 0) {
       // What the booking spent of transport-only credit goes back as transport-only, so a cancellation never turns
       // a compensation or promotional credit into money that can pay for a stay.
-      const transportBack = Math.min(walletRefund, Number(booking.payment?.walletTransportAmount ?? 0));
+      const transportBack = carry ? carry.transportBack / 100 : Math.min(walletRefund, Number(booking.payment?.walletTransportAmount ?? 0));
       if (transportBack > 0 && booking.payment) {
         await tx.payment.update({ where: { id: booking.payment.id }, data: { walletTransportAmount: { decrement: transportBack } } });
       }
@@ -143,6 +156,10 @@ export class BookingCancellationService {
         createdById: options.reviewedById,
       });
       await this.ledger.walletRefund(tx, { bookingId: booking.id, amount: walletRefund, actorId: options.reviewedById });
+    }
+    if (split.held > 0) {
+      const source = options.rebook ? 'EDIT' : options.notifyAs === 'TRIP_CANCELLED' ? 'TRIP_CANCELLED' : 'CANCELLATION';
+      await this.holds.create(tx, { source, bookingId: booking.id, amount: split.held, note: options.note, actorId: options.reviewedById });
     }
     const pendingRefunds = [];
     if (split.external > 0) {
@@ -172,7 +189,14 @@ export class BookingCancellationService {
       actorId: options.reviewedById,
       reason: options.note,
       before: { status: booking.status },
-      after: { status: 'CANCELLED', refundAmount: walletRefund, originalRefund: (split.external + split.cash) / 100, seats: seatNumbers },
+      after: {
+        status: 'CANCELLED',
+        refundAmount: walletRefund,
+        heldAmount: split.held / 100,
+        originalRefund: (split.external + split.cash) / 100,
+        ...(carry && { carried: (carry.movedReceived + carry.movedWallet) / 100 }),
+        seats: seatNumbers,
+      },
       ip: options.ip,
     });
     if (options.rebook) {
@@ -185,7 +209,7 @@ export class BookingCancellationService {
         extra: { amount, refundMethod: pendingRefunds.map((row) => refundMethodLabel(row.method)).join(' و') },
       });
     } else {
-      await this.notifications.toBookingOwners(tx, options.notifyAs ?? 'BOOKING_CANCELLED', [booking.id], { refundAmount: formatSar(walletRefund), reviewNote: options.customerNote });
+      await this.notifications.toBookingOwners(tx, options.notifyAs ?? 'BOOKING_CANCELLED', [booking.id], { refundAmount: formatSar(walletRefund), heldAmount: formatSar(split.held / 100), reviewNote: options.customerNote });
     }
 
     // Only what the company keeps stays a sale; the unpaid part and the refund both come off the invoice.
@@ -201,11 +225,15 @@ export class BookingCancellationService {
         status: 'CANCELLED',
         refundAmount: halalas(booking.refundAmount ?? 0) / 100 + walletRefund,
         externalRefunded: booking.externalRefunded,
+        // Credited now, as the customer may ask for it any time: handing it back later issues no second credit note.
+        heldForCustomer: (halalas(booking.heldForCustomer) + split.held) / 100,
         payment: booking.payment,
         collections: booking.collections,
         cashMovements: [{ amount: cashRefunded._sum.amount ?? 0 }],
       });
-      const kept = held - halalas(booking.compensation?.amount ?? 0);
+      // What moved to the booking replacing it is sold and invoiced there.
+      const moved = carry ? carry.movedReceived + carry.movedWallet : 0;
+      const kept = Math.max(0, held - moved - halalas(booking.compensation?.amount ?? 0));
       await this.invoices.credit(tx, {
         bookingId: booking.id,
         amount: invoiced.sold - kept - invoiced.credited,
@@ -226,7 +254,7 @@ export class BookingCancellationService {
       data: {
         status: 'CANCELLED',
         // Added to what cancelled tickets already credited to the wallet, as a refund moved to the wallet later adds to it.
-        refundAmount: { increment: walletRefund },
+        refundAmount: (halalas(booking.refundAmount ?? 0) + halalas(walletRefund)) / 100,
         cancelReviewedById: options.reviewedById,
         cancelReviewedAt: new Date(),
         cancelReviewNote: options.note,
@@ -280,7 +308,9 @@ export class BookingCancellationService {
     if (toOriginal && refund > 0 && receivedLeft === 0 && paidFromWallet > 0) {
       throw new BadRequestException('دُفع هذا الحجز من المحفظة، فلا يعود مبلغه إلا إليها');
     }
-    const split = toOriginal ? splitOriginalRefund(refund, receivedLeft, booking.collections) : { wallet: refund, cash: 0, external: 0 };
+    const split = toOriginal
+      ? { ...splitOriginalRefund(refund, receivedLeft, booking.collections), held: 0 }
+      : { ...splitHeldRefund(refund, receivedLeft), cash: 0, external: 0 };
     const walletRefund = split.wallet / 100;
 
     // The seat goes back on sale here and, on a round trip, on its reverse; a seatless passenger gives back their place.
@@ -311,6 +341,7 @@ export class BookingCancellationService {
       });
       await this.ledger.walletRefund(tx, { bookingId: booking.id, amount: walletRefund, actorId: options.reviewedById });
     }
+    await this.holds.create(tx, { source: 'TICKET', bookingId: booking.id, amount: split.held, note: `إلغاء تذكرة ${passenger.fullName}: ${options.note}`, actorId: options.reviewedById });
     const pendingRefunds = [];
     if (split.external > 0) {
       const nonCash = [...new Set(booking.collections.filter((row) => row.method !== 'CASH').map((row) => row.method.toLowerCase()))];
@@ -328,14 +359,14 @@ export class BookingCancellationService {
       where: { id: booking.id },
       data: {
         totalPrice: { decrement: (refund + figures.debtCut) / 100 },
-        refundAmount: { increment: walletRefund },
+        refundAmount: (halalas(booking.refundAmount ?? 0) + halalas(walletRefund)) / 100,
       },
     });
     if (figures.debtCut > 0 && booking.payment) {
       await tx.payment.update({ where: { id: booking.payment.id }, data: { amount: { decrement: figures.debtCut / 100 } } });
     }
     // Money still on its way back stays on the invoice until that refund is executed, which issues its own credit note.
-    await this.invoices.credit(tx, { bookingId: booking.id, amount: split.wallet + figures.debtCut, reason: `إلغاء تذكرة ${passenger.fullName}: ${options.note}`, actorId: options.reviewedById });
+    await this.invoices.credit(tx, { bookingId: booking.id, amount: split.wallet + split.held + figures.debtCut, reason: `إلغاء تذكرة ${passenger.fullName}: ${options.note}`, actorId: options.reviewedById });
 
     await tx.bookingPassenger.update({ where: { id: passenger.id }, data: { cancelled: true, seatNumber: null, hotelRoomId: null, roomNote: null } });
     if (passenger.hotelRoomId) await this.rooms.tidyEmptyRooms(tx, [passenger.hotelRoomId]);
@@ -361,12 +392,13 @@ export class BookingCancellationService {
       actorId: options.reviewedById,
       reason: options.note,
       before: { passenger: passenger.fullName, ticket: ticket.ticketNumber, seat, status: 'CONFIRMED' },
-      after: { status: 'CANCELLED', refundAmount: walletRefund, originalRefund: (split.external + split.cash) / 100, kept: (figures.paidShare - refund) / 100, unpaidRemoved: figures.debtCut / 100 },
+      after: { status: 'CANCELLED', refundAmount: walletRefund, heldAmount: split.held / 100, originalRefund: (split.external + split.cash) / 100, kept: (figures.paidShare - refund) / 100, unpaidRemoved: figures.debtCut / 100 },
       ip: options.ip,
     });
     await this.notifications.toBookingOwners(tx, 'TICKET_CANCELLED', [booking.id], {
       passengerName: passenger.fullName,
       refundAmount: formatSar(walletRefund),
+      heldAmount: formatSar(split.held / 100),
       amount: formatSar((split.external + split.cash) / 100),
       reviewNote: options.note,
     });

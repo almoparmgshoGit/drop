@@ -63,6 +63,9 @@ describe('Vehicles and weekly trips (e2e)', () => {
   const createVehicle = async (body: object) =>
     (await request(http()).post(`${API}/buses`).set(admin.auth).send({ plateNumber: `V-${Date.now()}-${Math.random()}`.slice(0, 30), model: 'هايس', ...body }).expect(201)).body;
 
+  /** The singles range a vehicle really uses, its own or the one it follows. */
+  const singlesOf = async (id: string) => (await request(http()).get(`${API}/buses`).set(admin.auth).expect(200)).body.find((bus: any) => bus.id === id).singles;
+
   beforeAll(async () => {
     ({ app, prisma } = await createTestApp());
     http = () => app.getHttpServer();
@@ -79,14 +82,18 @@ describe('Vehicles and weekly trips (e2e)', () => {
     const bus = await createVehicle({ kind: 'BUS' });
     expect(bus.seatCount).toBe(49);
     const larger = await createVehicle({ kind: 'BUS', seatCount: 50 });
-    expect(larger).toMatchObject({ seatCount: 50, singlesToSeat: 50 });
+    // No range of its own: it follows its type, or the settings' range scaled to its seats.
+    expect(larger).toMatchObject({ seatCount: 50, singlesFromSeat: null, singlesToSeat: null });
+    expect((await singlesOf(larger.id)).to).toBe(50);
     const onLarger = await createTrip({ busId: larger.id });
     expect(onLarger.totalSeats).toBe(50);
     expect(await prisma.seat.count({ where: { tripId: onLarger.id } })).toBe(50);
     await request(http()).post(`${API}/buses`).set(admin.auth).send({ plateNumber: 'TOO-MANY', model: 'باص', kind: 'BUS', seatCount: 200 }).expect(400);
     const van = await createVehicle({ kind: 'VAN', seatCount: 13 });
     expect(van.seatCount).toBe(13);
-    expect(van.singlesToSeat).toBeLessThanOrEqual(13);
+    const vanSingles = await singlesOf(van.id);
+    expect(vanSingles.from).toBeGreaterThanOrEqual(1);
+    expect(vanSingles.to).toBeLessThanOrEqual(13);
     await request(http()).post(`${API}/buses`).set(admin.auth).send({ plateNumber: 'NO-COUNT', model: 'فان', kind: 'VAN' }).expect(400);
   });
 
@@ -197,11 +204,13 @@ describe('Vehicles and weekly trips (e2e)', () => {
       repeatWeekdays: [riyadhWeekday(departure)],
     });
     await trips.extendSeries(first.id);
-    const latest = await prisma.trip.findFirstOrThrow({ where: { seriesId: first.id, departureTime: { lt: startOfNextRiyadhMonth(new Date()) } }, orderBy: { departureTime: 'desc' } });
+    // In a month's last days the sweep has drafted next month already; cleared, so the button is what copies it.
+    await prisma.trip.deleteMany({ where: { seriesId: first.id, id: { not: first.id }, departureTime: { gte: startOfNextRiyadhMonth(new Date()) } } });
+    const latest = await prisma.trip.findFirstOrThrow({ where: { seriesId: first.id }, orderBy: { departureTime: 'desc' } });
     await request(http()).put(`${API}/trips/${latest.id}`).set(admin.auth).send({ price: 222 }).expect(200);
 
     await request(http()).post(`${API}/trips/series/generate-month`).set(admin.auth).send({ month: nextMonth() }).expect(201);
-    const copies = await prisma.trip.findMany({ where: { seriesId: first.id, departureTime: { gte: startOfNextRiyadhMonth(new Date()) } } });
+    const copies = await prisma.trip.findMany({ where: { seriesId: first.id, id: { not: latest.id }, departureTime: { gte: startOfNextRiyadhMonth(new Date()) } } });
     expect(copies.length).toBeGreaterThan(0);
     expect(copies.every((copy) => Number(copy.price) === 222 && copy.tripStatus === 'DRAFT')).toBe(true);
     expect(copies.every((copy) => copy.bookingOpensAt?.getTime() === startOfNextRiyadhMonth(new Date()).getTime())).toBe(true);
@@ -272,17 +281,22 @@ describe('Vehicles and weekly trips (e2e)', () => {
     await request(http()).get(`${API}/trips/admin/all?from=lastYear`).set(admin.auth).expect(400);
   });
 
-  it('lists from now nearest departure first, with each trip expected revenue, and a date range by Riyadh day', async () => {
+  it('lists from now nearest departure first, after the past trips not hidden yet, with each trip expected revenue, and a date range by Riyadh day', async () => {
     const past = await createTrip();
     await prisma.trip.update({ where: { id: past.id }, data: { departureTime: new Date(Date.now() - 2 * DAY), arrivalTime: new Date(Date.now() - 2 * DAY + 5 * 3_600_000) } });
+    // Arrived longer ago than tripsHideEndedAfterDays (30 by default).
+    const old = await createTrip();
+    await prisma.trip.update({ where: { id: old.id }, data: { departureTime: new Date(Date.now() - 32 * DAY), arrivalTime: new Date(Date.now() - 32 * DAY + 5 * 3_600_000) } });
     const far = await createTrip();
     const near = await createTrip();
     await prisma.trip.update({ where: { id: far.id }, data: { departureTime: new Date(Date.now() + 300 * DAY), arrivalTime: new Date(Date.now() + 300 * DAY + 5 * 3_600_000) } });
     await prisma.trip.update({ where: { id: near.id }, data: { departureTime: new Date(Date.now() + 3_600_000), arrivalTime: new Date(Date.now() + 6 * 3_600_000) } });
 
     const upcoming = (await request(http()).get(`${API}/trips/admin/all?from=now`).set(admin.auth).expect(200)).body;
-    expect(upcoming.some((row: any) => row.id === past.id)).toBe(false);
-    expect(upcoming[0].id).toBe(near.id);
+    // A trip that left stays until the settings hide it, then moves to «المخفية».
+    expect(upcoming.some((row: any) => row.id === past.id)).toBe(true);
+    expect(upcoming.some((row: any) => row.id === old.id)).toBe(false);
+    expect(upcoming.find((row: any) => new Date(row.departureTime).getTime() > Date.now()).id).toBe(near.id);
     const times = upcoming.map((row: any) => new Date(row.departureTime).getTime());
     expect(times).toEqual([...times].sort((a, b) => a - b));
     expect(upcoming.every((row: any) => typeof row.expectedRevenue === 'number')).toBe(true);
@@ -290,6 +304,27 @@ describe('Vehicles and weekly trips (e2e)', () => {
     await request(http()).get(`${API}/trips/admin/all?from=2026-02-02&to=2026-02-01`).set(admin.auth).expect(400);
     const occupancy = (await request(http()).get(`${API}/trips/admin/occupancy`).set(admin.auth).expect(200)).body;
     expect(occupancy).toMatchObject({ windowDays: 30, executed: expect.any(Object), next30: expect.any(Object), umrah: expect.any(Object), madinah: expect.any(Object) });
+  });
+
+  it('lists the trips the settings hid under «المخفية», whether their account is closed or still open', async () => {
+    const leftDaysAgo = async (days: number, data: object = {}) => {
+      const trip = await createTrip();
+      const departureTime = new Date(Date.now() - days * DAY);
+      await prisma.trip.update({ where: { id: trip.id }, data: { departureTime, arrivalTime: new Date(departureTime.getTime() + 5 * 3_600_000), tripStatus: 'COMPLETED', ...data } });
+      return trip.id;
+    };
+    const shown = await leftDaysAgo(2);
+    const closed = await leftDaysAgo(10, { financeClosedAt: new Date(Date.now() - 5 * DAY) });
+    const open = await leftDaysAgo(32);
+    const idsOf = async (query: string) => (await request(http()).get(`${API}/trips/admin/all?${query}`).set(admin.auth).expect(200)).body.map((row: any) => row.id);
+    const page = await idsOf('from=now');
+    expect(page).toContain(shown);
+    expect(page).not.toContain(closed);
+    expect(page).not.toContain(open);
+    const hidden = await idsOf('from=now&hidden=only');
+    expect(hidden).not.toContain(shown);
+    expect(hidden).toContain(closed);
+    expect(hidden).toContain(open);
   });
 
   it('copies a trip to a new date as a one-off draft with a new number and no bookings', async () => {

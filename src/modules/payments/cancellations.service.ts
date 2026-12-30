@@ -3,9 +3,10 @@ import { Prisma } from '@prisma/client';
 import { BookingEventsService } from '../../common/services/booking-events.service';
 import { InvoiceLedgerService } from '../../common/services/invoice-ledger.service';
 import { formatSar, NotificationsService } from '../../common/services/notifications.service';
-import { PaymentLedgerService, refundMethodLabel, transactionCode } from '../../common/services/payment-ledger.service';
+import { refundMethodLabel, transactionCode } from '../../common/services/payment-ledger.service';
 import { PrismaService } from '../../common/services/prisma.service';
-import { WalletService } from '../../common/services/wallet.service';
+import { HoldLedgerService } from '../../common/services/hold-ledger.service';
+import { percentRefund } from '../../common/utils/money-split.util';
 import { applicableRule, daysUntil, parseCancellationRules } from '../../common/utils/cancellation-policy.util';
 import { halalas, paymentFigures } from '../../common/utils/payment.util';
 import { recordIntercityDue } from '../../common/utils/intercity.util';
@@ -14,6 +15,7 @@ import { bookingTypeLabel } from '../../common/utils/booking-kinds.util';
 import { bookingWhere, loadScopeFor } from '../../common/utils/permission-scope.util';
 import { ScopedActor, scopedBranchIds } from '../../common/utils/branch-scope.util';
 import { CashActor, CashService } from '../cash/cash.service';
+import { CustomerHoldsService } from '../customer-holds/customer-holds.service';
 import { CancellationsQuery, CancellationTab, ExecuteRefundDto, MoveRefundToWalletDto, PAGE_SIZE } from './payments.dto';
 
 const TX_OPTIONS = { maxWait: 10_000, timeout: 30_000 };
@@ -79,8 +81,8 @@ export class CancellationsService {
     private events: BookingEventsService,
     private invoices: InvoiceLedgerService,
     private notifications: NotificationsService,
-    private wallet: WalletService,
-    private ledger: PaymentLedgerService,
+    private holdLedger: HoldLedgerService,
+    private holds: CustomerHoldsService,
   ) {}
 
   /**
@@ -229,7 +231,7 @@ export class CancellationsService {
         rules,
         daysLeft,
         rule,
-        suggested: rule ? sar((halalas(paid) * rule.percent) / 100) : null,
+        suggested: rule ? sar(percentRefund(halalas(paid), rule.percent)) : null,
       },
       refunds: booking.paymentTransactions.map(toRefund),
     };
@@ -276,7 +278,10 @@ export class CancellationsService {
     }, TX_OPTIONS);
   }
 
-  /** The way out when a card or account can no longer receive the money, so the customer is not left waiting for it. */
+  /**
+   * The way out when a card or account can no longer receive the money: it becomes held for the customer and its deposit in the
+   * wallet is asked for, so the branch manager approves it like any other deposit.
+   */
   async moveToWallet(actor: CashActor, transactionId: string, dto: MoveRefundToWalletDto, ip?: string) {
     const found = await this.findRefund(transactionId);
     await this.assertReach(actor, found.bookingId);
@@ -286,28 +291,18 @@ export class CancellationsService {
       await this.events.lock(tx, found.bookingId);
       await this.assertStillPending(tx, transactionId);
 
-      const booking = await tx.booking.findUniqueOrThrow({ where: { id: found.bookingId }, select: { userId: true, bookingReference: true } });
       const amount = Number(found.amount);
       await tx.paymentTransaction.update({
         where: { id: transactionId },
         data: { status: 'FAILED', failureReason: dto.reason, processedById: actor.userId, processedByName: actor.name ?? null, processedAt: new Date() },
       });
-      await this.wallet.apply(tx, {
-        userId: booking.userId,
-        amount,
-        type: 'REFUND',
-        description: `استرداد إلغاء الحجز ${booking.bookingReference}`,
-        bookingId: found.bookingId,
-        createdById: actor.userId,
-      });
-      await this.ledger.walletRefund(tx, { bookingId: found.bookingId, amount, actorId: actor.userId });
-      await tx.booking.update({ where: { id: found.bookingId }, data: { refundAmount: { increment: amount } } });
-      await this.invoices.credit(tx, { bookingId: found.bookingId, amount: halalas(amount), reason: 'استرداد إلى المحفظة', actorId: actor.userId });
-      await this.events.record(tx, { bookingId: found.bookingId, action: 'REFUND_MOVED_TO_WALLET', actorId: actor.userId, reason: dto.reason, after: { amount, method: found.method }, ip });
+      const hold = await this.holdLedger.create(tx, { source: 'REFUND_MOVED', bookingId: found.bookingId, amount: halalas(amount), note: dto.reason, actorId: actor.userId });
+      await this.invoices.credit(tx, { bookingId: found.bookingId, amount: halalas(amount), reason: 'استرداد معلّق للعميل', actorId: actor.userId });
+      await this.events.record(tx, { bookingId: found.bookingId, action: 'REFUND_MOVED_TO_WALLET', actorId: actor.userId, reason: dto.reason, after: { amount, method: found.method, requested: true }, ip });
       // The money a refund took back no longer counts in what one city owes another for the trip.
       await recordIntercityDue(tx, found.bookingId, 'استرداد');
-      await this.notifications.toBookingOwners(tx, 'REFUND_COMPLETED', [found.bookingId], { amount: formatSar(amount), refundMethod: 'محفظتك' });
-      return { success: true };
+      if (hold) await this.holds.requestDepositInTx(tx, actor, { holdIds: [hold.id], reason: dto.reason }, ip);
+      return { success: true, requested: true };
     }, TX_OPTIONS);
   }
 

@@ -102,7 +102,7 @@ export class BranchesService {
     const [todaySales, monthSales, todayCollections, owing, sessions, openCustodies] = await Promise.all([
       this.prisma.booking.groupBy({ by: ['branchId'], where: { ...live, createdAt: { gte: today, lt: tomorrow } }, _count: true, _sum: { totalPrice: true } }),
       this.prisma.booking.groupBy({ by: ['branchId'], where: { ...live, createdAt: month }, _count: true, _sum: { totalPrice: true } }),
-      this.prisma.bookingCollection.groupBy({ by: ['branchId', 'method'], where: { branchId: { in: branchIds }, createdAt: { gte: today, lt: tomorrow } }, _sum: { amount: true } }),
+      this.prisma.bookingCollection.groupBy({ by: ['branchId', 'method'], where: { branchId: { in: branchIds }, carriedBookingId: null, createdAt: { gte: today, lt: tomorrow } }, _sum: { amount: true } }),
       this.prisma.booking.findMany({
         where: { ...live, payment: { status: 'PENDING' } },
         select: {
@@ -110,6 +110,7 @@ export class BranchesService {
           status: true,
           refundAmount: true,
           externalRefunded: true,
+          heldForCustomer: true,
           payment: { select: { amount: true, walletAmount: true, status: true } },
           collections: { select: { amount: true } },
           cashMovements: { where: { type: 'BOOKING_REFUND' }, select: { amount: true } },
@@ -211,7 +212,7 @@ export class BranchesService {
           _count: { select: { passengers: { where: { cancelled: false } } } },
         },
       }),
-      this.prisma.bookingCollection.groupBy({ by: ['method'], where: { branchId: id, createdAt: { gte: since } }, _sum: { amount: true } }),
+      this.prisma.bookingCollection.groupBy({ by: ['method'], where: { branchId: id, carriedBookingId: null, createdAt: { gte: since } }, _sum: { amount: true } }),
     ]);
 
     const buckets = new Map<string, number>();
@@ -307,6 +308,8 @@ export class BranchesService {
     await this.assertCanStaff(actor, branchId);
     const target = await this.managedTarget(actor, userId);
     if (target.branchId === branchId) throw new ConflictException('هذا الموظف في الفرع بالفعل');
+    // A branch brings its city's trips and money to whoever works in it, so nobody moves themselves.
+    if (userId === actor.userId && actor.role !== 'ADMIN') throw new ForbiddenException('لا يمكنك نقل نفسك إلى فرع آخر');
     const companyWide = actor.permissions.includes('branches.manage') || actor.permissions.includes('employees.manage');
     if (target.branchId && !companyWide) throw new ForbiddenException('هذا الموظف يعمل في فرع آخر، يطلب نقله من الإدارة');
     await this.assertInCities(actor, target.branchId, 'هذا الموظف يعمل في فرع مدينة أخرى، يطلب نقله من الإدارة العامة');
@@ -348,6 +351,7 @@ export class BranchesService {
       const target = await this.managedTarget(actor, userId);
       await this.assertInCities(actor, target.branchId, 'هذا الموظف يعمل في فرع مدينة أخرى، يطلب نقله من الإدارة العامة');
       moves = target.branchId !== branchId;
+      if (moves && userId === actor.userId && actor.role !== 'ADMIN') throw new ForbiddenException('لا يمكنك نقل نفسك إلى فرع آخر');
     }
     const updated = await this.prisma.$transaction(async (tx) => {
       if (userId) {

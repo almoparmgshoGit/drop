@@ -1,7 +1,7 @@
 import { INestApplication } from '@nestjs/common';
 import * as request from 'supertest';
 import { PrismaService } from '../src/common/services/prisma.service';
-import { API, createStaff, createTestApp, loginPassenger, loginStaff, resetDatabase, tripPayload } from './helpers';
+import { API, createStaff, createTestApp, loginBranchStaff, loginPassenger, loginStaff, resetDatabase, tripPayload } from './helpers';
 
 describe('Booking administration (e2e)', () => {
   let app: INestApplication;
@@ -41,7 +41,7 @@ describe('Booking administration (e2e)', () => {
     http = () => app.getHttpServer();
     await resetDatabase(prisma);
     admin = await loginStaff(app, (await createStaff(prisma, 'ADMIN')).phone);
-    staff = await loginStaff(app, (await createStaff(prisma, 'STAFF')).phone);
+    staff = await loginBranchStaff(app, prisma);
   });
 
   afterAll(async () => {
@@ -291,7 +291,12 @@ describe('Booking administration (e2e)', () => {
       expect(results.filter((r) => r.status === 201)).toHaveLength(1);
 
       const profile = await request(http()).get(`${API}/users/profile`).set(user.auth).expect(200);
-      expect(Number(profile.body.walletBalance)).toBe(180);
+      // Paid money waits for the customer with the company; only an approved deposit reaches the wallet.
+      expect(Number(profile.body.walletBalance)).toBe(0);
+      const holds = await prisma.customerHold.findMany({ where: { bookingId: booking.id } });
+      expect(holds).toHaveLength(1);
+      expect(holds[0]).toMatchObject({ source: 'CANCELLATION', status: 'HELD' });
+      expect(Number(holds[0].remaining)).toBe(180);
       expect((await prisma.trip.findUniqueOrThrow({ where: { id: trip.id } })).availableSeats).toBe(49);
       const events = (await details(booking.id)).events.filter((e: any) => e.action === 'CANCELLED');
       expect(events).toHaveLength(1);
@@ -453,6 +458,14 @@ describe('Booking administration (e2e)', () => {
         .post(`${API}/bookings`)
         .set(user.auth)
         .send({ paymentMethod: 'mada', legs: [{ tripId: trip.id, seats }], passengers: seats.map((_, i) => ({ fullName: `مسافر ${i + 1}` })) })
+        .expect(201);
+      // Saved before bookings recorded their direction: everyone aboard such a round trip rides back.
+      await prisma.booking.updateMany({ where: { tripId: trip.id }, data: { kind: null } });
+      // Bought ذهاب فقط: gets off at the destination, so seat 26 goes on sale on the way back.
+      await request(http())
+        .post(`${API}/bookings`)
+        .set(user.auth)
+        .send({ paymentMethod: 'mada', category: 'SINGLES', legs: [{ tripId: trip.id, seats: ['26'] }], passengers: [{ fullName: 'مسافر ذهاب فقط' }] })
         .expect(201);
 
       await request(http()).post(`${API}/trips/${trip.id}/open-reverse`).set(staff.auth).send({ boardingPointName: 'نقطة' }).expect(403);

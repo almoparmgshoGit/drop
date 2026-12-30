@@ -4,6 +4,7 @@ import { TripStopReason } from '@prisma/client';
 import { Transform } from 'class-transformer';
 import { IsBoolean, IsDateString, IsEnum, IsIn, IsInt, IsOptional, IsString, Max, MaxLength, Min } from 'class-validator';
 import { RequirePermission } from '../../common/decorators/auth.decorators';
+import { setRequestScreen } from '../../common/request-context';
 import { TRIP_STATUS_ACTIONS, TripStatusAction } from '../../common/utils/trip-status.util';
 import { TicketsModule } from '../tickets/tickets.module';
 import { TripsModule } from '../trips/trips.module';
@@ -46,6 +47,12 @@ class ApplyTripStatusDto {
   @IsOptional()
   @IsBoolean()
   acknowledgeReturning?: boolean;
+
+  /** The address of the page it was changed from, for the status log; the installed cashier program cannot send it as a header. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(200)
+  screen?: string;
 }
 
 class TripStatusListQuery {
@@ -78,7 +85,9 @@ export class TripStatusController {
   @RequirePermission('trips.start', 'trips.manage')
   @ApiOperation({ summary: "Change a trip's status; the system acts on the new status as it does whoever sets it" })
   apply(@Req() req, @Param('id') id: string, @Body() dto: ApplyTripStatusDto) {
-    return this.service.apply(req.user, id, dto);
+    const { screen, ...input } = dto;
+    setRequestScreen(screen);
+    return this.service.apply(req.user, id, input);
   }
 }
 

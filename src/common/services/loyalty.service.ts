@@ -142,6 +142,7 @@ const EARN_SELECT = {
   housingAmount: true,
   refundAmount: true,
   externalRefunded: true,
+  heldForCustomer: true,
   // Sold as a fixed package: the booking says so, its trip may be on a package and sold as an ordinary trip.
   packageId: true,
   trip: {
@@ -369,7 +370,7 @@ export class LoyaltyService {
   private deserved(booking: EarnBooking, plan: EarnPlan) {
     if (booking.status === 'CANCELLED') return 0;
     const { received, wallet } = paymentFigures(booking.payment, booking.collections);
-    const kept = received + wallet - halalas(booking.refundAmount ?? 0) - halalas(booking.externalRefunded);
+    const kept = received + wallet - halalas(booking.refundAmount ?? 0) - halalas(booking.externalRefunded) - halalas(booking.heldForCustomer);
     return earnedPoints(kept, transportShare({ ...booking, seats: booking._count.passengers, trip: { ...booking.trip, packageId: booking.packageId } }), plan);
   }
 

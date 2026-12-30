@@ -1,5 +1,6 @@
 import { INestApplication } from '@nestjs/common';
 import * as request from 'supertest';
+import { RANK_FIELDS, permissionsOf } from '../src/common/permissions';
 import { PrismaService } from '../src/common/services/prisma.service';
 import { API, createStaff, createTestApp, loginPassenger, loginStaff, openBoarding, resetDatabase, tripPayload } from './helpers';
 
@@ -26,13 +27,14 @@ describe('Supervisor room placement and the housing sheet (e2e)', () => {
     return { trip, staff, session: await loginStaff(app, staff.phone) };
   };
 
-  const book = async (trip: any, seats: string[], roomChoice: string) => {
+  /** Two or more are a family unless said otherwise; a family is always given a private room, so sharers are singles (seats 26–49). */
+  const book = async (trip: any, seats: string[], roomChoice: string, category = seats.length === 1 ? 'SINGLES' : 'FAMILY') => {
     const customer = await loginPassenger(app);
     const booking = (
       await request(http())
         .post(`${API}/bookings`)
         .set(customer.auth)
-        .send({ paymentMethod: 'mada', category: seats.length === 1 ? 'SINGLES' : 'FAMILY', legs: [{ tripId: trip.id, seats, roomChoice }], passengers: seats.map((s) => ({ fullName: `مسافر ${s}` })) })
+        .send({ paymentMethod: 'mada', category, legs: [{ tripId: trip.id, seats, roomChoice }], passengers: seats.map((s) => ({ fullName: `مسافر ${s}` })) })
         .expect(201)
     ).body.bookings[0];
     return { booking, customer };
@@ -53,14 +55,16 @@ describe('Supervisor room placement and the housing sheet (e2e)', () => {
   });
 
   it('gives the permission to supervisors and not to drivers', async () => {
-    const ranks = await prisma.rank.findMany({ where: { id: { in: ['rank-supervisor', 'rank-driver'] } } });
-    expect(ranks.find((rank) => rank.id === 'rank-supervisor')!.permissions).toContain('crew.housing');
-    expect(ranks.find((rank) => rank.id === 'rank-driver')!.permissions).not.toContain('crew.housing');
+    // The two ranks take their permissions from their jobs, in the team app.
+    const holds = async (id: string) => permissionsOf({ role: 'STAFF', rank: await prisma.rank.findUniqueOrThrow({ where: { id }, select: RANK_FIELDS }) }, 'team');
+    expect(await holds('rank-supervisor')).toContain('crew.housing');
+    expect(await holds('rank-driver')).toContain('crew.trips');
+    expect(await holds('rank-driver')).not.toContain('crew.housing');
   });
 
   it('places one passenger, takes the type from the booking, tells the customer, and leaves the others', async () => {
     const { trip, session } = await scenario();
-    const { booking, customer } = await book(trip, ['1', '2'], 'SHARED');
+    const { booking, customer } = await book(trip, ['31', '32'], 'SHARED', 'SINGLES');
 
     const res = await place(session, trip, booking.passengers[0], { roomNumber: ' 305 ' }).expect(201);
     expect(res.body).toEqual({ roomNumber: '305', roomType: 'SHARED', passengers: 1 });
@@ -114,7 +118,7 @@ describe('Supervisor room placement and the housing sheet (e2e)', () => {
 
   it('never mixes the two room types, and whole-booking is for private rooms only', async () => {
     const { trip, session } = await scenario();
-    const shared = await book(trip, ['1', '2'], 'SHARED');
+    const shared = await book(trip, ['31', '32'], 'SHARED', 'SINGLES');
     const privately = await book(trip, ['28'], 'PRIVATE');
 
     await place(session, trip, shared.booking.passengers[0], { roomNumber: '30', wholeBooking: true }).expect(400);
@@ -171,7 +175,7 @@ describe('Supervisor room placement and the housing sheet (e2e)', () => {
 
   it('counts beds and rooms from what was booked, before anyone is placed', async () => {
     const { trip } = await scenario({ sharedRoomCapacity: 4, privateRoomCapacity: 2, privateRoomPrice: 50 });
-    await book(trip, ['1', '2', '3', '4', '5'], 'SHARED');
+    await book(trip, ['26', '27', '28', '29', '30'], 'SHARED', 'SINGLES');
     await book(trip, ['6', '7', '8'], 'PRIVATE');
     await book(trip, ['34'], 'PRIVATE');
 

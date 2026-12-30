@@ -259,6 +259,17 @@ export class MoneyTraceService {
     return { items };
   }
 
+  /** These bookings and the ones they replaced (an edit moves the payments, their drawer movements stay where the money was taken). */
+  private async withReplaced(ids: string[]) {
+    const all = new Set(ids);
+    for (let next = ids; next.length > 0; ) {
+      const rows = await this.prisma.bookingCollection.findMany({ where: { bookingId: { in: next }, amount: { gt: 0 }, carriedBookingId: { not: null } }, select: { carriedBookingId: true } });
+      next = [...new Set(rows.map((row) => row.carriedBookingId!))].filter((id) => !all.has(id));
+      next.forEach((id) => all.add(id));
+    }
+    return [...all];
+  }
+
   /** Every riyal a booking paid: how it was paid, who took it, and for cash the road it took after. */
   async traceBooking(actor: CashActor, bookingId: string) {
     const booking = await this.prisma.booking.findUnique({
@@ -272,9 +283,11 @@ export class MoneyTraceService {
     if (!booking) throw new NotFoundException('الحجز غير موجود');
     // One booking, one balance: its money is collected over all the records of its group (outbound, return, stay…).
     const legs = booking.groupReference ? await this.prisma.booking.findMany({ where: { groupReference: booking.groupReference }, select: { id: true, branchId: true, totalPrice: true, status: true } }) : [{ id: booking.id, branchId: booking.branchId, totalPrice: booking.totalPrice, status: booking.status }];
-    const legIds = legs.map((leg) => leg.id);
+    const ownIds = legs.map((leg) => leg.id);
+    // A payment an edit moved here is traced from the booking it was taken on, through every edit since.
+    const legIds = await this.withReplaced(ownIds);
     const [collections, cashMovements] = await Promise.all([
-      this.prisma.bookingCollection.findMany({ where: { bookingId: { in: legIds } }, orderBy: { createdAt: 'asc' }, select: { id: true, method: true, amount: true, createdAt: true, createdByName: true, createdById: true, branch: { select: { name: true } } } }),
+      this.prisma.bookingCollection.findMany({ where: { bookingId: { in: ownIds } }, orderBy: { createdAt: 'asc' }, select: { id: true, method: true, amount: true, createdAt: true, createdByName: true, createdById: true, carriedBookingId: true, branch: { select: { name: true } } } }),
       this.prisma.cashMovement.findMany({ where: { bookingId: { in: legIds } }, orderBy: { createdAt: 'asc' }, select: { id: true, type: true, amount: true, createdAt: true, createdByName: true, session: { select: { branchId: true } } } }),
     ]);
     const sessionBranches = cashMovements.map((row) => row.session.branchId);
@@ -302,7 +315,7 @@ export class MoneyTraceService {
         by: row.createdByName,
         byId: row.createdById,
         branch: row.branch?.name ?? null,
-        via: viaCrew ? `حصّله المشرف ${viaCrew.holderName ?? ''} على الباص${viaCrew.handedAt ? ` وسلّمه ${viaCrew.handedByName ? `عند ${viaCrew.handedByName}` : ''}` : ' ولم يُسلّمه بعد'}` : viaMarketer ? `حصّله المسوّق ${viaMarketer.holderName ?? ''}` : null,
+        via: viaCrew ? `حصّله المشرف ${viaCrew.holderName ?? ''} على الباص${viaCrew.handedAt ? ` وسلّمه ${viaCrew.handedByName ? `عند ${viaCrew.handedByName}` : ''}` : ' ولم يُسلّمه بعد'}` : viaMarketer ? `حصّله المسوّق ${viaMarketer.holderName ?? ''}` : row.carriedBookingId ? (Number(row.amount) > 0 ? 'منقول من الحجز قبل تعديله' : 'نُقل إلى الحجز المعدَّل') : null,
       };
     });
 

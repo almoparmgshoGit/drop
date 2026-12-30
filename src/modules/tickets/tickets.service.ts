@@ -1,5 +1,6 @@
 import { ScopeUser, bookingInScope, canReachTrip, completeScopeUser, loadScopeFor, tripWhere } from '../../common/utils/permission-scope.util';
 import { fillContractRent } from '../../common/utils/contract-rent.util';
+import { recordTripStage } from '../../common/utils/trip-stage.util';
 import { BadRequestException, ConflictException, ForbiddenException, HttpException, HttpStatus, Injectable, NotFoundException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import * as crypto from 'crypto';
@@ -288,6 +289,7 @@ export class TicketsService {
         busType: true,
         tripStatus: true,
         executedAt: true,
+        stage: true,
         liveStatus: true,
         totalSeats: true,
         availableSeats: true,
@@ -331,6 +333,7 @@ export class TicketsService {
         miqat: true,
         tripStatus: true,
         executedAt: true,
+        stage: true,
         ...CREW_WINDOW_SELECT,
         bus: { select: { plateNumber: true, model: true, color: true } },
         boardingPoints: { select: { id: true, name: true, time: true, address: true, lat: true, lng: true } },
@@ -479,6 +482,7 @@ export class TicketsService {
       });
       // The finished trip goes onto its bus office's statement with its rent stored now, from the price table if none was entered.
       if (status === 'ARRIVED') await fillContractRent(tx, { id: tripId });
+      await recordTripStage(tx, [tripId]);
       await tx.tripStatusUpdate.create({ data: { tripId, status, boardingPointId: pointId, pointName: point?.name, actorId: actor.userId, actorName: actorUser?.name } });
       this.realtime.tripChanged(tripId);
 
@@ -668,7 +672,7 @@ export class TicketsService {
     await this.assertAssigned(actor, tripId);
     const trip = await this.prisma.trip.findUnique({
       where: { id: tripId },
-      select: { id: true, tripCode: true, origin: true, destination: true, arrivalTime: true, busType: true, tripStatus: true, bookingType: true, manifestSentAt: true, unpaidBoarding: true, ...CREW_WINDOW_SELECT },
+      select: { id: true, tripCode: true, origin: true, destination: true, arrivalTime: true, busType: true, tripStatus: true, stage: true, bookingType: true, manifestSentAt: true, unpaidBoarding: true, ...CREW_WINDOW_SELECT },
     });
     if (!trip) throw new NotFoundException('Trip not found');
     // Once the office has sent the list, the crew may read it before the trip opens for them.
@@ -852,6 +856,7 @@ export class TicketsService {
         bookingType: true,
         tripStatus: true,
         unpaidBoarding: true,
+        stage: true,
         liveStatus: true,
         manifestSentAt: true,
         currentBoardingPoint: { select: { id: true, name: true } },

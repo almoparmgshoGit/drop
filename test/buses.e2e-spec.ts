@@ -2,7 +2,7 @@ import { INestApplication } from '@nestjs/common';
 import { randomUUID } from 'crypto';
 import * as request from 'supertest';
 import { PrismaService } from '../src/common/services/prisma.service';
-import { API, createStaff, createTestApp, loginPassenger, loginStaff, nextPhone, resetDatabase, STAFF_PASSWORD, tripPayload, validIqama } from './helpers';
+import { API, createStaff, createTestApp, loginBranchStaff, loginPassenger, loginStaff, resetDatabase, STAFF_PASSWORD, tripPayload, validIqama } from './helpers';
 
 describe('Buses, drivers and office statements (e2e)', () => {
   let app: INestApplication;
@@ -57,6 +57,9 @@ describe('Buses, drivers and office statements (e2e)', () => {
 
   const statementOf = async (office: any, month: string, session = admin) =>
     (await request(http()).get(`${API}/bus-offices/${office.id}/statement?month=${month}`).set(session.auth).expect(200)).body;
+
+  /** An office is owed for finished trips only. */
+  const finish = (...trips: any[]) => prisma.trip.updateMany({ where: { id: { in: trips.map((trip) => trip.id) } }, data: { tripStatus: 'COMPLETED' } });
 
   const setCost = (trip: any, body: object, session = admin) => request(http()).patch(`${API}/bus-offices/trips/${trip.id}/cost`).set(session.auth).send(body);
 
@@ -180,7 +183,7 @@ describe('Buses, drivers and office statements (e2e)', () => {
 
       const listed = await request(http()).get(`${API}/drivers`).set(staff.auth).expect(200);
       const row = listed.body.find((d: any) => d.id === driver.id);
-      expect(row.nationality).toBe('باكستان');
+      expect(row.nationality).toBe(driver.nationality);
       expect(row.passwordHash).toBeUndefined();
     });
 
@@ -196,7 +199,7 @@ describe('Buses, drivers and office statements (e2e)', () => {
       const existing = await createStaff(prisma, 'DRIVER');
       await request(http()).patch(`${API}/drivers/${existing.id}`).set(admin.auth).send({ iqamaNumber: validIqama(4242), nationality: 'هندي', licenseExpiry: '2027-11-30' }).expect(200);
       const profile = await prisma.driverProfile.findUniqueOrThrow({ where: { userId: existing.id } });
-      expect(profile.iqamaNumber).toBe('2111111111');
+      expect(profile.iqamaNumber).toBe(validIqama(4242));
     });
 
     it('will not edit someone who is not a driver through this screen', async () => {
@@ -204,12 +207,11 @@ describe('Buses, drivers and office statements (e2e)', () => {
     });
 
     it('stops a limited manager taking over a driver account beyond their own access', async () => {
-      const rank = await prisma.rank.create({ data: { name: `مدير باصات ${Date.now()}`, role: 'STAFF', jobId: 'job-office', permissions: ['buses.view', 'buses.manage'] } });
-      const manager = await createStaff(prisma, 'STAFF', nextPhone(), rank.id);
-      const session = await loginStaff(app, manager.phone);
+      const session = await loginBranchStaff(app, prisma, { panelPermissions: ['buses.view', 'buses.manage'] });
+      const beyondTheirs = (res: any) => expect(res.body.message).toContain('يتجاوز صلاحياتك');
       const driver = await createDriver();
-      await request(http()).patch(`${API}/drivers/${driver.id}`).set(session.auth).send({ password: 'new-password-123' }).expect(403);
-      await request(http()).post(`${API}/drivers`).set(session.auth).send(driverBody()).expect(403);
+      await request(http()).post(`${API}/drivers`).set(session.auth).send(driverBody()).expect(403).expect(beyondTheirs);
+      await request(http()).patch(`${API}/drivers/${driver.id}`).set(session.auth).send({ password: 'new-password-123' }).expect(403).expect(beyondTheirs);
     });
 
     it('stops a driver: no new trips, no login, and refused while assigned', async () => {
@@ -249,8 +251,7 @@ describe('Buses, drivers and office statements (e2e)', () => {
     };
 
     it('lets a bus manager add to the shared list, and nobody without the permission', async () => {
-      const rank = await prisma.rank.create({ data: { name: `باصات فقط ${Date.now()}`, role: 'STAFF', jobId: 'job-office', permissions: ['buses.view', 'buses.manage'] } });
-      const manager = await loginStaff(app, (await createStaff(prisma, 'STAFF', nextPhone(), rank.id)).phone);
+      const manager = await loginBranchStaff(app, prisma, { panelPermissions: ['buses.view', 'buses.manage'] });
       await request(http()).post(`${API}/services`).set(manager.auth).send({ name: `شاحن ${++counter}` }).expect(201);
       await request(http()).post(`${API}/services`).set(staff.auth).send({ name: 'ممنوع' }).expect(403);
     });
@@ -443,6 +444,8 @@ describe('Buses, drivers and office statements (e2e)', () => {
       await setCost(first, { driverExpense: 100 }).expect(200);
       await setCost(second, { driverExpense: 100, delegationExpense: 450 }).expect(200);
 
+      expect((await statementOf(office, monthOf(first.departureTime))).rows).toEqual([]);
+      await finish(first, second);
       const statement = await statementOf(office, monthOf(first.departureTime));
       const row = statement.rows.find((r: any) => r.tripCode === second.tripCode);
       expect(row).toMatchObject({ rental: 1500, driverExpense: 100, delegationExpense: 450, expenses: 550, due: 950 });
@@ -460,6 +463,7 @@ describe('Buses, drivers and office statements (e2e)', () => {
       const other = await createTrip(await createBus((await createOffice()).id));
       await prisma.trip.updateMany({ where: { id: { in: [draft.id, cancelled.id, other.id] } }, data: { departureTime: noPrice.departureTime } });
 
+      await finish(noPrice, other);
       const statement = await statementOf(office, monthOf(noPrice.departureTime));
       expect(statement.rows.map((r: any) => r.tripCode)).toEqual([noPrice.tripCode]);
       expect(statement.summary.missingRental).toEqual([noPrice.tripCode]);
@@ -468,6 +472,7 @@ describe('Buses, drivers and office statements (e2e)', () => {
     it('counts a trip in the Riyadh month it departs', async () => {
       const office = await createOffice();
       const trip = await createTrip(await createBus(office.id));
+      await finish(trip);
       // 22:30 UTC on 30 Sep is already 1 Oct in Riyadh.
       await prisma.trip.update({ where: { id: trip.id }, data: { departureTime: new Date('2031-09-30T22:30:00.000Z'), arrivalTime: new Date('2031-10-01T05:00:00.000Z') } });
       expect((await statementOf(office, '2031-09')).rows).toHaveLength(0);
@@ -480,6 +485,7 @@ describe('Buses, drivers and office statements (e2e)', () => {
       const trips = [await createTrip(bus, { busRentalPrice: 0.1 }), await createTrip(bus, { busRentalPrice: 0.2 })];
       const when = new Date(trips[0].departureTime);
       await prisma.trip.update({ where: { id: trips[1].id }, data: { departureTime: when } });
+      await finish(...trips);
       const statement = await statementOf(office, monthOf(trips[0].departureTime));
       expect(statement.summary.rental).toBe(0.3);
     });
@@ -508,6 +514,7 @@ describe('Buses, drivers and office statements (e2e)', () => {
     const settledOffice = async () => {
       const office = await createOffice();
       const trip = await createTrip(await createBus(office.id));
+      await finish(trip);
       return { office, trip, month: monthOf(trip.departureTime) };
     };
 

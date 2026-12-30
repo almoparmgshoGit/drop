@@ -3,7 +3,7 @@ import * as request from 'supertest';
 import { CashService } from '../src/modules/cash/cash.service';
 import { CollectionsService } from '../src/modules/cash/collections.service';
 import { PrismaService } from '../src/common/services/prisma.service';
-import { API, createStaff, createTestApp, loginPassenger, loginStaff, nextPhone, resetDatabase, tripPayload } from './helpers';
+import { API, cashierKeys, createStaff, createTestApp, loginPassenger, loginStaff, nextPhone, openCashierBox, resetDatabase, tripPayload } from './helpers';
 
 const PNG = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex');
 const PDF = Buffer.from('%PDF-1.7 test', 'latin1');
@@ -71,7 +71,7 @@ describe('Cash drawer and custody', () => {
     branchId = main.id;
     otherBranchId = other.id;
 
-    const cashierRank = await rank('test-cash-cashier', ['cash.view', 'cash.operate', 'custody.issue', 'custody.settle']);
+    const cashierRank = await rank('test-cash-cashier', cashierKeys(['cash.view', 'cash.operate', 'custody.issue', 'custody.settle']));
     cashierUser = await createStaff(prisma, 'STAFF', nextPhone(), cashierRank);
     await prisma.user.update({ where: { id: cashierUser.id }, data: { branchId } });
     cashier = await loginStaff(app, (cashierUser as any).phone);
@@ -109,14 +109,18 @@ describe('Cash drawer and custody', () => {
     });
 
     it('offers only drawers the caller can open, and every branch only for administering', async () => {
-      const mixedRank = await rank('test-cash-mixed', ['cash.view', 'employees.manage']);
+      const mixedRank = await rank('test-cash-mixed', cashierKeys(['cash.view', 'employees.manage']));
       const mixedUser = await createStaff(prisma, 'STAFF', nextPhone(), mixedRank);
       await prisma.user.update({ where: { id: mixedUser.id }, data: { branchId } });
       const mixed = await loginStaff(app, (mixedUser as any).phone);
       const names = async (path: string, auth: Record<string, string>) => (await get(path, auth).expect(200)).body.map((b: { id: string }) => b.id).sort();
 
       expect(await names('/cash/branches', mixed.auth)).toEqual([branchId]);
+      // Managing employees reaches the manager's own branch, and every branch of their city only when held «مدينته».
+      expect(await names('/cash/branches?all=true', mixed.auth)).toEqual([branchId]);
+      await rank('test-cash-mixed', cashierKeys(['cash.view', 'employees.manage@city']));
       expect(await names('/cash/branches?all=true', mixed.auth)).toEqual([branchId, otherBranchId].sort());
+      expect(await names('/cash/branches', mixed.auth)).toEqual([branchId]);
       expect(await names('/cash/branches?all=true', cashier.auth)).toEqual([branchId]);
       expect(await names('/cash/branches', admin.auth)).toEqual([branchId, otherBranchId].sort());
       await get(`/cash/branches/${otherBranchId}/overview`, mixed.auth).expect(403);
@@ -169,13 +173,17 @@ describe('Cash drawer and custody', () => {
       await open(undefined, 300).expect(201);
     });
 
-    it('alerts all-branch holders when the opening differs, but not the person who did it', async () => {
-      const managerRank = await rank('test-cash-manager', ['cash.all_branches', 'cash.view']);
-      const manager = await createStaff(prisma, 'STAFF', nextPhone(), managerRank);
+    it('alerts the city’s cash readers when the opening differs, but not the person who did it', async () => {
+      const managerRank = await rank('test-cash-manager', cashierKeys(['cash.view@city', 'cash.operate@city']));
+      const [manager, opener] = [await createStaff(prisma, 'STAFF', nextPhone(), managerRank), await createStaff(prisma, 'STAFF', nextPhone(), managerRank)];
+      // Both work at another branch of the same city.
+      await prisma.user.updateMany({ where: { id: { in: [manager.id, opener.id] } }, data: { branchId: otherBranchId } });
       await open(undefined, 500).expect(201);
       await close(500);
-      await open(undefined, 100, { note: 'إيداع في البنك' }, cashier.auth).expect(201);
+      await open(undefined, 100, { note: 'إيداع في البنك' }, (await loginStaff(app, opener.phone)).auth).expect(201);
       expect(await prisma.notification.count({ where: { userId: manager.id, event: 'CASH_OPENING_CHANGED' } })).toBe(1);
+      expect(await prisma.notification.count({ where: { userId: opener.id, event: 'CASH_OPENING_CHANGED' } })).toBe(0);
+      // Reading one's own branch only is not enough to be alerted.
       expect(await prisma.notification.count({ where: { userId: cashierUser.id, event: 'CASH_OPENING_CHANGED' } })).toBe(0);
     });
 
@@ -355,8 +363,9 @@ describe('Cash drawer and custody', () => {
     });
 
     it('needs a reason for a difference and tells the managers', async () => {
-      const managerRank = await rank('test-cash-manager', ['cash.all_branches', 'cash.view']);
+      const managerRank = await rank('test-cash-manager', cashierKeys(['cash.view@city']));
       const manager = await createStaff(prisma, 'STAFF', nextPhone(), managerRank);
+      await prisma.user.update({ where: { id: manager.id }, data: { branchId: otherBranchId } });
       await open(undefined, 1000).expect(201);
       expect((await close(980)).status).toBe(400);
       expect((await close(980, 'x')).status).toBe(400);
@@ -466,8 +475,24 @@ describe('Cash drawer and custody', () => {
     const receipt = (bookingId: string, amount: number) => prisma.$transaction((tx) => app.get(CollectionsService).collectInTx(tx, actor(), { method: 'CASH', branchId, bookingId, amount }));
     const refund = (bookingId: string, amount: number) => prisma.$transaction((tx) => cash.recordBookingRefund(tx, actor(), { branchId, bookingId, amount }));
 
-    it('adds receipts to the drawer and marks the payment complete once fully paid', async () => {
+    /** The main box opened, and all its cash floated to the admin's own cashier box: booking cash goes through that one only. */
+    const openBox = async (amount: number) => {
+      await open(undefined, amount).expect(201);
+      await prisma.user.update({ where: { id: adminUser.id }, data: { branchId } });
+      await openCashierBox(app, admin.auth, branchId, adminUser.id, amount);
+    };
+    const boxLines = async () => (await overview()).cashierBoxes[0].lines;
+
+    it('never takes booking cash into the main box', async () => {
       await open(undefined, 100).expect(201);
+      const booking = await makeBooking('PENDING', 300);
+      await expect(receipt(booking.id, 100)).rejects.toThrow(/صندوق الكاشير فقط/);
+      expect((await overview()).lines).toMatchObject({ receipts: 0, expected: 100 });
+      expect(await prisma.bookingCollection.count({ where: { bookingId: booking.id } })).toBe(0);
+    });
+
+    it('adds receipts to the drawer and marks the payment complete once fully paid', async () => {
+      await openBox(100);
       const booking = await makeBooking('PENDING', 300);
       await receipt(booking.id, 100);
       expect((await prisma.payment.findUniqueOrThrow({ where: { bookingId: booking.id } })).status).toBe('PENDING');
@@ -475,11 +500,12 @@ describe('Cash drawer and custody', () => {
       await receipt(booking.id, 200);
       const payment = await prisma.payment.findUniqueOrThrow({ where: { bookingId: booking.id } });
       expect(payment).toMatchObject({ status: 'COMPLETED', method: 'cash' });
-      expect((await overview()).lines).toMatchObject({ receipts: 300, expected: 400 });
+      expect(await boxLines()).toMatchObject({ opening: 100, receipts: 300, expected: 400 });
+      expect((await overview()).lines).toMatchObject({ receipts: 0, cashierFloats: 100, expected: 0 });
     });
 
     it('refuses cash for a booking already paid online or cancelled', async () => {
-      await open().expect(201);
+      await openBox(1000);
       const paid = await makeBooking('SIMULATED', 100, 'mada');
       await expect(receipt(paid.id, 50)).rejects.toThrow(/مستحق/);
       const cancelled = await makeBooking('PENDING', 100);
@@ -488,7 +514,7 @@ describe('Cash drawer and custody', () => {
     });
 
     it('cannot refund what was never taken in cash, or twice, or again after a wallet refund', async () => {
-      await open(undefined, 100).expect(201);
+      await openBox(100);
       const booking = await makeBooking('PENDING', 300);
       await expect(refund(booking.id, 10)).rejects.toThrow(/إلغاء/);
       await receipt(booking.id, 300);
@@ -497,7 +523,7 @@ describe('Cash drawer and custody', () => {
       await expect(refund(booking.id, 201)).rejects.toThrow(/200/);
       await refund(booking.id, 200);
       await expect(refund(booking.id, 1)).rejects.toThrow();
-      expect((await overview()).lines).toMatchObject({ receipts: 300, refunds: 200, expected: 200 });
+      expect(await boxLines()).toMatchObject({ receipts: 300, refunds: 200, expected: 200 });
 
       const online = await makeBooking('SIMULATED', 100, 'mada');
       await prisma.booking.update({ where: { id: online.id }, data: { status: 'CANCELLED' } });
@@ -505,7 +531,7 @@ describe('Cash drawer and custody', () => {
     });
 
     it('cannot pay out more cash than the drawer holds', async () => {
-      await open(undefined, 0).expect(201);
+      await openBox(0);
       const booking = await makeBooking('PENDING', 300);
       await receipt(booking.id, 300);
       await issue(250).expect(201);
@@ -520,6 +546,9 @@ describe('Cash drawer and custody', () => {
     const earlier = (await issue(100).expect(201)).body;
     await close(100);
     await open(undefined, 1500, { note: 'تغذية الصندوق من الإدارة' }).expect(201);
+    // The day's cash is worked from the admin's own cashier box: booking cash never enters the main one.
+    await prisma.user.update({ where: { id: adminUser.id }, data: { branchId } });
+    const box = await openCashierBox(app, admin.auth, branchId, adminUser.id, 1500);
     await settle(earlier.id, admin.auth, 30, [{ data: PNG, name: 'a.png' }]).expect(201);
 
     const booking = await prisma.booking.create({
@@ -538,7 +567,14 @@ describe('Cash drawer and custody', () => {
     await prisma.$transaction((tx) => cash.recordBookingRefund(tx, actor, { branchId, bookingId: booking.id, amount: 120 }));
     await issue(800).expect(201);
 
-    expect((await overview()).lines).toEqual({ opening: 1500, receipts: 1160, refunds: 120, custodyIssued: 800, custodyReturned: 70, expected: 1810 });
+    const none = { advancesIssued: 0, advancesRepaid: 0, salariesPaid: 0, expensesPaid: 0, remitted: 0, cashierFloats: 0, cashierHandovers: 0, handedOver: 0, vouchersIn: 0, vouchersOut: 0, tripIncome: 0, cityFunding: 0, cityTransfers: 0 };
+    const figures = { opening: 1500, receipts: 1160, refunds: 120, custodyIssued: 800, custodyReturned: 70, expected: 1810 };
+    expect((await overview()).cashierBoxes[0].lines).toEqual({ ...none, ...figures, held: 0, spendable: 1810 });
+    // The closing count waits for the treasurer, whose receipt puts it in the main box; that one closes last.
+    const { pendingHandover } = (await post(`/cash/sessions/${box.id}/close`, admin.auth, { countedCash: 1810, expectedBalance: 1810 }).expect(201)).body;
+    expect((await close(0)).status).toBe(409);
+    await post(`/cash/handovers/${pendingHandover.id}/receive`, admin.auth, { receivedAmount: 1810 }).expect(201);
+    expect((await overview()).lines).toEqual({ ...none, opening: 1500, receipts: 0, refunds: 0, custodyIssued: 0, custodyReturned: 0, cashierFloats: 1500, cashierHandovers: 1810, expected: 1810 });
     const closed = (await close(1810)).body;
     expect(Number(closed.difference)).toBe(0);
   });

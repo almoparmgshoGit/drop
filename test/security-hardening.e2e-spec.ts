@@ -1,21 +1,16 @@
 import { INestApplication } from '@nestjs/common';
 import * as request from 'supertest';
 import { PrismaService } from '../src/common/services/prisma.service';
-import { API, createStaff, createTestApp, loginPassenger, loginStaff, resetDatabase, tripPayload } from './helpers';
+import { API, createStaff, createTestApp, loginBranchStaff, loginPassenger, loginStaff, resetDatabase, tripPayload } from './helpers';
 
 describe('Security hardening (e2e)', () => {
   let app: INestApplication;
   let prisma: PrismaService;
   let http: () => any;
   let admin: any;
-  let rankCounter = 0;
 
-  const rankedStaff = async (permissions: string[]) => {
-    const job = await prisma.jobType.findFirstOrThrow();
-    const rank = await prisma.rank.create({ data: { id: `test-sec-${++rankCounter}`, name: `رتبة اختبار ${rankCounter}`, role: 'STAFF', jobId: job.id, permissions } });
-    const user = await createStaff(prisma, 'STAFF', undefined, rank.id);
-    return { user, ...(await loginStaff(app, user.phone)) };
-  };
+  /** A counter employee of a branch in Yanbu holding exactly these; «@city» reaches the app's own bookings, which have no branch. */
+  const rankedStaff = (permissions: string[]) => loginBranchStaff(app, prisma, { permissions: permissions.map((key) => `cashier:${key}`) });
   const createTrip = async (overrides = {}) => (await request(http()).post(`${API}/trips`).set(admin.auth).send(tripPayload(overrides)).expect(201)).body;
   /** A traveller booking alone sits with the singles (26-49 on these trips), so a one-seat booking is a singles one. */
   const bookReq = (user: any, tripId: string, seats = ['30'], extra = {}) =>
@@ -35,7 +30,7 @@ describe('Security hardening (e2e)', () => {
 
   afterAll(async () => {
     await resetDatabase(prisma);
-    await prisma.rank.deleteMany({ where: { id: { startsWith: 'test-sec-' } } });
+    await prisma.rank.deleteMany({ where: { id: { startsWith: 'test-rank-' } } });
     await app.close();
   });
 
@@ -88,35 +83,42 @@ describe('Security hardening (e2e)', () => {
 
   describe('wallet and points', () => {
     it('stops an employee crediting themselves unless the rank allows it', async () => {
-      const staff = await rankedStaff(['wallet.adjust']);
+      // Reaches every customer, so what refuses them is that the wallet is their own.
+      const staff = await rankedStaff(['wallet.adjust', 'cities.all']);
       const url = `${API}/users/${staff.user.id}/wallet`;
-      await request(http()).put(url).set(staff.auth).send({ amount: 100, description: 'لنفسي' }).expect(403);
+      const refused = await request(http()).put(url).set(staff.auth).send({ amount: 100, description: 'لنفسي' }).expect(403);
+      expect(refused.body.message).toContain('بنفسك');
       await request(http()).put(`${url}/reset`).set(admin.auth).expect(200);
 
-      const allowed = await rankedStaff(['wallet.adjust', 'wallet.adjust_self']);
+      const allowed = await rankedStaff(['wallet.adjust@city', 'wallet.adjust_self']);
       await request(http()).put(`${API}/users/${allowed.user.id}/wallet`).set(allowed.auth).send({ amount: 100, description: 'مسموح' }).expect(200);
     });
 
     it('holds an employee to the daily limit across customers, including under simultaneous requests', async () => {
       await request(http()).put(`${API}/settings`).set(admin.auth).send({ walletAdjustDailyLimit: 100 }).expect(200);
-      const staff = await rankedStaff(['wallet.adjust']);
+      const staff = await rankedStaff(['wallet.adjust@city']);
+      // Customers are reached through their bookings in the employee's city.
       const customer = await loginPassenger(app);
+      await book(customer, (await createTrip()).id);
       const results = await Promise.all(
         Array.from({ length: 4 }, () => request(http()).put(`${API}/users/${customer.user.id}/wallet`).set(staff.auth).send({ amount: 40, description: 'دفعة' })),
       );
       expect(results.filter((res) => res.status === 200)).toHaveLength(2);
       expect(results.filter((res) => res.status === 403)).toHaveLength(2);
 
-      const unlimited = await rankedStaff(['wallet.adjust', 'wallet.adjust_unlimited']);
+      const unlimited = await rankedStaff(['wallet.adjust@city', 'wallet.adjust_unlimited']);
       await request(http()).put(`${API}/users/${customer.user.id}/wallet`).set(unlimited.auth).send({ amount: 5000, description: 'تعويض' }).expect(200);
     });
 
     it('applies the same rules to points', async () => {
       await request(http()).put(`${API}/settings`).set(admin.auth).send({ loyaltyAdjustDailyLimit: 100 }).expect(200);
-      const staff = await rankedStaff(['loyalty.adjust']);
+      const staff = await rankedStaff(['loyalty.adjust@city']);
+      const everywhere = await rankedStaff(['loyalty.adjust', 'cities.all']);
       const customer = await loginPassenger(app);
+      await book(customer, (await createTrip()).id);
       const url = (id: string) => `${API}/loyalty/customers/${id}/adjust`;
-      await request(http()).post(url(staff.user.id)).set(staff.auth).send({ points: 10, reason: 'لنفسي' }).expect(403);
+      const refused = await request(http()).post(url(everywhere.user.id)).set(everywhere.auth).send({ points: 10, reason: 'لنفسي' }).expect(403);
+      expect(refused.body.message).toContain('بنفسك');
       await request(http()).post(url(customer.user.id)).set(staff.auth).send({ points: 80, reason: 'تعويض' }).expect(201);
       await request(http()).post(url(customer.user.id)).set(staff.auth).send({ points: -30, reason: 'تصحيح' }).expect(403);
     });
@@ -127,15 +129,16 @@ describe('Security hardening (e2e)', () => {
       await saveRules([{ minDays: 0, percent: 50 }]);
       const trip = await createTrip();
       const customer = await loginPassenger(app);
-      const staff = await rankedStaff(['bookings.cancel']);
+      const staff = await rankedStaff(['bookings.cancel@city']);
 
       const first = await book(customer, trip.id, ['30']);
       await request(http()).post(`${API}/bookings/${first.id}/admin-cancel`).set(staff.auth).send({ note: 'قرار', refundAmount: 180 }).expect(403);
       await request(http()).post(`${API}/bookings/${first.id}/admin-cancel`).set(staff.auth).send({ note: 'قرار' }).expect(201);
-      expect(Number((await prisma.user.findUniqueOrThrow({ where: { id: customer.user.id } })).walletBalance)).toBe(90);
+      expect(Number((await prisma.booking.findUniqueOrThrow({ where: { id: first.id } })).heldForCustomer)).toBe(90);
+      expect(Number((await prisma.user.findUniqueOrThrow({ where: { id: customer.user.id } })).walletBalance)).toBe(0);
 
       const second = await book(customer, trip.id, ['31']);
-      const senior = await rankedStaff(['bookings.cancel', 'refunds.override_policy']);
+      const senior = await rankedStaff(['bookings.cancel@city', 'refunds.override_policy']);
       await request(http()).post(`${API}/bookings/${second.id}/admin-cancel`).set(senior.auth).send({ note: 'قرار', refundAmount: 180 }).expect(201);
     });
 
@@ -152,7 +155,7 @@ describe('Security hardening (e2e)', () => {
       const trip = await createTrip();
       const customer = await loginPassenger(app);
       const booking = await book(customer, trip.id);
-      const staff = await rankedStaff(['bookings.cancel']);
+      const staff = await rankedStaff(['bookings.cancel@city']);
       await request(http()).post(`${API}/bookings/${booking.id}/admin-cancel`).set(staff.auth).send({ note: 'قرار' }).expect(403);
       await request(http()).post(`${API}/bookings/${booking.id}/admin-cancel`).set(staff.auth).send({ note: 'قرار', refundAmount: 0 }).expect(201);
     });
@@ -190,7 +193,7 @@ describe('Security hardening (e2e)', () => {
       const trip = await createTrip({ busRentalPrice: 7777 });
       const customer = await loginPassenger(app);
       await book(customer, trip.id);
-      const staff = await rankedStaff(['customers.view']);
+      const staff = await rankedStaff(['customers.view@city']);
       const res = await request(http()).get(`${API}/users/${customer.user.id}`).set(staff.auth).expect(200);
       expect(res.body.bookings[0].trip.origin).toBe(trip.origin);
       expect(res.body.bookings[0].tickets[0].ticketNumber).toBeTruthy();
@@ -201,7 +204,7 @@ describe('Security hardening (e2e)', () => {
     it('shows trip rent only to those who manage trips or see rates', async () => {
       const trip = await createTrip({ busRentalPrice: 7777 });
       const rentOf = async (auth: any) => (await request(http()).get(`${API}/trips/admin/all`).set(auth).expect(200)).body.find((row: any) => row.id === trip.id).busRentalPrice;
-      expect(await rentOf((await rankedStaff(['loyalty.view'])).auth)).toBeUndefined();
+      expect(await rentOf((await rankedStaff(['trips.view'])).auth)).toBeUndefined();
       expect(Number(await rentOf((await rankedStaff(['buses.rates', 'trips.view'])).auth))).toBe(7777);
       expect(Number(await rentOf((await rankedStaff(['trips.manage'])).auth))).toBe(7777);
     });
@@ -239,25 +242,36 @@ describe('Security hardening (e2e)', () => {
         arrivalTime: new Date(departure + 3_600_000).toISOString(),
       });
       const customer = await loginPassenger(app);
-      await book(customer, trip.id, ['26']);
-      // Publishing opened the way back; the seat sold since is closed on it by the link.
+      const roundTrip = async (seat: string) =>
+        (await request(http()).post(`${API}/bookings`).set(customer.auth).send({ paymentMethod: 'mada', category: 'SINGLES', legs: [{ tripId: trip.id, seats: [seat] }, { tripId: reverse.id, seats: [seat] }], passengers: [{ fullName: `مسافر ${seat}` }] }).expect(201)).body.bookings;
+      const seatsLeft = async (id: string) => (await prisma.trip.findUniqueOrThrow({ where: { id } })).availableSeats;
+      const stranger = await loginPassenger(app);
+      // Publishing opened the way back. A ذهاب فقط passenger does not ride back, so their seat stays on sale there.
       const reverse = await prisma.trip.findFirstOrThrow({ where: { reverseOfTripId: trip.id } });
-      expect(reverse.availableSeats).toBe(48);
+      await book(customer, trip.id, ['26']);
+      expect(await seatsLeft(trip.id)).toBe(48);
+      expect(await seatsLeft(reverse.id)).toBe(49);
 
-      const outbound = await book(customer, trip.id, ['27']);
-      expect((await prisma.trip.findUniqueOrThrow({ where: { id: reverse.id } })).availableSeats).toBe(47);
-      await bookReq(customer, reverse.id, ['27']).expect(409);
+      // A round journey holds its seat both ways, once each.
+      const [outbound, back] = await roundTrip('27');
+      expect(await seatsLeft(trip.id)).toBe(47);
+      expect(await seatsLeft(reverse.id)).toBe(48);
+      await bookReq(stranger, reverse.id, ['27']).expect(409);
+      await bookReq(stranger, trip.id, ['27']).expect(409);
 
+      // Someone riding only the way back takes nothing on the way there.
       const onReverse = await book(customer, reverse.id, ['28']);
-      await bookReq(customer, trip.id, ['28']).expect(409);
-      expect((await prisma.trip.findUniqueOrThrow({ where: { id: trip.id } })).availableSeats).toBe(46);
+      await bookReq(stranger, reverse.id, ['28']).expect(409);
+      expect(await seatsLeft(trip.id)).toBe(47);
+      expect(await seatsLeft(reverse.id)).toBe(47);
 
-      await request(http()).post(`${API}/bookings/${outbound.id}/admin-cancel`).set(admin.auth).send({ note: 'قرار' }).expect(201);
-      expect((await prisma.trip.findUniqueOrThrow({ where: { id: reverse.id } })).availableSeats).toBe(47);
-      await book(customer, reverse.id, ['27']);
+      for (const leg of [outbound, back]) await request(http()).post(`${API}/bookings/${leg.id}/admin-cancel`).set(admin.auth).send({ note: 'قرار' }).expect(201);
+      expect(await seatsLeft(trip.id)).toBe(48);
+      expect(await seatsLeft(reverse.id)).toBe(48);
+      await book(stranger, reverse.id, ['27']);
 
       await request(http()).post(`${API}/bookings/${onReverse.id}/admin-cancel`).set(admin.auth).send({ note: 'قرار' }).expect(201);
-      expect(await prisma.seat.findFirstOrThrow({ where: { tripId: trip.id, seatNumber: '28' } })).toMatchObject({ isBooked: false });
+      expect(await prisma.seat.findFirstOrThrow({ where: { tripId: reverse.id, seatNumber: '28' } })).toMatchObject({ isBooked: false });
     });
 
     it('splits the wallet so no leg of a round trip is charged below zero', async () => {

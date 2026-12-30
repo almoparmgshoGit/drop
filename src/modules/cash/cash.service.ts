@@ -1126,8 +1126,9 @@ export class CashService {
   /**
    * Cash handed back for a cancelled booking. Every refund already made in any other way counts
    * against what the customer paid, so the same money cannot be refunded twice.
+   * credited: a held amount («معلّق للعميل») handed back, whose credit note was issued when it was held.
    */
-  async recordBookingRefund(tx: Db, actor: CashActor, input: { branchId: string; bookingId: string; amount: number }) {
+  async recordBookingRefund(tx: Db, actor: CashActor, input: { branchId: string; bookingId: string; amount: number; credited?: boolean }) {
     const branch = await this.lockBranch(tx, input.branchId);
     const session = await this.drawerFor(tx, actor, branch, true);
     await this.events.lock(tx, input.bookingId);
@@ -1142,7 +1143,7 @@ export class CashService {
 
     const { received, wallet } = paymentFigures(booking.payment, booking.collections);
     const cashRefunded = booking.cashMovements.reduce((sum, row) => sum + halalas(row.amount), 0);
-    const unrefunded = received + wallet - halalas(booking.refundAmount ?? 0) - halalas(booking.externalRefunded) - cashRefunded;
+    const unrefunded = received + wallet - halalas(booking.refundAmount ?? 0) - halalas(booking.externalRefunded) - halalas(booking.heldForCustomer) - cashRefunded;
     const refundable = Math.min(await this.netCashOf(tx, booking.id), unrefunded);
     const amount = toHalalas(input.amount);
     if (amount <= 0 || amount > refundable) {
@@ -1152,7 +1153,21 @@ export class CashService {
     if (amount > expected) throw new ConflictException(`المبلغ أكبر من الرصيد المتوقع في الصندوق (${formatSar(toSar(expected))})`);
 
     await this.addMovement(tx, actor, session.id, 'BOOKING_REFUND', input.amount, { bookingId: booking.id });
-    await this.invoices.credit(tx, { bookingId: booking.id, amount, reason: 'استرداد نقدي', actorId: actor.userId });
+    if (!input.credited) await this.invoices.credit(tx, { bookingId: booking.id, amount, reason: 'استرداد نقدي', actorId: actor.userId });
+    return session;
+  }
+
+  /** Cash handed back for a cancelled hotel-only stay, from the employee's box: never more than the cash taken for it. */
+  async recordStayRefund(tx: Db, actor: CashActor, input: { branchId: string; stayBookingId: string; amount: number }) {
+    const branch = await this.lockBranch(tx, input.branchId);
+    const session = await this.drawerFor(tx, actor, branch, true);
+    const amount = toHalalas(input.amount);
+    const refundable = await this.netCashOfStay(tx, input.stayBookingId);
+    if (amount <= 0 || amount > refundable) throw new BadRequestException(`الحد الأقصى للاسترداد النقدي من هذا الحجز ${formatSar(toSar(Math.max(0, refundable)))}`);
+    const { spendable: expected } = await this.spendableOf(tx, session);
+    if (amount > expected) throw new ConflictException(`المبلغ أكبر من الرصيد المتوقع في الصندوق (${formatSar(toSar(expected))})`);
+    await this.addMovement(tx, actor, session.id, 'BOOKING_REFUND', input.amount, { stayBookingId: input.stayBookingId });
+    return session;
   }
 
   // ---------------------------------------------------------------- internals
@@ -1495,8 +1510,22 @@ export class CashService {
     return this.lockBranch(tx, branchId);
   }
 
-  private async netCashOf(db: Db, bookingId: string) {
-    const groups = await db.cashMovement.groupBy({ by: ['type'], where: { bookingId }, _sum: { amount: true } });
+  /**
+   * The cash still in the drawers for a booking, in halalas. An edit moves cash to the booking that replaces it on paper only
+   * (its drawer movement is never rewritten), so what came with an edit counts here and what left with one does not.
+   */
+  async netCashOf(db: Db, bookingId: string) {
+    const [groups, carried] = await Promise.all([
+      db.cashMovement.groupBy({ by: ['type'], where: { bookingId }, _sum: { amount: true } }),
+      db.bookingCollection.aggregate({ where: { bookingId, method: 'CASH', carriedBookingId: { not: null } }, _sum: { amount: true } }),
+    ]);
+    const sum = (type: CashMovementType) => toHalalas(groups.find((group) => group.type === type)?._sum.amount ?? 0);
+    return sum('BOOKING_RECEIPT') - sum('BOOKING_REFUND') + toHalalas(carried._sum.amount ?? 0);
+  }
+
+  /** The cash still in the drawers for a hotel-only stay, in halalas. */
+  async netCashOfStay(db: Db, stayBookingId: string) {
+    const groups = await db.cashMovement.groupBy({ by: ['type'], where: { stayBookingId }, _sum: { amount: true } });
     const sum = (type: CashMovementType) => toHalalas(groups.find((group) => group.type === type)?._sum.amount ?? 0);
     return sum('BOOKING_RECEIPT') - sum('BOOKING_REFUND');
   }

@@ -65,7 +65,7 @@ export class CancellationsController {
 
   @Post('refunds/:id/move-to-wallet')
   @RequirePermission('refunds.execute')
-  @ApiOperation({ summary: 'Credit a refund that cannot reach the original method to the wallet instead' })
+  @ApiOperation({ summary: 'Ask to deposit a refund that cannot reach the original method in the wallet instead; the branch manager approves it' })
   moveToWallet(@Req() req, @Param('id') id: string, @Body() dto: MoveRefundToWalletDto) {
     return this.cancellations.moveToWallet(req.user, id, dto, req.ip);
   }

@@ -1,24 +1,30 @@
 import { INestApplication } from '@nestjs/common';
 import * as request from 'supertest';
 import { PrismaService } from '../src/common/services/prisma.service';
-import { API, STAFF_PASSWORD, createStaff, createTestApp, loginPassenger, loginStaff, nextPhone, resetDatabase, tripPayload, officialDetails, validIqama } from './helpers';
+import { API, STAFF_PASSWORD, cashierKeys, createStaff, createTestApp, givePanelRole, loginPassenger, loginStaff, nextPhone, resetDatabase, tripPayload, officialDetails, validIqama } from './helpers';
 
 describe('Ranks and permissions', () => {
   let app: INestApplication;
   let prisma: PrismaService;
   let admin: any;
   let rankCounter = 0;
+  let branchId: string;
 
   const http = () => app.getHttpServer();
 
-  const makeRank = (permissions: string[], jobId = 'job-office') =>
-    prisma.rank.create({ data: { name: `rank ${Date.now()} ${++rankCounter}`, role: jobId === 'job-driver' ? 'DRIVER' : 'STAFF', jobId, permissions } });
+  /** Keys as an ordinary rank stores them: the crew tools in the team app, everything else in the cashier program. */
+  const stored = (keys: string[]) => keys.flatMap((key) => (key.startsWith('crew.') ? [`team:${key}`] : cashierKeys([key])));
+
+  const makeRank = (keys: string[], jobId = 'job-office') =>
+    prisma.rank.create({ data: { name: `rank ${Date.now()} ${++rankCounter}`, role: jobId === 'job-driver' ? 'DRIVER' : 'STAFF', jobId, permissions: stored(keys) } });
 
   const uniqueName = (label: string) => `${label} ${Date.now()} ${++rankCounter}`;
 
+  /** All work at one branch, which is as far as their permissions reach. */
   const employeeWith = async (permissions: string[]) => {
     const rank = await makeRank(permissions);
     const user = await createStaff(prisma, 'STAFF', nextPhone(), rank.id);
+    await prisma.user.update({ where: { id: user.id }, data: { branchId } });
     return { user, rank, ...(await loginStaff(app, user.phone)) };
   };
 
@@ -26,6 +32,7 @@ describe('Ranks and permissions', () => {
     ({ app, prisma } = await createTestApp());
     await resetDatabase(prisma);
     admin = await loginStaff(app, (await createStaff(prisma, 'ADMIN')).phone);
+    branchId = (await prisma.branch.create({ data: { name: 'فرع الرتب' } })).id;
   });
 
   afterAll(async () => {
@@ -79,7 +86,7 @@ describe('Ranks and permissions', () => {
     it('applies an edited rank to tokens that are already issued', async () => {
       const { auth, rank } = await employeeWith(['buses.view']);
       await request(http()).get(`${API}/buses`).set(auth).expect(200);
-      await request(http()).put(`${API}/ranks/${rank.id}`).set(admin.auth).send({ permissions: ['trips.view'] }).expect(200);
+      await request(http()).put(`${API}/ranks/${rank.id}`).set(admin.auth).send({ permissions: stored(['trips.view']) }).expect(200);
       await request(http()).get(`${API}/buses`).set(auth).expect(403);
       await request(http()).get(`${API}/trips/admin/all`).set(auth).expect(200);
     });
@@ -179,6 +186,8 @@ describe('Ranks and permissions', () => {
 
     beforeAll(async () => {
       manager = await employeeWith(['employees.view', 'employees.manage', 'customers.view', 'customers.manage']);
+      // May delete employees and ranks too, so what refuses below is the other's wider access and not a missing permission.
+      await givePanelRole(prisma, manager.user.id, ['employees.delete']);
     });
 
     const hire = (rankId: string) =>
@@ -192,9 +201,9 @@ describe('Ranks and permissions', () => {
     });
 
     it('refuses creating or widening a rank beyond the manager', async () => {
-      await request(http()).post(`${API}/ranks`).set(manager.auth).send({ name: 'واسعة', jobId: 'job-office', permissions: ['wallet.adjust'] }).expect(403);
-      const own = await request(http()).post(`${API}/ranks`).set(manager.auth).send({ name: `ضيقة ${Date.now()}`, jobId: 'job-office', permissions: ['customers.view'] }).expect(201);
-      await request(http()).put(`${API}/ranks/${own.body.id}`).set(manager.auth).send({ permissions: ['wallet.adjust'] }).expect(403);
+      await request(http()).post(`${API}/ranks`).set(manager.auth).send({ name: 'واسعة', jobId: 'job-office', permissions: stored(['wallet.adjust']) }).expect(403);
+      const own = await request(http()).post(`${API}/ranks`).set(manager.auth).send({ name: `ضيقة ${Date.now()}`, jobId: 'job-office', permissions: stored(['customers.view']) }).expect(201);
+      await request(http()).put(`${API}/ranks/${own.body.id}`).set(manager.auth).send({ permissions: stored(['wallet.adjust']) }).expect(403);
     });
 
     it('refuses editing a rank that already exceeds the manager', async () => {
@@ -205,10 +214,13 @@ describe('Ranks and permissions', () => {
     it('refuses taking over a more powerful account', async () => {
       const adminUser = await prisma.user.findFirstOrThrow({ where: { role: 'ADMIN' } });
       const accountant = await createStaff(prisma, 'STAFF', nextPhone(), 'rank-accountant');
+      // Both work at the manager's branch, so what refuses is their wider access and not another branch.
+      await prisma.user.updateMany({ where: { id: { in: [adminUser.id, accountant.id] } }, data: { branchId } });
       for (const target of [adminUser, accountant]) {
         await request(http()).put(`${API}/users/${target.id}`).set(manager.auth).send({ password: 'attacker-controlled-pw' }).expect(403);
         await request(http()).delete(`${API}/users/${target.id}`).set(manager.auth).expect(403);
       }
+      await prisma.user.update({ where: { id: adminUser.id }, data: { branchId: null } });
     });
 
     it('refuses changing your own rank', async () => {
@@ -219,6 +231,10 @@ describe('Ranks and permissions', () => {
     it('does not let customer access turn a customer into a staff login', async () => {
       const { auth } = await employeeWith(['customers.manage']);
       const passenger = await loginPassenger(app);
+      // A customer is edited by the branch they booked with, and by no other.
+      await request(http()).put(`${API}/users/${passenger.user.id}`).set(auth).send({ name: 'اسم صحيح' }).expect(403);
+      const trip = (await request(http()).post(`${API}/trips`).set(admin.auth).send(tripPayload({ tripCode: `RC${Date.now()}` })).expect(201)).body;
+      await prisma.booking.create({ data: { bookingReference: `RC-${Date.now()}`, userId: passenger.user.id, tripId: trip.id, branchId, source: 'BRANCH', status: 'CONFIRMED', totalPrice: 100 } });
       await request(http()).put(`${API}/users/${passenger.user.id}`).set(auth).send({ name: 'اسم صحيح' }).expect(200);
       await request(http()).put(`${API}/users/${passenger.user.id}`).set(auth).send({ password: 'attacker-controlled-pw' }).expect(403);
       await request(http()).put(`${API}/users/${passenger.user.id}`).set(auth).send({ rankId: 'rank-driver' }).expect(403);
@@ -226,8 +242,11 @@ describe('Ranks and permissions', () => {
 
     it('deletes accounts for good only with the delete permission of their kind', async () => {
       const editor = await employeeWith(['customers.manage', 'employees.manage']);
-      const staffDeleter = await employeeWith(['employees.delete']);
-      const deleter = await employeeWith(['customers.delete']);
+      // Deleting for good belongs to the panel.
+      const staffDeleter = await employeeWith([]);
+      await givePanelRole(prisma, staffDeleter.user.id, ['employees.delete']);
+      const deleter = await employeeWith([]);
+      await givePanelRole(prisma, deleter.user.id, ['customers.delete']);
       const passenger = await loginPassenger(app);
       await request(http()).delete(`${API}/users/${passenger.user.id}`).set(editor.auth).expect(403);
       await request(http()).delete(`${API}/users/${passenger.user.id}`).set(staffDeleter.auth).expect(403);
@@ -335,7 +354,7 @@ describe('Ranks and permissions', () => {
       const passenger = await loginPassenger(app);
       await request(http()).post(`${API}/users/${passenger.user.id}/promote`).set(admin.auth).send({ rankId: 'rank-driver' }).expect(400);
       const employee = await createStaff(prisma, 'STAFF', nextPhone(), 'rank-bookings');
-      const moved = await request(http()).post(`${API}/users/${employee.id}/promote`).set(admin.auth).send({ rankId: 'rank-supervisor' }).expect(201);
+      const moved = await request(http()).post(`${API}/users/${employee.id}/promote`).set(admin.auth).send({ rankId: 'rank-supervisor', ...officialDetails() }).expect(201);
       expect(moved.body.rank.id).toBe('rank-supervisor');
       await request(http()).post(`${API}/auth/login`).send({ phone: employee.phone, password: STAFF_PASSWORD }).expect(201);
     });
@@ -352,7 +371,7 @@ describe('Ranks and permissions', () => {
       await request(http()).post(`${API}/users/${passenger.user.id}/promote`).set(manager.auth).send(CREW).expect(403);
       await request(http()).post(`${API}/users/${passenger.user.id}/promote`).set(manager.auth).send({ ...CREW, rankId: 'rank-admin' }).expect(403);
       const own = await makeRank(['employees.manage']);
-      await request(http()).post(`${API}/users/${passenger.user.id}/promote`).set(manager.auth).send({ ...CREW, rankId: own.id }).expect(201);
+      await request(http()).post(`${API}/users/${passenger.user.id}/promote`).set(manager.auth).send({ ...CREW, rankId: own.id, ...officialDetails() }).expect(201);
 
       const accountant = await createStaff(prisma, 'STAFF', nextPhone(), 'rank-accountant');
       await request(http()).post(`${API}/users/${accountant.id}/promote`).set(manager.auth).send({ rankId: own.id }).expect(403);
@@ -382,7 +401,7 @@ describe('Ranks and permissions', () => {
 
     it('hires into a new job through a rank of that job', async () => {
       const job = await createJob({ name: uniqueName('محصل') }).expect(201);
-      const rank = await request(http()).post(`${API}/ranks`).set(admin.auth).send({ name: uniqueName('محصل أول'), jobId: job.body.id, permissions: ['bookings.view'] }).expect(201);
+      const rank = await request(http()).post(`${API}/ranks`).set(admin.auth).send({ name: uniqueName('محصل أول'), jobId: job.body.id, permissions: stored(['bookings.view']) }).expect(201);
       const hired = await request(http()).post(`${API}/users`).set(admin.auth).send({ name: 'موظف', phone: nextPhone(), rankId: rank.body.id, password: 'a-long-enough-password', ...officialDetails() }).expect(201);
       expect(hired.body.role).toBe('STAFF');
       expect(hired.body.rank.job.id).toBe(job.body.id);
@@ -392,7 +411,7 @@ describe('Ranks and permissions', () => {
 
     it('offers a custom job for trips according to its trip role', async () => {
       const relief = await createJob({ name: uniqueName('سائق احتياطي'), tripRole: 'DRIVER' }).expect(201);
-      const rank = await request(http()).post(`${API}/ranks`).set(admin.auth).send({ name: uniqueName('احتياطي'), jobId: relief.body.id, permissions: ['crew.trips', 'crew.track'] }).expect(201);
+      const rank = await request(http()).post(`${API}/ranks`).set(admin.auth).send({ name: uniqueName('احتياطي'), jobId: relief.body.id, permissions: stored(['crew.trips', 'crew.track']) }).expect(201);
       expect(rank.body.role).toBe('DRIVER');
       const noApp = await request(http()).post(`${API}/ranks`).set(admin.auth).send({ name: uniqueName('بلا تطبيق'), jobId: relief.body.id, permissions: [] }).expect(201);
       const driver = await createStaff(prisma, 'DRIVER', nextPhone(), rank.body.id);

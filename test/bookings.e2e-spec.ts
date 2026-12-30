@@ -117,8 +117,8 @@ describe('Trips, bookings & tickets (e2e)', () => {
       const user = await loginPassenger(app);
       await book(user, { legs: legsFor(trip, ['3']), passengers: people(1), category: 'SINGLES' }).expect(400);
       await book(user, { legs: legsFor(trip, ['26']), passengers: people(1), category: 'SINGLES' }).expect(201);
-      // A traveller alone is not a family; a family sits anywhere, the singles seats included.
-      await book(user, { legs: legsFor(trip, ['3']), passengers: people(1), category: 'FAMILY' }).expect(400);
+      // Men travelling alone are not a family; a family sits anywhere, the singles seats included.
+      await book(user, { legs: legsFor(trip, ['3']), passengers: [{ fullName: 'مسافر', gender: 'MALE' }], category: 'FAMILY' }).expect(400);
       await book(user, { legs: legsFor(trip, ['27', '28']), passengers: people(2), category: 'FAMILY' }).expect(201);
       await book(user, { legs: legsFor(trip, ['3', '4']), passengers: people(2), category: 'FAMILY' }).expect(201);
     });
@@ -159,21 +159,27 @@ describe('Trips, bookings & tickets (e2e)', () => {
     });
 
     it('books a round trip as two linked bookings', async () => {
-      const outbound = await createTrip({ price: 100 });
-      const inbound = await createTrip({ price: 80, origin: 'مكة المكرمة', destination: 'ينبع' });
+      const departure = Date.now() + 200 * 86_400_000;
+      const at = (hours: number) => new Date(departure + hours * 3_600_000).toISOString();
+      const outbound = await createTrip({ price: 100, direction: 'ROUND_TRIP', departureTime: at(0), arrivalTime: at(5), reverseEnabled: true, reverseDepartureAt: at(8) });
+      const inbound = await prisma.trip.findFirstOrThrow({ where: { reverseOfTripId: outbound.id } });
+      const unlinked = await createTrip({ price: 80, origin: 'مكة المكرمة', destination: 'ينبع', departureTime: at(48), arrivalTime: at(53) });
       const user = await loginPassenger(app);
-      const res = await book(user, {
+      const journey = (returnTripId: string) => ({
         legs: [
           { tripId: outbound.id, seats: ['1', '2'] },
-          { tripId: inbound.id, seats: ['3', '4'] },
+          { tripId: returnTripId, seats: ['3', '4'] },
         ],
         passengers: people(2),
-      }).expect(201);
+      });
+      // The app comes back only on the trip linked to the outbound.
+      await book(user, journey(unlinked.id)).expect(400);
+      const res = await book(user, journey(inbound.id)).expect(201);
       expect(res.body.bookings).toHaveLength(2);
       expect(res.body.bookings[0].groupReference).toBe(res.body.bookings[1].groupReference);
-      // The outbound's price covers coming back: 2 × 100 for the journey, shared by the tickets in proportion to their prices.
+      // The outbound's price covers coming back: 2 × 100 for the journey, half on each ticket.
       const totals = res.body.bookings.map((b: any) => Number(b.totalPrice)).sort((a: number, b: number) => a - b);
-      expect(totals).toEqual([88.89, 111.11]);
+      expect(totals).toEqual([100, 100]);
     });
   });
 
@@ -225,14 +231,19 @@ describe('Trips, bookings & tickets (e2e)', () => {
       expect(Number(res.body.bookings[0].totalPrice)).toBe(180);
     });
 
-    it('uses the package price when the trip belongs to one', async () => {
+    it('uses the package price when the trip is booked as one, and its own price otherwise', async () => {
       const pkg = await request(http()).post(`${API}/packages`).set(admin.auth).send({ name: 'باقة', price: 720, status: 'PUBLISHED' }).expect(201);
       const trip = await createTrip({ price: 100, packageId: pkg.body.id });
       const user = await loginPassenger(app);
-      const quote = await request(http()).post(`${API}/bookings/quote`).set(user.auth).send({ legs: legsFor(trip, ['1']) }).expect(201);
+      const quote = await request(http()).post(`${API}/bookings/quote`).set(user.auth).send({ legs: legsFor(trip, ['1']), packageId: pkg.body.id }).expect(201);
       expect(quote.body.total).toBe(720);
-      const details = await request(http()).get(`${API}/trips/${trip.id}`).expect(200);
+      const details = await request(http()).get(`${API}/trips/${trip.id}?packageId=${pkg.body.id}`).expect(200);
       expect(details.body.pricePerSeat).toBe(720);
+
+      // A trip on a package still sells as an ordinary trip.
+      const ordinary = await request(http()).post(`${API}/bookings/quote`).set(user.auth).send({ legs: legsFor(trip, ['1']) }).expect(201);
+      expect(ordinary.body.total).toBe(100);
+      expect((await request(http()).get(`${API}/trips/${trip.id}`).expect(200)).body.pricePerSeat).toBe(100);
     });
 
     it('debits the wallet for real, so it cannot be spent twice', async () => {
@@ -324,7 +335,10 @@ describe('Trips, bookings & tickets (e2e)', () => {
       return { trip, user, booking: res.body.bookings[0] };
     };
 
-    it('runs request, approval, seat release and wallet refund end to end', async () => {
+    /** What the cancellation still owes the customer. */
+    const heldOf = async (id: string) => Number((await prisma.booking.findUniqueOrThrow({ where: { id }, select: { heldForCustomer: true } })).heldForCustomer);
+
+    it('runs request, approval, seat release and a held refund end to end', async () => {
       const { trip, user, booking } = await bookOne();
       await request(http()).post(`${API}/bookings/${booking.id}/cancel`).set(user.auth).send({ reason: 'ظرف طارئ' }).expect(201);
 
@@ -334,7 +348,8 @@ describe('Trips, bookings & tickets (e2e)', () => {
       await request(http()).post(`${API}/bookings/${booking.id}/cancellation/review`).set(admin.auth).send({ approve: true }).expect(201);
 
       const profile = await request(http()).get(`${API}/users/profile`).set(user.auth).expect(200);
-      expect(Number(profile.body.walletBalance)).toBe(180);
+      expect(Number(profile.body.walletBalance)).toBe(0);
+      expect(await heldOf(booking.id)).toBe(180);
       const map = await request(http()).get(`${API}/bookings/seat-map/${trip.id}`).set(user.auth).expect(200);
       expect(map.body.seats.find((s: any) => s.seatNumber === '38').status).toBe('available');
       expect(map.body.availableSeats).toBe(49);
@@ -349,7 +364,8 @@ describe('Trips, bookings & tickets (e2e)', () => {
       await request(http()).post(`${API}/bookings/${booking.id}/cancellation/review`).set(admin.auth).send({ approve: true, refundAmount: 500 }).expect(400);
       await request(http()).post(`${API}/bookings/${booking.id}/cancellation/review`).set(admin.auth).send({ approve: true, refundAmount: 40 }).expect(201);
       const profile = await request(http()).get(`${API}/users/profile`).set(user.auth).expect(200);
-      expect(Number(profile.body.walletBalance)).toBe(40);
+      expect(Number(profile.body.walletBalance)).toBe(0);
+      expect(await heldOf(booking.id)).toBe(40);
     });
 
     it('restores the booking when the request is rejected', async () => {
@@ -366,7 +382,7 @@ describe('Trips, bookings & tickets (e2e)', () => {
       await request(http()).post(`${API}/bookings/${booking.id}/cancel`).set(stranger.auth).send({}).expect(404);
     });
 
-    it('refunds every booking when a trip is cancelled', async () => {
+    it('holds the money of every booking when a trip is cancelled', async () => {
       const trip = await createTrip({ price: 90 });
       const a = await loginPassenger(app);
       const b = await loginPassenger(app);
@@ -376,7 +392,9 @@ describe('Trips, bookings & tickets (e2e)', () => {
       const res = await request(http()).post(`${API}/trips/${trip.id}/cancel`).set(admin.auth).send({}).expect(201);
       expect(res.body.cancelledBookings).toBe(2);
       const fresh = await prisma.user.findUnique({ where: { id: a.user.id } });
-      expect(Number(fresh.walletBalance)).toBe(90);
+      expect(Number(fresh.walletBalance)).toBe(0);
+      const holds = await prisma.customerHold.findMany({ where: { booking: { tripId: trip.id } } });
+      expect(holds.map((hold: any) => [hold.source, Number(hold.remaining)])).toEqual([['TRIP_CANCELLED', 90], ['TRIP_CANCELLED', 90]]);
     });
   });
 

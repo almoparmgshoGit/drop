@@ -26,6 +26,7 @@ import { riyadhDate } from '../../common/utils/time.util';
 import { hotelHousingTerms, housingCharge, HousingTerms, isRoomSellable, privateRoomsNeeded } from '../../common/utils/housing-price.util';
 import { applicableRule, daysUntil, parseCancellationRules } from '../../common/utils/cancellation-policy.util';
 import { paymentFigures } from '../../common/utils/payment.util';
+import { percentRefund, splitRoundOverLegs, spreadDiscount, spreadWhole, wholeRiyals } from '../../common/utils/money-split.util';
 import { cancelledTicketsTake, ticketCancelFigures } from '../../common/utils/ticket-cancel.util';
 import { normalizeSaudiPhone } from '../../common/utils/phone.util';
 import { isLinkedReturn } from '../../common/utils/linked-return.util';
@@ -175,11 +176,17 @@ const SAFE_USER_SELECT = { select: { id: true, name: true, phone: true } };
 const withoutPlaceholderRoom = <P extends { hotelRoom?: { numbered?: boolean } | null }>(passenger: P): P =>
   passenger.hotelRoom && passenger.hotelRoom.numbered === false ? { ...passenger, hotelRoom: null } : passenger;
 
+/** Cancelling a whole booking writes the internal note on each of its tickets, so there too the customer reads their own note. */
+const withCustomerReason = <P extends { ticket?: { cancelReason?: string | null } | null }>(passenger: P, booking: { cancelReviewNote: string | null; cancelCustomerNote: string | null }): P =>
+  passenger.ticket?.cancelReason && passenger.ticket.cancelReason === booking.cancelReviewNote
+    ? { ...passenger, ticket: { ...passenger.ticket, cancelReason: booking.cancelCustomerNote } }
+    : passenger;
+
 function toCustomerBooking<T extends { cancelReviewNote: string | null; cancelCustomerNote: string | null }>(booking: T) {
   // A manual price shows to the customer as its amount; why and by whom stays with staff.
   const { cancelCustomerNote, cancelReviewedById: _reviewer, idempotencyKey: _key, loyaltyPlan: _plan, createdById: _creator, createdByName: _creatorName, priceAdjustmentReason: _why, priceAdjustedById: _adjuster, priceAdjustedByName: _adjusterName, ...rest } = booking as T & { cancelReviewedById?: unknown; idempotencyKey?: unknown; loyaltyPlan?: unknown; createdById?: unknown; createdByName?: unknown; priceAdjustmentReason?: unknown; priceAdjustedById?: unknown; priceAdjustedByName?: unknown };
-  const passengers = (rest as { passengers?: { hotelRoom?: { numbered?: boolean } | null }[] }).passengers;
-  return { ...rest, ...(passengers && { passengers: passengers.map(withoutPlaceholderRoom) }), cancelReviewNote: cancelCustomerNote };
+  const passengers = (rest as { passengers?: { hotelRoom?: { numbered?: boolean } | null; ticket?: { cancelReason?: string | null } | null }[] }).passengers;
+  return { ...rest, ...(passengers && { passengers: passengers.map(withoutPlaceholderRoom).map((p) => withCustomerReason(p, booking)) }), cancelReviewNote: cancelCustomerNote };
 }
 
 export const toHalalas = (sar: number | Prisma.Decimal) => Math.round(Number(sar) * 100);
@@ -188,7 +195,7 @@ const normalizeSeats = (seats: string[]) => seats.map((seat) => String(parseInt(
 export const randomCode = (length: number) =>
   crypto.randomBytes(length).toString('base64url').replace(/[-_]/g, 'X').slice(0, length).toUpperCase();
 
-/** Splits an amount across legs in proportion to their weight so the parts always sum to the whole. */
+/** Splits points or VAT across legs in proportion to their weight so the parts always sum to the whole. Prices use money-split.util, in whole riyals. */
 export function allocate(total: number, weights: number[]): number[] {
   const sum = weights.reduce((a, b) => a + b, 0);
   if (sum === 0) return weights.map(() => 0);
@@ -574,10 +581,15 @@ export class BookingsService {
       if (!back.leg.dropOffCity) back.route = this.routePairOf(back.trip, { ...back.leg, dropOffCity: listedLegs[outboundIndex].route.boardingCity });
     }
     // A package with its trip back costs the package total once, shared by its two tickets like a round journey's.
+    const wayOf = listedLegs.map((_, idx) => ({ leg: idx === outboundIndex ? 'OUTBOUND' : 'RETURN' }));
+    // What does not divide into whole riyals stays on the outbound, whichever leg the client listed first.
+    const outboundFirst = <T>(values: T[]) => (outboundIndex === 1 ? [...values].reverse() : values);
+    const spread = (total: number, amounts: number[]) => outboundFirst(spreadWhole(total, outboundFirst(amounts), outboundFirst(amounts)));
+    const discounts = (discount: number, amounts: number[]) => outboundFirst(spreadDiscount(discount, outboundFirst(amounts)));
     const roundShares = roundJourney
-      ? allocate(listedLegs[outboundIndex].seatsSubtotal, listedLegs.map((leg) => leg.seatsSubtotal))
+      ? splitRoundOverLegs(listedLegs[outboundIndex].seatsSubtotal / Math.max(1, listedLegs[outboundIndex].seats.length), listedLegs[outboundIndex].seats.length, wayOf)
       : packageReturn
-        ? allocate(listedLegs[0].seatsSubtotal, listedLegs.map((leg) => leg.seatsSubtotal))
+        ? splitRoundOverLegs(listedLegs[0].seatsSubtotal, 1, wayOf)
         : null;
     const legs = roundShares
       ? listedLegs.map((leg, idx) => {
@@ -632,18 +644,20 @@ export class BookingsService {
     const afterCoupon = subtotal - discount;
 
     const weights = legs.map((leg) => leg.subtotal);
-    const legDiscounts = transportOnlyCoupon ? allocate(discount, legTransport) : allocate(discount, weights);
+    const legDiscounts = transportOnlyCoupon ? discounts(discount, legTransport) : discounts(discount, weights);
     // The ticket part each leg still owes once the coupon is off; an ordinary coupon comes off tickets and stay in proportion.
-    const transportAfterCoupon = legTransport.map((amount, idx) =>
-      Math.max(0, amount - (transportOnlyCoupon ? legDiscounts[idx] : Math.round(legDiscounts[idx] * legShares[idx]))),
-    );
+    // Whole riyals on the return, so what points take off it leaves it whole.
+    const transportAfterCoupon = legTransport.map((amount, idx) => {
+      const left = Math.max(0, amount - (transportOnlyCoupon ? legDiscounts[idx] : Math.round(legDiscounts[idx] * legShares[idx])));
+      return idx === outboundIndex ? left : wholeRiyals(left);
+    });
 
     const user = await db.user.findUniqueOrThrow({ where: { id: userId }, select: { walletBalance: true, walletTransportBalance: true, loyaltyPoints: true } });
     const redeemable = Math.min(afterCoupon, transportAfterCoupon.reduce((sum, amount) => sum + amount, 0));
     const redemption = this.loyalty.priceRedemption(program, user.loyaltyPoints, dto.pointsToRedeem ?? 0, redeemable);
     const total = afterCoupon - redemption.discount;
 
-    const legPointDiscounts = allocate(redemption.discount, transportAfterCoupon);
+    const legPointDiscounts = discounts(redemption.discount, transportAfterCoupon);
     const legPoints = allocate(redemption.points, transportAfterCoupon);
     // What each leg still owes, split into its tickets (after the coupon and points) and the rest, which is its stay.
     const legOwed = legs.map((leg, idx) => Math.max(0, leg.subtotal - legDiscounts[idx] - legPointDiscounts[idx]));
@@ -666,11 +680,12 @@ export class BookingsService {
     const vatRate = vatSetting ? Number(vatSetting.value) : DEFAULT_VAT_RATE;
     const vat = Math.round((total * vatRate) / (100 + vatRate));
 
-    const ticketWallets = allocate(walletOnTickets, ticketRoom);
-    const stayWallets = allocate(walletOnStay, stayRoom);
+    const ticketWallets = spread(walletOnTickets, ticketRoom);
+    const stayWallets = spread(walletOnStay, stayRoom);
     const legWallets = legs.map((_, idx) => ticketWallets[idx] + stayWallets[idx]);
-    const legWalletTransport = allocate(walletFromTransport, ticketWallets);
-    const legVats = allocate(vat, weights);
+    const legWalletTransport = spread(walletFromTransport, ticketWallets);
+    // Each leg's VAT is the part inside what it is really sold at.
+    const legVats = allocate(vat, legOwed);
 
     const pricedLegs = legs.map((leg, idx) => ({
       ...leg,
@@ -1415,7 +1430,7 @@ export class BookingsService {
     if (booking.userId === userId) {
       // Each housed passenger's room card, drawn by the app from the design staff made for the hotel.
       const roomCards = await this.roomCards.forBooking({ ...booking, passengers: withBoarding });
-      return { ...toCustomerBooking(booking), passengers: withBoarding, updates, cancellationEstimate, tripDayOpen, returnRide, boarding, boardingPlace, linkedLegs, roomCards };
+      return { ...toCustomerBooking(booking), passengers: withBoarding.map((p) => withCustomerReason(p, booking)), updates, cancellationEstimate, tripDayOpen, returnRide, boarding, boardingPlace, linkedLegs, roomCards };
     }
     // Staff read bookings but do not need the token a passenger scans to board.
     return {
@@ -1438,7 +1453,7 @@ export class BookingsService {
     const collections = await this.prisma.bookingCollection.findMany({ where: { bookingId: booking.id }, select: { amount: true } });
     const { received, wallet } = paymentFigures(booking.payment, collections);
     const paid = Math.max(0, received + wallet - (await cancelledTicketsTake(this.prisma, booking.id)));
-    return { percent: rule.percent, amount: toSar((paid * rule.percent) / 100) };
+    return { percent: rule.percent, amount: toSar(percentRefund(paid, rule.percent)) };
   }
 
   async requestCancellation(userId: string, bookingId: string, reason?: string) {
@@ -1509,8 +1524,8 @@ export class BookingsService {
       // Trip first, then booking: the order trip-wide actions use, so the two cannot deadlock.
       await lockBookingWithTrip(tx, bookingId);
       const refundAmount = await this.decideRefund(tx, actor, bookingId, dto.refundAmount);
-      // ORIGINAL takes the path of an approved cancellation request: what came from the wallet goes back to it now,
-      // and the card and branch-cash parts wait as pending refunds for staff with refunds.execute to carry out.
+      // What came from the wallet goes back to it now. With ORIGINAL the card and branch-cash parts wait as pending refunds for
+      // staff with refunds.execute to carry out; otherwise («WALLET», as older screens send) they are held for the customer.
       return this.cancellation.cancel(tx, bookingId, { refundAmount, refundDestination: dto.refundMethod ?? 'WALLET', reviewedById: actor.userId, note: dto.note, ip });
     }, CANCELLATION_TX_OPTIONS);
   }
@@ -1552,7 +1567,7 @@ export class BookingsService {
     const rules = parseCancellationRules(setting?.value);
     if (rules.length === 0) return { percent: null, amount: null };
     const percent = applicableRule(rules, daysUntil(booking.trip.departureTime, now))?.percent ?? 0;
-    return { percent, amount: Math.round((paidShare * percent) / 100) };
+    return { percent, amount: percentRefund(paidShare, percent) };
   }
 
   /** decideRefund for one ticket: its paid share in place of the booking's. Going above the policy takes its own permission. */
@@ -1600,7 +1615,7 @@ export class BookingsService {
     let policy: number | null;
     if (booking.trip.departureTime <= now) policy = 0;
     else if (rules.length === 0) policy = null;
-    else policy = Math.round((paid * (applicableRule(rules, daysUntil(booking.trip.departureTime, now))?.percent ?? 0)) / 100);
+    else policy = percentRefund(paid, applicableRule(rules, daysUntil(booking.trip.departureTime, now))?.percent ?? 0);
 
     const refund = requested ?? (policy === null ? paid : policy) / 100;
     if (policy === null) {

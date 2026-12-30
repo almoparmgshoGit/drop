@@ -209,7 +209,7 @@ export class RemittancesService {
       this.prisma.cashRemittance.aggregate({ where: { AND: [scope.where, { kind: { in: TO_OWNER_KINDS }, status: 'PENDING' }] }, _sum: { amount: true }, _count: true }),
       this.prisma.cashRemittance.aggregate({ where: { AND: [scope.where, { kind: { in: CITY_KINDS }, status: 'PENDING' }] }, _sum: { amount: true }, _count: true }),
       this.prisma.cashRemittance.groupBy({ by: ['method'], where: { AND: [scope.where, { kind: { in: TO_OWNER_KINDS }, status: { in: CONFIRMED }, confirmedAt: range }] }, _sum: { receivedAmount: true } }),
-      this.prisma.bookingCollection.aggregate({ where: { ...branchFilter, method: { in: ['NETWORK', 'TRANSFER'] }, createdAt: range }, _sum: { amount: true } }),
+      this.prisma.bookingCollection.aggregate({ where: { ...branchFilter, method: { in: ['NETWORK', 'TRANSFER'] }, carriedBookingId: null, createdAt: range }, _sum: { amount: true } }),
       visible ? null : this.prisma.paymentTransaction.aggregate({ where: { type: 'CHARGE', status: 'SUCCEEDED', processedById: null, createdAt: range }, _sum: { amount: true } }),
     ]);
     const byBranch = waiting

@@ -17,7 +17,7 @@ describe('Package group prices and crew on the same day', () => {
   const createTrip = (overrides: Record<string, unknown>) => request(http()).post(`${API}/trips`).set(admin.auth).send(tripPayload(overrides));
   const createPackage = (body: Record<string, unknown>) =>
     request(http()).post(`${API}/packages`).set(admin.auth).send({ name: 'باقة العائلة', status: 'PUBLISHED', ...body });
-  const quote = (tripId: string, seats: string[]) => request(http()).post(`${API}/bookings/quote`).set(customer.auth).send({ legs: [{ tripId, seats }] });
+  const quote = (tripId: string, seats: string[], packageId?: string) => request(http()).post(`${API}/bookings/quote`).set(customer.auth).send({ packageId, legs: [{ tripId, seats }] });
 
   beforeAll(async () => {
     ({ app, prisma } = await createTestApp());
@@ -77,10 +77,12 @@ describe('Package group prices and crew on the same day', () => {
       const pkg = (await createPackage({ price: 1500, price2: 2600, price3: 3600, price4: 4400 }).expect(201)).body;
       const trip = (await createTrip({ packageId: pkg.id, maxSeatsPerBooking: 6 }).expect(201)).body;
 
-      expect((await quote(trip.id, ['1']).expect(201)).body.legs[0]).toMatchObject({ seatsSubtotal: 1500, isPackage: true });
-      expect((await quote(trip.id, ['1', '2', '3']).expect(201)).body.legs[0].seatsSubtotal).toBe(3600);
-      expect((await quote(trip.id, ['1', '2', '3', '4']).expect(201)).body.subtotal).toBe(4400);
-      await quote(trip.id, ['1', '2', '3', '4', '5']).expect(400);
+      expect((await quote(trip.id, ['1'], pkg.id).expect(201)).body.legs[0]).toMatchObject({ seatsSubtotal: 1500, isPackage: true });
+      expect((await quote(trip.id, ['1', '2', '3'], pkg.id).expect(201)).body.legs[0].seatsSubtotal).toBe(3600);
+      expect((await quote(trip.id, ['1', '2', '3', '4'], pkg.id).expect(201)).body.subtotal).toBe(4400);
+      await quote(trip.id, ['1', '2', '3', '4', '5'], pkg.id).expect(400);
+      // Outside the package the trip sells as an ordinary one: its own seat price and group size.
+      expect((await quote(trip.id, ['1', '2', '3', '4', '5']).expect(201)).body.legs[0]).toMatchObject({ seatsSubtotal: 900, isPackage: false });
 
       const listed = (await request(http()).get(`${API}/packages/${pkg.id}`).expect(200)).body;
       expect(listed.priceTiers).toEqual([
@@ -90,7 +92,7 @@ describe('Package group prices and crew on the same day', () => {
         { persons: 4, total: 4400 },
       ]);
 
-      const seatMap = (await request(http()).get(`${API}/bookings/seat-map/${trip.id}`).set(customer.auth).expect(200)).body;
+      const seatMap = (await request(http()).get(`${API}/bookings/seat-map/${trip.id}?packageId=${pkg.id}`).set(customer.auth).expect(200)).body;
       expect(seatMap.maxSeatsPerBooking).toBe(4);
       expect(seatMap.packagePriceTiers).toHaveLength(4);
     });

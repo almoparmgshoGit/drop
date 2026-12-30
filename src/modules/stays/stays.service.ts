@@ -3,6 +3,9 @@ import { ConfigService } from '@nestjs/config';
 import { CollectionMethod, Prisma, StayBookingStatus } from '@prisma/client';
 import { PrismaService } from '../../common/services/prisma.service';
 import { WalletService } from '../../common/services/wallet.service';
+import { HoldLedgerService } from '../../common/services/hold-ledger.service';
+import { splitHeldRefund } from '../../common/utils/booking-carry.util';
+import { percentRefund } from '../../common/utils/money-split.util';
 import { formatSar, NotificationsService } from '../../common/services/notifications.service';
 import { AppSettingsService } from '../../common/services/app-settings.service';
 import { hotelHousingTerms, housingCharge, isRoomSellable, privateRoomsNeeded } from '../../common/utils/housing-price.util';
@@ -57,6 +60,8 @@ const STAY_INCLUDE = {
   rating: { select: { rating: true, comment: true } },
   branch: { select: { id: true, name: true } },
   collections: { orderBy: { createdAt: 'asc' as const }, select: { id: true, method: true, amount: true, reference: true, createdByName: true, createdAt: true } },
+  // «معلّق للعميل»: what a cancellation still owes back.
+  customerHolds: { select: { remaining: true } },
 } satisfies Prisma.StayBookingInclude;
 
 const ADMIN_STAY_INCLUDE = {
@@ -76,7 +81,7 @@ const dateOnly = (day: string) => new Date(`${day}T00:00:00Z`);
 const todayDate = () => dateOnly(riyadhDate(new Date()));
 /** The moment a check-in day starts in Riyadh, which notice for a cancellation is counted to. */
 const checkInStarts = (checkIn: Date) => new Date(checkIn.getTime() - RIYADH_OFFSET_MS);
-const PAYMENT_METHOD: Record<CollectionMethod, string> = { CASH: 'cash', NETWORK: 'network', TRANSFER: 'transfer', SALARY_DEDUCTION: 'salary_deduction' };
+const PAYMENT_METHOD: Record<CollectionMethod, string> = { CASH: 'cash', NETWORK: 'network', TRANSFER: 'transfer', SALARY_DEDUCTION: 'salary_deduction', ONLINE: 'online' };
 const firstName = (name: string | null) => (name ?? '').trim().split(/\s+/)[0] || 'عميل';
 
 @Injectable()
@@ -85,6 +90,7 @@ export class StaysService {
     private prisma: PrismaService,
     private config: ConfigService,
     private wallet: WalletService,
+    private holdLedger: HoldLedgerService,
     private notifications: NotificationsService,
     private appSettings: AppSettingsService,
     private cash: CashService,
@@ -439,6 +445,8 @@ export class StaysService {
       cancelReviewedAt: stay.cancelReviewedAt,
       cancelReviewNote: stay.cancelReviewNote,
       refundAmount: money(stay.refundAmount),
+      /** Of refundAmount, what is still held for the customer until it is handed back or its wallet deposit is approved. */
+      heldAmount: toSar(stay.customerHolds.reduce((sum, row) => sum + toHalalas(row.remaining), 0)),
       createdAt: stay.createdAt,
       canCancel: stay.status === 'CONFIRMED' && checkInStarts(stay.checkIn) > new Date(),
       canRate: !stay.rating && stay.status !== 'CANCELLED' && stay.checkOut <= today,
@@ -458,7 +466,7 @@ export class StaysService {
     let suggested: number;
     if (starts <= at) suggested = 0;
     else if (terms.rules.length === 0) suggested = paid;
-    else suggested = Math.round((paid * (rule?.percent ?? 0)) / 100);
+    else suggested = percentRefund(paid, rule?.percent ?? 0);
     return { mode: terms.mode, text: terms.text, rules: terms.rules, daysLeft, rule, suggestedRefund: toSar(suggested) };
   }
 
@@ -692,7 +700,10 @@ export class StaysService {
     }
   }
 
-  /** Approves the customer's request, or cancels on staff's own decision; the refund goes to the wallet as ordinary money. */
+  /**
+   * Approves the customer's request, or cancels on staff's own decision. What was paid from the wallet returns to it; money
+   * received online or at a branch is held for the customer until it is handed back or its wallet deposit is approved.
+   */
   async adminCancel(actor: { userId: string; permissions?: string[] }, id: string, dto: AdminCancelStayDto) {
     await this.assertStayReach(actor, id);
     await this.prisma.$transaction(async (tx) => {
@@ -702,22 +713,25 @@ export class StaysService {
       const total = this.paidOf(stay);
       const refund = toHalalas(dto.refundAmount);
       if (refund > total) throw new BadRequestException(`المبلغ المسترد أكبر من المدفوع في الحجز ${toSar(total).toFixed(2)} ر.س`);
+      const split = splitHeldRefund(refund, total - toHalalas(stay.walletAmount));
       await tx.stayBooking.update({
         where: { id },
         data: {
           status: 'CANCELLED',
           refundAmount: toSar(refund),
-          ...(refund > 0 && { paymentStatus: refund >= total ? 'REFUNDED' : 'PARTIALLY_REFUNDED' }),
+          // Refunded only once nothing of it is still held (customer-holds settles the rest).
+          ...(refund > 0 && split.held === 0 && { paymentStatus: refund >= total ? 'REFUNDED' : 'PARTIALLY_REFUNDED' }),
           cancelReviewedAt: new Date(),
           cancelReviewedById: actor.userId,
           cancelReviewNote: dto.note || null,
         },
       });
-      if (refund > 0) {
+      await this.holdLedger.create(tx, { source: 'STAY', stayBookingId: id, amount: split.held, note: dto.note || 'إلغاء حجز السكن', actorId: actor.userId });
+      if (split.wallet > 0) {
         await this.wallet.apply(tx, {
           userId: stay.userId,
-          amount: toSar(refund),
-          // Ordinary money: the stay was paid from the ordinary balance or online, never from transport-only credit.
+          amount: toSar(split.wallet),
+          // Ordinary money: the stay was paid from the ordinary balance, never from transport-only credit.
           transportAmount: 0,
           type: 'REFUND',
           description: `استرداد حجز سكن ${stay.hotel.name} رقم ${stay.reference}`,
@@ -728,7 +742,8 @@ export class StaysService {
         bookingReference: stay.reference,
         hotelName: stay.hotel.name,
         checkInDate: dayOf(stay.checkIn),
-        refundAmount: formatSar(toSar(refund)),
+        refundAmount: formatSar(toSar(split.wallet)),
+        heldAmount: formatSar(toSar(split.held)),
         reviewNote: dto.note,
       });
     }, TX_OPTIONS);

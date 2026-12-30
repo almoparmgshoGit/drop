@@ -1,7 +1,7 @@
 import { INestApplication } from '@nestjs/common';
 import * as request from 'supertest';
 import { PrismaService } from '../src/common/services/prisma.service';
-import { API, createStaff, createTestApp, loginPassenger, loginStaff, openBoarding, resetDatabase, tripPayload } from './helpers';
+import { API, createStaff, createTestApp, loginBranchStaff, loginPassenger, loginStaff, openBoarding, resetDatabase, tripPayload } from './helpers';
 
 /** The JWT's claims, without checking its signature (the voice server checks it). */
 const claims = (token: string) => JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString('utf8'));
@@ -36,7 +36,17 @@ describe('Radio (e2e)', () => {
   it('keeps passengers out', async () => {
     const passenger = await loginPassenger(app);
     await request(http()).get(`${API}/radio/channels`).set(passenger.auth).expect(403);
-    await request(http()).post(`${API}/radio/rooms/ch-radio-emergency/token`).set(passenger.auth).expect(403);
+    // With no voice server the token answers 503 to everyone; configured, as on the live server, it is the passenger who is refused.
+    process.env.LIVEKIT_URL = 'wss://radio.example.test';
+    process.env.LIVEKIT_API_KEY = 'test-key';
+    process.env.LIVEKIT_API_SECRET = 'test-secret-that-is-long-enough-for-hmac';
+    try {
+      await request(http()).post(`${API}/radio/rooms/ch-radio-emergency/token`).set(passenger.auth).expect(403);
+    } finally {
+      delete process.env.LIVEKIT_URL;
+      delete process.env.LIVEKIT_API_KEY;
+      delete process.env.LIVEKIT_API_SECRET;
+    }
   });
 
   it('gives the emergency channel to radio users, and nothing to employees without the radio', async () => {
@@ -44,7 +54,8 @@ describe('Radio (e2e)', () => {
     const crew = await request(http()).get(`${API}/radio/channels`).set(session.auth).expect(200);
     expect(rooms(crew.body)).toContain('ch-radio-emergency');
 
-    const office = await loginStaff(app, (await createStaff(prisma, 'STAFF')).phone);
+    // The seeded operations rank holds radio.use now, so this employee's rank is made without it.
+    const office = await loginBranchStaff(app, prisma, { permissions: ['cashier:trips.view', 'team:trips.view'] });
     const none = await request(http()).get(`${API}/radio/channels`).set(office.auth).expect(200);
     expect(rooms(none.body)).not.toContain('ch-radio-emergency');
     await request(http()).get(`${API}/radio/rooms/ch-radio-emergency/log`).set(office.auth).expect(403);

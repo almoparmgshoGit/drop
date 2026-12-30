@@ -32,8 +32,12 @@ describe('Customer screens data (e2e)', () => {
   const startSoon = (tripId: string) =>
     prisma.trip.update({ where: { id: tripId }, data: { departureTime: new Date(Date.now() - 3_600_000), arrivalTime: new Date(Date.now() + 3_600_000) } });
 
+  /** The start button, the only thing that starts a trip: the bus is put at its first gathering point. */
+  const pressStart = (session: any, tripId: string) => request(http()).post(`${API}/tickets/trips/${tripId}/start`).set(session.auth).expect(201);
+
+  // Still on the road long after its arrival: the sweep closes it once the crew's grace (trackingClosesAfterHours, 2 by default) is over.
   const complete = (tripId: string) =>
-    prisma.trip.update({ where: { id: tripId }, data: { departureTime: new Date(Date.now() - 7_200_000), arrivalTime: new Date(Date.now() - 3_600_000) } });
+    prisma.trip.update({ where: { id: tripId }, data: { departureTime: new Date(Date.now() - 4 * 3_600_000), arrivalTime: new Date(Date.now() - 3 * 3_600_000), liveStatus: 'ON_ROAD' } });
 
   beforeAll(async () => {
     ({ app, prisma } = await createTestApp());
@@ -72,6 +76,9 @@ describe('Customer screens data (e2e)', () => {
       await request(http()).post(url).set(session.auth).send({ ...point, recordedAt: '2000-01-01' }).expect(400);
       await request(http()).post(url).set(session.auth).send(point).expect(201);
 
+      // The hour passing does not start the trip; the supervisor does.
+      expect((await request(http()).get(`${API}/tracking/bookings/${booking.id}`).set(user.auth).expect(200)).body.stage).toBe('NOT_STARTED');
+      await pressStart(session, trip.id);
       const res = await request(http()).get(`${API}/tracking/bookings/${booking.id}`).set(user.auth).expect(200);
       expect(res.body.stage).toBe('IN_PROGRESS');
       expect(res.body.location).toMatchObject({ lat: 24.08, lng: 38.06, isLive: true });
@@ -204,6 +211,11 @@ describe('Customer screens data (e2e)', () => {
       expect(start.route[1].isMine).toBe(true);
       expect(start.route.some((leg: any) => leg.isPassed || leg.isCurrent)).toBe(false);
 
+      // No status is taken before the trip is started, which puts the bus at its first point.
+      await request(http()).post(`${API}/tickets/trips/${trip.id}/status`).set(crew.auth).send({ status: 'AT_POINT', boardingPointId: second.id }).expect(409);
+      await pressStart(crew, trip.id);
+      expect((await track(session, bookingId)).route.map((leg: any) => [leg.isPassed, leg.isCurrent])).toEqual([[false, true], [false, false], [false, false], [false, false]]);
+
       await setStatus(crew, trip.id, 'AT_POINT', second.id);
       const atMine = await track(session, bookingId);
       expect(atMine.route.map((leg: any) => [leg.isPassed, leg.isCurrent])).toEqual([[true, false], [false, true], [false, false], [false, false]]);
@@ -214,7 +226,7 @@ describe('Customer screens data (e2e)', () => {
       const onRoad = await track(session, bookingId);
       expect(onRoad.route[1]).toMatchObject({ isPassed: true, isCurrent: false });
       expect(onRoad.route[2].isPassed).toBe(false);
-      expect(onRoad.notices.map((notice: any) => notice.message)).toEqual(['الحافلة في الطريق', 'وصلت الحافلة إلى نقطة ثانية']);
+      expect(onRoad.notices.map((notice: any) => notice.message)).toEqual(['الحافلة في الطريق', 'وصلت الحافلة إلى نقطة ثانية', 'وصلت الحافلة إلى نقطة أولى']);
 
       await setStatus(crew, trip.id, 'ARRIVED');
       const arrived = await track(session, bookingId);
@@ -305,6 +317,18 @@ describe('Customer screens data (e2e)', () => {
   });
 
   describe('wallet details', () => {
+    /** What a cancellation pays back waits for the customer; it enters the wallet once a deposit is asked for and another manager approves it. */
+    const depositHeld = async (bookingId: string) => {
+      const hold = await prisma.customerHold.findFirstOrThrow({ where: { bookingId } });
+      expect(hold.status).toBe('HELD');
+      await request(http()).post(`${API}/customer-holds/deposits`).set(admin.auth).send({ holdIds: [hold.id], reason: 'يريد استخدامه في رحلة قادمة' }).expect(201);
+      const waiting = await prisma.walletDepositRequest.findFirstOrThrow({ where: { bookingId, status: 'PENDING' } });
+      const approve = (auth: any) => request(http()).post(`${API}/customer-holds/deposits/${waiting.id}/approve`).set(auth);
+      await approve(admin.auth).expect(403);
+      await approve((await loginStaff(app, (await createStaff(prisma, 'ADMIN')).phone)).auth).expect(201);
+    };
+    const movementsOf = async (user: any) => (await request(http()).get(`${API}/users/profile/wallet-transactions`).set(user.auth).expect(200)).body;
+
     it('links a movement to its booking and trip, with the real balance', async () => {
       const trip = await createTrip();
       const user = await loginPassenger(app);
@@ -312,11 +336,13 @@ describe('Customer screens data (e2e)', () => {
       const { booking } = await book(trip, ['30'], user);
       await request(http()).post(`${API}/bookings/${booking.id}/admin-cancel`).set(admin.auth).send({ note: 'قرار إداري' }).expect(201);
 
-      const history = await request(http()).get(`${API}/users/profile/wallet-transactions`).set(user.auth).expect(200);
-      const refund = history.body.find((t: any) => t.type === 'REFUND');
+      expect(await movementsOf(user)).toEqual([]);
+      await depositHeld(booking.id);
+      const refund = (await movementsOf(user)).find((t: any) => t.type === 'REFUND');
       expect(refund.bookingReference).toBe(booking.bookingReference);
       expect(refund.trip.origin).toBe(trip.origin);
-      expect(refund.balanceAfter).toBeDefined();
+      expect(Number(refund.amount)).toBe(Number(booking.totalPrice));
+      expect(Number(refund.balanceAfter)).toBe(1000 + Number(booking.totalPrice));
     });
 
     it('opens a movement only for its owner', async () => {
@@ -325,7 +351,8 @@ describe('Customer screens data (e2e)', () => {
       await prisma.user.update({ where: { phone: user.phone }, data: { walletBalance: 1000 } });
       const { booking } = await book(trip, ['30'], user);
       await request(http()).post(`${API}/bookings/${booking.id}/admin-cancel`).set(admin.auth).send({ note: 'قرار إداري' }).expect(201);
-      const [movement] = (await request(http()).get(`${API}/users/profile/wallet-transactions`).set(user.auth).expect(200)).body;
+      await depositHeld(booking.id);
+      const [movement] = await movementsOf(user);
 
       await request(http()).get(`${API}/users/profile/wallet-transactions/${movement.id}`).set(user.auth).expect(200);
       const other = await loginPassenger(app);

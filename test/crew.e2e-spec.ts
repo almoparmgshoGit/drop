@@ -1,5 +1,6 @@
 import { INestApplication } from '@nestjs/common';
 import * as request from 'supertest';
+import { RANK_FIELDS, permissionsOf } from '../src/common/permissions';
 import { PrismaService } from '../src/common/services/prisma.service';
 import { TripsService } from '../src/modules/trips/trips.service';
 import { API, createStaff, createTestApp, loginPassenger, loginStaff, openBoarding, resetDatabase, tripPayload } from './helpers';
@@ -99,9 +100,11 @@ describe('Supervisor app (e2e)', () => {
     });
 
     it('belongs to supervisors: the seeded driver rank does not hold it', async () => {
-      const ranks = await prisma.rank.findMany({ where: { id: { in: ['rank-driver', 'rank-supervisor'] } } });
-      expect(ranks.find((rank) => rank.id === 'rank-supervisor').permissions).toContain('crew.notify');
-      expect(ranks.find((rank) => rank.id === 'rank-driver').permissions).not.toContain('crew.notify');
+      // The two ranks take their permissions from their jobs, in the team app.
+      const holds = async (id: string) => permissionsOf({ role: 'STAFF', rank: await prisma.rank.findUniqueOrThrow({ where: { id }, select: RANK_FIELDS }) }, 'team');
+      expect(await holds('rank-supervisor')).toContain('crew.notify');
+      expect(await holds('rank-driver')).toContain('crew.trips');
+      expect(await holds('rank-driver')).not.toContain('crew.notify');
     });
 
     it('refuses a driver of the trip, even one whose rank holds the permission', async () => {

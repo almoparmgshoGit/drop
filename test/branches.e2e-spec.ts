@@ -1,7 +1,7 @@
 import { INestApplication } from '@nestjs/common';
 import * as request from 'supertest';
 import { PrismaService } from '../src/common/services/prisma.service';
-import { API, createStaff, createTestApp, loginStaff, nextPhone, officialDetails, resetDatabase, STAFF_PASSWORD, tripPayload } from './helpers';
+import { API, cashierKeys, createStaff, createTestApp, givePanelRole, loginStaff, nextPhone, officialDetails, openCashierBox, resetDatabase, STAFF_PASSWORD, tripPayload, validIqama } from './helpers';
 
 describe('Branches, their staff and counter bookings', () => {
   let app: INestApplication;
@@ -29,13 +29,16 @@ describe('Branches, their staff and counter bookings', () => {
   // A traveller booking alone sits with the singles (seats 26-49 while a trip has no bus), so these one-seat bookings are singles.
   let seatCounter = 25;
   const nextSeat = () => String(++seatCounter);
+  // One ID number is on a trip once, so every booking here is another traveller.
+  let idCounter = 5_000;
+  const nextId = () => validIqama(++idCounter);
 
   const single = (overrides: Record<string, unknown> = {}) => ({
     kind: 'TRANSPORT_OUTBOUND',
     category: 'SINGLES',
     legs: (overrides.legs as unknown[] | undefined) ?? [{ leg: 'OUTBOUND', tripId: outbound.id, seats: [nextSeat()] }],
     customer: { name: 'عبدالله العتيبي', phone: nextPhone().replace('+966', '0'), nationality: 'مصري', city: 'جدة', gender: 'MALE', birthDate: '1990-01-01', idType: 'PASSPORT', idNumber: 'A1234567' },
-    passengers: [{ fullName: 'عبدالله العتيبي', nationalId: '1087345291' }],
+    passengers: [{ fullName: 'عبدالله العتيبي', nationalId: nextId() }],
     ...overrides,
   });
 
@@ -66,6 +69,8 @@ describe('Branches, their staff and counter bookings', () => {
   }, 60_000);
 
   afterAll(async () => {
+    await resetDatabase(prisma);
+    await prisma.rank.deleteMany({ where: { id: { startsWith: 'test-' } } });
     await app.close();
   });
 
@@ -98,6 +103,9 @@ describe('Branches, their staff and counter bookings', () => {
   });
 
   describe('branch staff and access', () => {
+    // Managing a branch's staff is a panel permission only, so the manager is one of the panel's users.
+    beforeAll(() => givePanelRole(prisma, managerUser.id, ['branches.staff']));
+
     it('registers a new employee in the manager’s own branch only', async () => {
       const body = { name: 'موظف جديد', phone: nextPhone(), rankId: 'rank-branch-clerk', password: STAFF_PASSWORD };
       await request(http()).post(`${API}/branches/${branchId}/employees`).set(manager.auth).send(body).expect(400);
@@ -113,7 +121,7 @@ describe('Branches, their staff and counter bookings', () => {
     });
 
     it('applies personal additions and removals immediately, on top of the rank', async () => {
-      await request(http()).put(`${API}/branches/${branchId}/employees/${clerkUser.id}/access`).set(manager.auth).send({ extraPermissions: ['bookings.price_override'], revokedPermissions: ['bookings.edit'] }).expect(200);
+      await request(http()).put(`${API}/branches/${branchId}/employees/${clerkUser.id}/access`).set(manager.auth).send({ extraPermissions: cashierKeys(['bookings.price_override']), revokedPermissions: cashierKeys(['bookings.edit']) }).expect(200);
       const me = await request(http()).get(`${API}/auth/me`).set(clerk.auth).expect(200);
       expect(me.body.permissions).toContain('bookings.price_override');
       expect(me.body.permissions).not.toContain('bookings.edit');
@@ -122,7 +130,7 @@ describe('Branches, their staff and counter bookings', () => {
     });
 
     it('does not let a manager hand out what they do not hold, or edit their own access', async () => {
-      await request(http()).put(`${API}/branches/${branchId}/employees/${clerkUser.id}/access`).set(manager.auth).send({ extraPermissions: ['settings.manage'], revokedPermissions: [] }).expect(403);
+      await request(http()).put(`${API}/branches/${branchId}/employees/${clerkUser.id}/access`).set(manager.auth).send({ extraPermissions: cashierKeys(['settings.manage']), revokedPermissions: [] }).expect(403);
       await request(http()).put(`${API}/branches/${branchId}/employees/${managerUser.id}/access`).set(manager.auth).send({ extraPermissions: [], revokedPermissions: [] }).expect(400);
     });
 
@@ -140,7 +148,7 @@ describe('Branches, their staff and counter bookings', () => {
 
   describe('counter booking', () => {
     it('registers an unpaid booking with the branch, seat, invoice and customer account', async () => {
-      const body = single();
+      const body = single({ passengers: [{ fullName: 'عبدالله العتيبي', nationalId: '1087345291' }] });
       const res = await request(http()).post(`${API}/branch-bookings`).set(clerk.auth).send(body).expect(201);
       expect(res.body).toMatchObject({ total: 110, paid: 0, remaining: 110 });
       expect(res.body.legs[0].reference).toMatch(/^DH-\d{4}-\d{4,}$/);
@@ -159,7 +167,10 @@ describe('Branches, their staff and counter bookings', () => {
     it('splits payment across cash, network and transfer, and cash reaches the drawer', async () => {
       await request(http()).post(`${API}/branch-bookings`).set(clerk.auth).send(single({ payments: [{ method: 'CASH', amount: 50 }] })).expect(409);
 
-      const session = await request(http()).post(`${API}/cash/branches/${branchId}/sessions`).set(manager.auth).send({ openingBalance: 100 }).expect(201);
+      await request(http()).post(`${API}/cash/branches/${branchId}/sessions`).set(manager.auth).send({ openingBalance: 100 }).expect(201);
+      // The branch's main box never takes a booking's cash: the clerk needs their own box.
+      await request(http()).post(`${API}/branch-bookings`).set(clerk.auth).send(single({ payments: [{ method: 'CASH', amount: 50 }] })).expect(409);
+      const box = await openCashierBox(app, manager.auth, branchId, clerkUser.id);
       const res = await request(http()).post(`${API}/branch-bookings`).set(clerk.auth).send(single({ payments: [{ method: 'CASH', amount: 50 }, { method: 'NETWORK', amount: 40 }, { method: 'TRANSFER', amount: 20, reference: 'T1' }] })).expect(201);
       expect(res.body).toMatchObject({ total: 110, paid: 110, remaining: 0 });
 
@@ -167,7 +178,8 @@ describe('Branches, their staff and counter bookings', () => {
       expect(booking.payment?.status).toBe('COMPLETED');
       expect(booking.payment?.method).toBe('mixed');
       expect(booking.collections).toHaveLength(3);
-      const movements = await prisma.cashMovement.findMany({ where: { sessionId: session.body.id, bookingId: booking.id } });
+      const movements = await prisma.cashMovement.findMany({ where: { bookingId: booking.id } });
+      expect(movements.map((row) => row.sessionId)).toEqual([box.id]);
       expect(movements.map((row) => Number(row.amount))).toEqual([50]);
     });
 
@@ -271,7 +283,7 @@ describe('Branches, their staff and counter bookings', () => {
     it('needs collection rights to take money', async () => {
       const { session } = await inRank('rank-branch-clerk', branchId);
       const me = await request(http()).get(`${API}/auth/me`).set(session.auth).expect(200);
-      await prisma.user.update({ where: { id: me.body.id }, data: { revokedPermissions: ['collections.collect'] } });
+      await prisma.user.update({ where: { id: me.body.id }, data: { revokedPermissions: cashierKeys(['collections.collect']) } });
       await request(http()).post(`${API}/branch-bookings`).set(session.auth).send(single({ payments: [{ method: 'NETWORK', amount: 10 }] })).expect(403);
     });
 
@@ -286,18 +298,20 @@ describe('Branches, their staff and counter bookings', () => {
       await request(http()).post(`${API}/branch-bookings`).set(clerk.auth).send(single()).expect(201);
       const withDashboard = async (branch: string) => {
         const user = await createStaff(prisma, 'STAFF', nextPhone(), 'rank-branch-clerk');
-        await prisma.user.update({ where: { id: user.id }, data: { branchId: branch, extraPermissions: ['dashboard.view'] } });
+        await prisma.user.update({ where: { id: user.id }, data: { branchId: branch, extraPermissions: cashierKeys(['dashboard.view']) } });
         return loginStaff(app, user.phone);
       };
-      const mine = await request(http()).get(`${API}/dashboard/stats`).set((await withDashboard(branchId)).auth).expect(200);
-      const theirs = await request(http()).get(`${API}/dashboard/stats`).set((await withDashboard(otherBranchId)).auth).expect(200);
+      const here = await withDashboard(branchId);
+      const there = await withDashboard(otherBranchId);
+      const mine = await request(http()).get(`${API}/dashboard/stats`).set(here.auth).expect(200);
+      const theirs = await request(http()).get(`${API}/dashboard/stats`).set(there.auth).expect(200);
       const all = await request(http()).get(`${API}/dashboard/stats`).set(admin.auth).expect(200);
       expect(mine.body.bookings.total).toBeGreaterThan(0);
       expect(theirs.body.bookings.total).toBe(0);
       expect(theirs.body.registeredUsers.total).toBe(0);
       expect(theirs.body.revenue.collected).toBe(0);
       expect(all.body.bookings.total).toBeGreaterThanOrEqual(mine.body.bookings.total);
-      const trend = await request(http()).get(`${API}/dashboard/trend`).set((await withDashboard(otherBranchId)).auth).expect(200);
+      const trend = await request(http()).get(`${API}/dashboard/trend`).set(there.auth).expect(200);
       expect(trend.body.weeks.every((week: any) => week.bookings === 0 && week.revenue === 0)).toBe(true);
     });
 
@@ -444,13 +458,18 @@ describe('Branches, their staff and counter bookings', () => {
       expect(bookings[0].roomChoice).toBe('PRIVATE');
       expect(bookings[1].stayHotelId).toBeNull();
       expect(bookings.reduce((sum, b) => sum + Number(b.totalPrice), 0)).toBe(500);
-      expect(bookings.every((b) => b.payment?.status === 'COMPLETED' && b.invoice)).toBe(true);
+      expect(bookings.every((b) => b.payment?.status === 'COMPLETED')).toBe(true);
+      // The whole journey has one invoice, on its first booking; each booking keeps its own part of it.
+      expect(Number(bookings[0].invoice?.total)).toBe(500);
+      expect(bookings[1].invoice).toBeNull();
+      expect(bookings.map((b) => Number(b.invoicedAmount))).toEqual(bookings.map((b) => Number(b.totalPrice)));
     });
 
     it('lists the kind and the chosen hotel on the manifest and rooming sheet, and lets staff open rooms for it', async () => {
       const manifest = await request(http()).get(`${API}/manifests/${outbound.id}`).set(admin.auth).expect(200);
       const row = manifest.body.passengers.find((p: any) => p.stayHotelName);
-      expect(row.bookingKind).toContain('باقة');
+      // Transport with a stay is named by what was bought; «باقة» is kept for the packages themselves.
+      expect(row.bookingKind).toBe('نقل مع سكن · ذهاب وعودة');
       expect(manifest.body.housing.hasHousing).toBe(true);
 
       const rooming = await request(http()).get(`${API}/hotels/trips/${outbound.id}`).set(admin.auth).expect(200);
@@ -496,10 +515,10 @@ describe('Branches, their staff and counter bookings', () => {
       expect(search.body.items.map((row: any) => row.bookingId)).not.toContain(bookingId);
     });
 
-    it('still shows everything to ranks with all-branch access', async () => {
+    it('still shows everything to ranks that see their whole city', async () => {
       await request(http()).get(`${API}/bookings/admin/${bookingId}`).set(admin.auth).expect(200);
-      const staff = await createStaff(prisma, 'STAFF');
-      const session = await loginStaff(app, staff.phone);
+      await prisma.rank.create({ data: { id: 'test-branches-city', name: 'test-branches-city', role: 'STAFF', jobId: 'job-office', permissions: cashierKeys(['bookings.view@city']) } });
+      const { session } = await inRank('test-branches-city', otherBranchId);
       await request(http()).get(`${API}/bookings/admin/${bookingId}`).set(session.auth).expect(200);
     });
 
@@ -578,7 +597,7 @@ describe('Branches, their staff and counter bookings', () => {
 
     it('offers a branch employee only their own branch', async () => {
       const choices = await request(http()).get(`${API}/auth/session-branches`).set(hadaiq.auth).expect(200);
-      expect(choices.body).toEqual({ canSwitch: false, branches: [expect.objectContaining({ id: hadaiqId })] });
+      expect(choices.body).toEqual({ canSwitch: false, allCities: false, branches: [expect.objectContaining({ id: hadaiqId })] });
     });
 
     it('refuses with 403 when a الحدائق employee asks for شارع الأربعين data', async () => {

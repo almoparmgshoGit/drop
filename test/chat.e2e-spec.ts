@@ -2,9 +2,7 @@ import { INestApplication } from '@nestjs/common';
 import * as request from 'supertest';
 import { PrismaService } from '../src/common/services/prisma.service';
 import { RedisService } from '../src/common/services/redis.service';
-import { API, createStaff, createTestApp, loginPassenger, loginStaff, nextPhone, resetDatabase } from './helpers';
-
-const RANK_ID = 'rank-chat-test';
+import { API, createStaff, createTestApp, loginBranchStaff, loginPassenger, loginStaff, resetDatabase } from './helpers';
 
 describe('Chat, presence, blocking and promotional credit', () => {
   let app: INestApplication;
@@ -143,10 +141,7 @@ describe('Chat, presence, blocking and promotional credit', () => {
     });
 
     it('needs chat.reply to answer: chat.view alone can only read', async () => {
-      const job = await prisma.jobType.findFirstOrThrow();
-      await prisma.rank.upsert({ where: { id: RANK_ID }, update: {}, create: { id: RANK_ID, name: 'قارئ محادثات', role: 'STAFF', jobId: job.id, permissions: ['chat.view'] } });
-      const reader = await createStaff(prisma, 'STAFF', nextPhone(), RANK_ID);
-      const session = await loginStaff(app, reader.phone);
+      const session = await loginBranchStaff(app, prisma, { panelPermissions: ['chat.view'] });
       const customer = await loginPassenger(app);
       const { list } = await startThread(customer);
       const row = list.items.find((item: any) => item.customer.phone === customer.phone);
@@ -155,10 +150,8 @@ describe('Chat, presence, blocking and promotional credit', () => {
     });
 
     it('transfers a thread to an employee who can answer, and filters the list by assignee', async () => {
-      const job = await prisma.jobType.findFirstOrThrow();
-      const reader = await createStaff(prisma, 'STAFF', nextPhone(), RANK_ID);
-      await prisma.rank.upsert({ where: { id: `${RANK_ID}-reply` }, update: {}, create: { id: `${RANK_ID}-reply`, name: 'موظف محادثات', role: 'STAFF', jobId: job.id, permissions: ['chat.view', 'chat.reply'] } });
-      const agent = await createStaff(prisma, 'STAFF', nextPhone(), `${RANK_ID}-reply`);
+      const reader = (await loginBranchStaff(app, prisma, { panelPermissions: ['chat.view'] })).staff;
+      const agent = (await loginBranchStaff(app, prisma, { panelPermissions: ['chat.view', 'chat.reply'] })).staff;
       const customer = await loginPassenger(app);
       const { list } = await startThread(customer);
       const row = list.items.find((item: any) => item.customer.phone === customer.phone);

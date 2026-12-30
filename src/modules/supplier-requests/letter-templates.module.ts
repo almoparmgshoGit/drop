@@ -3,9 +3,11 @@ import { ApiBearerAuth, ApiOperation, ApiTags, PartialType } from '@nestjs/swagg
 import { Prisma, SupplierRequestKind } from '@prisma/client';
 import { Transform } from 'class-transformer';
 import { IsArray, IsBoolean, IsEnum, IsNumber, IsOptional, IsString, Length, Matches, Max, MaxLength, Min } from 'class-validator';
+import { DESIGN_NEEDS } from '../../common/design-check';
+import { assertPrintable } from '../../common/design-guard';
 import { RequirePermission } from '../../common/decorators/auth.decorators';
 import { PrismaService } from '../../common/services/prisma.service';
-import { cleanElements, imageUrl } from '../room-cards/room-cards.module';
+import { cleanElements, fixedTextMark, imageUrl } from '../room-cards/room-cards.module';
 
 /**
  * What a letter's text layers can show; the panel fills them from the request (letterValues in
@@ -67,6 +69,7 @@ export function cleanLetterElements(
       opacity: num(item?.opacity, 0, 1, 1),
       hidden: item?.hidden === true || undefined,
       locked: item?.locked === true || undefined,
+      fixedText: fixedTextMark(item?.fixedText),
       zoom: num(item?.zoom, 0.4, 2.5, 1),
       table: cleanBlockTable(item?.table),
     };
@@ -121,6 +124,7 @@ function cleanTableElement(item: any, index: number, lists: readonly string[]) {
     opacity: num(item?.opacity, 0, 1, 1),
     hidden: item?.hidden === true || undefined,
     locked: item?.locked === true || undefined,
+    fixedText: fixedTextMark(item?.fixedText),
     columns,
     rows,
     font: item?.font === 'kufi' ? 'kufi' : 'plex',
@@ -183,6 +187,8 @@ class CreateLetterTemplateDto {
   @IsOptional() @IsNumber() @Min(0.3) @Max(3) ratio?: number;
   @IsOptional() @IsString() @Matches(COLOR) background?: string;
   @IsOptional() @IsString() @MaxLength(300) backgroundImage?: string | null;
+  /** The background staff confirmed as free of sample data. */
+  @IsOptional() @IsString() @MaxLength(300) confirmedBackground?: string | null;
   @IsOptional() @IsArray() elements?: unknown[];
 }
 
@@ -203,10 +209,13 @@ const SELECT = {
   ratio: true,
   background: true,
   backgroundImage: true,
+  confirmedBackground: true,
   elements: true,
   updatedByName: true,
   updatedAt: true,
 } satisfies Prisma.LetterTemplateSelect;
+
+const RULES = { fields: LETTER_FIELDS, needs: DESIGN_NEEDS.LETTER };
 
 @Injectable()
 export class LetterTemplatesService {
@@ -232,6 +241,7 @@ export class LetterTemplatesService {
       ...(dto.ratio !== undefined && { ratio: dto.ratio }),
       ...(dto.background !== undefined && { background: dto.background }),
       ...(dto.backgroundImage !== undefined && { backgroundImage: imageUrl(dto.backgroundImage) }),
+      ...(dto.confirmedBackground !== undefined && { confirmedBackground: imageUrl(dto.confirmedBackground) }),
       ...(dto.elements !== undefined && { elements: cleanLetterElements(dto.elements) as Prisma.InputJsonValue }),
     };
   }
@@ -248,7 +258,10 @@ export class LetterTemplatesService {
         data: { ...this.data(dto), name: dto.name, kind: dto.kind, isActive: !!dto.isActive, elements: cleanLetterElements(dto.elements ?? []) as Prisma.InputJsonValue, updatedByName },
         select: SELECT,
       });
-      if (row.isActive) await this.deactivateOthers(tx, row.kind, row.id, row.ratio);
+      if (row.isActive) {
+        assertPrintable(row, RULES);
+        await this.deactivateOthers(tx, row.kind, row.id, row.ratio);
+      }
       return row;
     });
   }
@@ -263,7 +276,10 @@ export class LetterTemplatesService {
         data: { ...this.data(dto), ...(dto.kind !== undefined && { kind }), ...(dto.isActive !== undefined && { isActive: dto.isActive }), updatedByName },
         select: SELECT,
       });
-      if (row.isActive) await this.deactivateOthers(tx, row.kind, row.id, row.ratio);
+      if (row.isActive) {
+        assertPrintable(row, RULES, current);
+        await this.deactivateOthers(tx, row.kind, row.id, row.ratio);
+      }
       return row;
     });
   }
@@ -278,6 +294,7 @@ export class LetterTemplatesService {
         ratio: source.ratio,
         background: source.background,
         backgroundImage: source.backgroundImage,
+        confirmedBackground: source.confirmedBackground,
         elements: source.elements as Prisma.InputJsonValue,
         updatedByName: await this.authorName(actor.userId),
       },

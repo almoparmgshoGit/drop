@@ -1,7 +1,7 @@
 import { INestApplication } from '@nestjs/common';
 import * as request from 'supertest';
 import { PrismaService } from '../src/common/services/prisma.service';
-import { API, createStaff, createTestApp, loginPassenger, loginStaff, resetDatabase } from './helpers';
+import { API, createStaff, createTestApp, loginBranchStaff, loginPassenger, loginStaff, resetDatabase, tripPayload } from './helpers';
 
 // Valid check digits: 1000000008 (national ID) and 2000000006 (iqama). 1000000016 is another valid national ID.
 const NATIONAL_ID = '1000000008';
@@ -13,14 +13,15 @@ describe('Customer identity and search-only access (e2e)', () => {
   let prisma: PrismaService;
   let http: () => any;
   let admin: any;
+  let resident: any;
 
   const save = (session: any, body: Record<string, unknown>) => request(http()).put(`${API}/users/profile`).set(session.auth).send({ name: 'عميل الاختبار', ...body });
 
-  async function staffWith(permissions: string[]) {
-    const rank = await prisma.rank.create({ data: { name: `rank ${Date.now()} ${Math.random()}`, role: 'STAFF', jobId: 'job-office', permissions } });
-    const user = await createStaff(prisma, 'STAFF', undefined, rank.id);
-    return loginStaff(app, user.phone);
-  }
+  /** A counter employee of a Yanbu branch holding these for their whole city: customers are reached through their bookings there. */
+  const staffWith = (permissions: string[]) => loginBranchStaff(app, prisma, { permissions: permissions.map((key) => `cashier:${key}@city`) });
+
+  const bookSeat = async (session: any, tripId: string, seat: string) =>
+    request(http()).post(`${API}/bookings`).set(session.auth).send({ paymentMethod: 'mada', category: 'SINGLES', legs: [{ tripId, seats: [seat] }], passengers: [{ fullName: 'عميل الاختبار' }] }).expect(201);
 
   beforeAll(async () => {
     ({ app, prisma } = await createTestApp());
@@ -39,7 +40,7 @@ describe('Customer identity and search-only access (e2e)', () => {
       const { body } = await save(customer, { idType: 'NATIONAL_ID', idNumber: '١٠٠٠٠٠٠٠٠٨', nationality: 'مصري' }).expect(200);
       expect(body).toMatchObject({ idType: 'NATIONAL_ID', idNumber: NATIONAL_ID, nationality: 'سعودي' });
 
-      const resident = await loginPassenger(app);
+      resident = await loginPassenger(app);
       expect((await save(resident, { idType: 'IQAMA', idNumber: IQAMA, nationality: 'مصري' }).expect(200)).body).toMatchObject({ idType: 'IQAMA', nationality: 'مصري' });
 
       const visitor = await loginPassenger(app);
@@ -95,6 +96,9 @@ describe('Customer identity and search-only access (e2e)', () => {
       const customer = await loginPassenger(app);
       await save(customer, { name: 'خالد عبدالرحمن الزهراني' }).expect(200);
       known = (await request(http()).get(`${API}/users/profile`).set(customer.auth).expect(200)).body;
+      const trip = (await request(http()).post(`${API}/trips`).set(admin.auth).send(tripPayload()).expect(201)).body;
+      await bookSeat(customer, trip.id, '30');
+      await bookSeat(resident, trip.id, '31');
     });
 
     it('get no table and no totals', async () => {
@@ -109,6 +113,11 @@ describe('Customer identity and search-only access (e2e)', () => {
       expect((await find('خالد عبدالرحمن').expect(200)).body.items.map((row: any) => row.id)).toContain(known.id);
       expect((await find(IQAMA).expect(200)).body.items).toHaveLength(1);
       await find('خالد').expect(400);
+      // Someone who never booked in the employee's city is out of reach by name, and only a basic record by whole phone.
+      const stranger = await loginPassenger(app);
+      await save(stranger, { name: 'سالم منصور البلوي' }).expect(200);
+      expect((await find('سالم منصور البلوي').expect(200)).body.items).toEqual([]);
+      expect((await find(stranger.phone).expect(200)).body.items.map((row: any) => row.id)).toEqual([stranger.user.id]);
       await find(known.phone.slice(4, 8)).expect(400);
     });
 
@@ -132,7 +141,7 @@ describe('Customer identity and search-only access (e2e)', () => {
 
   describe('employees who may not browse bookings', () => {
     it('see no bookings until one exact search', async () => {
-      const searchOnly = await staffWith(['bookings.view', 'bookings.all_branches']);
+      const searchOnly = await staffWith(['bookings.view']);
       const { body } = await request(http()).get(`${API}/bookings/admin/all`).set(searchOnly.auth).expect(200);
       expect(body).toMatchObject({ items: [], restricted: true });
       await request(http()).get(`${API}/bookings/admin/all`).query({ search: 'DR' }).set(searchOnly.auth).expect(400);

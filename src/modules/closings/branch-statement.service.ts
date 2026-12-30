@@ -1,4 +1,5 @@
 import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { hiddenJourneyIds } from '../../common/utils/trip-account-lock.util';
 import { CashMovementType, Prisma } from '@prisma/client';
 import { PrismaService } from '../../common/services/prisma.service';
 import { branchLimitOf, FINANCE_ALL_BRANCHES, scopedBranchIds } from '../../common/utils/branch-scope.util';
@@ -105,6 +106,8 @@ export class BranchStatementService {
       select: { id: true, kind: true, status: true, businessDate: true, holderName: true, difference: true, closedAt: true, closedByName: true, countedCash: true, expectedBalance: true },
     });
     const sessionOf = new Map(sessions.map((session) => [session.id, session]));
+    // Trips locked by a number to whoever reads this: their profit is on no line and in no total.
+    const hidden = await hiddenJourneyIds(this.prisma, actor);
     const [movements, collections, remittances, generals, fixedPayments, postings, waiting, profit, bookings, drawer] = await Promise.all([
       sessions.length
         ? this.prisma.cashMovement.findMany({
@@ -125,7 +128,8 @@ export class BranchStatementService {
           })
         : [],
       this.prisma.bookingCollection.findMany({
-        where: { branchId, createdAt: range, method: { in: ['NETWORK', 'TRANSFER'] } },
+        // An edit's two mirrored rows cancel out; the payment itself stays listed where it was taken.
+        where: { branchId, createdAt: range, carriedBookingId: null, method: { in: ['NETWORK', 'TRANSFER'] } },
         orderBy: { createdAt: 'asc' },
         select: { id: true, method: true, amount: true, reference: true, createdAt: true, createdByName: true, booking: { select: { bookingReference: true } } },
       }),
@@ -145,12 +149,12 @@ export class BranchStatementService {
         select: { id: true, number: true, amount: true, period: true, source: true, paidOn: true, expense: { select: { title: true, category: true } } },
       }),
       this.prisma.tripProfitPosting.findMany({
-        where: { columnKey: branchId, postedAt: range },
+        where: { columnKey: branchId, postedAt: range, ...(hidden.size > 0 && { tripId: { notIn: [...hidden] } }) },
         orderBy: { postedAt: 'asc' },
         select: { id: true, kind: true, revenue: true, costs: true, net: true, postedAt: true, trip: { select: { id: true, tripCode: true, origin: true, destination: true, departureTime: true } } },
       }),
       this.cash.unremittedSessions(this.prisma, branchId),
-      this.settlement.branchProfit(branchId, from, to),
+      this.settlement.branchProfit(branchId, from, to, hidden),
       this.prisma.booking.findMany({
         where: { branchId, createdAt: range },
         orderBy: { createdAt: 'asc' },
@@ -163,6 +167,7 @@ export class BranchStatementService {
           totalPrice: true,
           refundAmount: true,
           externalRefunded: true,
+          heldForCustomer: true,
           payment: { select: { amount: true, walletAmount: true, status: true, waivedAmount: true } },
           collections: { select: { amount: true, method: true } },
           cashMovements: { where: { type: 'BOOKING_REFUND' }, select: { amount: true } },

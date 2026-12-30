@@ -3,10 +3,11 @@ import * as request from 'supertest';
 import { BookingCancellationService } from '../src/common/services/booking-cancellation.service';
 import { InvoiceLedgerService } from '../src/common/services/invoice-ledger.service';
 import { PrismaService } from '../src/common/services/prisma.service';
+import { permissionsOf } from '../src/common/permissions';
 import { amountInWords, zatcaQr } from '../src/common/utils/invoice.util';
 import { riyadhMonth } from '../src/common/utils/time.util';
 import { CashService } from '../src/modules/cash/cash.service';
-import { API, createStaff, createTestApp, loginPassenger, loginStaff, nextPhone, resetDatabase, tripPayload } from './helpers';
+import { API, cashierKeys, createStaff, createTestApp, openCashierBox, loginPassenger, loginStaff, nextPhone, resetDatabase, tripPayload } from './helpers';
 
 let keyCounter = 0;
 const key = () => `invoice-key-${++keyCounter}`;
@@ -53,7 +54,9 @@ describe('Invoices, tax report and trip accounts', () => {
     await prisma.$transaction((tx) => app.get(InvoiceLedgerService).ensure(tx, booking.id));
     return booking;
   };
-  const staffWith = async (id: string, permissions: string[], branch?: string) => {
+  /** An employee of the cashier program holding exactly these permissions, on their own branch (without one, on none). */
+  const staffWith = async (id: string, keys: string[], branch?: string) => {
+    const permissions = cashierKeys(keys);
     await prisma.rank.upsert({
       where: { id },
       create: { id, name: id, role: 'STAFF', jobId: 'job-office', permissions },
@@ -66,14 +69,14 @@ describe('Invoices, tax report and trip accounts', () => {
   /** Sends the entry the way the form does, as multipart with its files. */
   const entryWithFiles = (trip: string, body: Record<string, unknown>, files: { data: Buffer; name: string }[], auth = admin.auth) => {
     let req = request(http()).post(`${API}/trip-accounts/${trip}/entries`).set(auth);
-    const fields = { categoryId: 'acct-fuel', amount: 115, spentOn: new Date().toISOString().slice(0, 10), hasTaxInvoice: false, idempotencyKey: key(), ...body };
+    const fields = { categoryId: 'acct-fuel', amount: 115, method: 'TRANSFER', spentOn: new Date().toISOString().slice(0, 10), hasTaxInvoice: false, idempotencyKey: key(), ...body };
     for (const [name, value] of Object.entries(fields)) req = req.field(name, String(value));
     for (const file of files) req = req.attach('invoices', file.data, file.name);
     return req;
   };
   const taxedEntry = (trip: string, body: Record<string, unknown> = {}) => entryWithFiles(trip, { hasTaxInvoice: true, ...body }, [{ data: PDF, name: 'فاتورة.pdf' }]);
   const entry = (trip: string, body: Record<string, unknown> = {}, auth = admin.auth) =>
-    post(`/trip-accounts/${trip}/entries`, { categoryId: 'acct-fuel', amount: 115, spentOn: new Date().toISOString().slice(0, 10), hasTaxInvoice: false, idempotencyKey: key(), ...body }, auth);
+    post(`/trip-accounts/${trip}/entries`, { categoryId: 'acct-fuel', amount: 115, method: 'TRANSFER', spentOn: new Date().toISOString().slice(0, 10), hasTaxInvoice: false, idempotencyKey: key(), ...body }, auth);
 
   beforeAll(async () => {
     ({ app, prisma } = await createTestApp());
@@ -122,12 +125,12 @@ describe('Invoices, tax report and trip accounts', () => {
     });
 
     it('keeps each permission to its own screen', async () => {
-      const taxOnly = await staffWith('test-inv-tax', ['tax.view']);
+      const taxOnly = await staffWith('test-inv-tax', ['tax.view'], branchId);
       await get('/invoices/tax-report?month=2026-10', taxOnly.auth).expect(200);
       await get('/invoices', taxOnly.auth).expect(403);
       await get('/trip-accounts', taxOnly.auth).expect(403);
 
-      const reader = await staffWith('test-inv-reader', ['trip_accounts.view']);
+      const reader = await staffWith('test-inv-reader', ['trip_accounts.view'], branchId);
       await get('/trip-accounts', reader.auth).expect(200);
       await entry(tripId, {}, reader.auth).expect(403);
       await post('/trip-accounts/categories', { name: 'بند', group: 'OTHER' }, reader.auth).expect(403);
@@ -160,9 +163,10 @@ describe('Invoices, tax report and trip accounts', () => {
 
     it('gives the accountant rank the new screens through the migration', async () => {
       const rank = await prisma.rank.findUniqueOrThrow({ where: { id: 'rank-accountant' } });
-      expect(rank.permissions).toEqual(expect.arrayContaining(['invoices.view', 'tax.view', 'trip_accounts.view', 'trip_accounts.manage']));
+      expect(permissionsOf({ role: 'STAFF', rank })).toEqual(expect.arrayContaining(['invoices.view', 'tax.view', 'trip_accounts.view', 'trip_accounts.manage']));
       const staff = await prisma.rank.findUniqueOrThrow({ where: { id: 'rank-staff' } });
-      expect(staff.permissions).not.toContain('tax.view');
+      expect(permissionsOf({ role: 'STAFF', rank: staff })).not.toContain('tax.view');
+      expect(staff.permissions.filter((stored) => stored.includes('tax.view'))).toEqual([]);
     });
   });
 
@@ -334,11 +338,14 @@ describe('Invoices, tax report and trip accounts', () => {
 
     it('adds a note for a later cash refund, and notes add up to exactly the invoice VAT', async () => {
       await post(`/cash/branches/${branchId}/sessions`, { openingBalance: 500 }).expect(201);
+      // Booking cash is taken and given back through the cashier's own box only.
+      await prisma.user.update({ where: { id: adminUser.id }, data: { branchId } });
+      await openCashierBox(app, admin.auth, branchId, adminUser.id);
       const booking = await makeBooking({ total: 100, due: 100 });
       await post(`/collections/bookings/${booking.id}`, { method: 'CASH', amount: 100, branchId, idempotencyKey: key() }).expect(201);
       await cancel(booking.id, { refundAmount: 0 });
       const cash = app.get(CashService);
-      const actor = { userId: adminUser.id, role: 'ADMIN', name: 'x', permissions: ['cash.all_branches'] } as any;
+      const actor = { userId: adminUser.id, role: 'ADMIN', name: 'x', permissions: [] } as any;
       await prisma.$transaction((tx) => cash.recordBookingRefund(tx, actor, { branchId, bookingId: booking.id, amount: 33.33 }));
       await prisma.$transaction((tx) => cash.recordBookingRefund(tx, actor, { branchId, bookingId: booking.id, amount: 33.33 }));
       await prisma.$transaction((tx) => cash.recordBookingRefund(tx, actor, { branchId, bookingId: booking.id, amount: 33.34 }));
@@ -675,9 +682,9 @@ describe('Invoices, tax report and trip accounts', () => {
         const [file] = (await account()).entries[0].attachments;
         const url = `${API}/trip-accounts/attachments/${file.id}`;
         await request(http()).get(url).expect(401);
-        const outsider = await staffWith('test-inv-outsider', ['invoices.view']);
+        const outsider = await staffWith('test-inv-outsider', ['invoices.view'], branchId);
         await request(http()).get(url).set(outsider.auth).expect(403);
-        const reader = await staffWith('test-inv-downloader', ['trip_accounts.view']);
+        const reader = await staffWith('test-inv-downloader', ['trip_accounts.view'], branchId);
         await request(http()).get(url).set(reader.auth).expect(200);
         await entryWithFiles(tripId, {}, [{ data: PDF, name: 'b.pdf' }], reader.auth).expect(403);
         await entryWithFiles(tripId, {}, [{ data: PDF, name: 'b.pdf' }], outsider.auth).expect(403);
@@ -743,6 +750,9 @@ describe('Invoices, tax report and trip accounts', () => {
       await entry(tripId, { amount: 50 }).expect(201);
       await entry(tripId, { categoryId: 'acct-income', amount: 10, chargedTo: 'HOTEL' }).expect(400);
       await entry(tripId, { amount: 10, settlement: 'LATER' }).expect(400);
+      // Money that left has to say how, whoever it was paid to.
+      await entry(tripId, { amount: 10, chargedTo: 'HOTEL', settlement: 'PAID', method: undefined }).expect(400);
+      await entry(tripId, { amount: 10, chargedTo: 'BUS_COMPANY', settlement: 'PREPAID', method: undefined }).expect(400);
 
       const body = await account();
       expect(body.figures.expenses).toBe(before.expenses + 80 + 50);
@@ -756,9 +766,10 @@ describe('Invoices, tax report and trip accounts', () => {
       });
       expect(body.entries.find((row: { id: string }) => row.id === fine.body.id)).toMatchObject({ settlement: 'DUE_MONTH_END', settledAt: null });
 
-      await post(`/trip-accounts/entries/${fine.body.id}/settle`, {}).expect(201);
-      await post(`/trip-accounts/entries/${fine.body.id}/settle`, {}).expect(409);
-      await post('/trip-accounts/entries/missing/settle', {}).expect(404);
+      await post(`/trip-accounts/entries/${fine.body.id}/settle`, {}).expect(400);
+      await post(`/trip-accounts/entries/${fine.body.id}/settle`, { method: 'TRANSFER' }).expect(201);
+      await post(`/trip-accounts/entries/${fine.body.id}/settle`, { method: 'TRANSFER' }).expect(409);
+      await post('/trip-accounts/entries/missing/settle', { method: 'TRANSFER' }).expect(404);
       const after = await account();
       expect(after.parties.dueMonthEnd).toBe(200);
       expect(after.figures.expenses).toBe(body.figures.expenses);

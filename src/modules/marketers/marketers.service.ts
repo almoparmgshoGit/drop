@@ -64,6 +64,7 @@ const BOOKING_SELECT = {
   marketerCode: true,
   refundAmount: true,
   externalRefunded: true,
+  heldForCustomer: true,
   trip: { select: { ...COMMISSION_BOOKING_SELECT.trip.select, tripCode: true, origin: true, destination: true } },
   user: { select: { name: true, phone: true } },
   payment: { select: { amount: true, walletAmount: true, status: true } },

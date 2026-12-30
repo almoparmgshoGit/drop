@@ -6,7 +6,7 @@ import { IntegrationsService } from '../src/common/services/integrations.service
 import { StationAlertsService } from '../src/common/services/station-alerts.service';
 import { CampaignsService } from '../src/modules/messaging/campaigns.service';
 import { DeliveryWorkerService } from '../src/modules/messaging/delivery-worker.service';
-import { API, createStaff, createTestApp, loginPassenger, loginStaff, openBoarding, resetDatabase, tripPayload } from './helpers';
+import { API, cashierKeys, createStaff, createTestApp, loginPassenger, loginStaff, openBoarding, resetDatabase, tripPayload } from './helpers';
 
 const WEBHOOK = `${API}/webhooks/whatsapp`;
 const APP_SECRET = 'test-app-secret-value';
@@ -33,9 +33,13 @@ describe('Messaging (e2e)', () => {
 
   const sign = (body: string, secret = APP_SECRET) => `sha256=${crypto.createHmac('sha256', secret).update(body).digest('hex')}`;
 
-  const employee = async (permissions: string[]) => {
+  let branchId: string;
+  const employee = async (keys: string[]) => {
+    const permissions = cashierKeys(keys);
+    branchId ??= (await prisma.branch.create({ data: { name: 'فرع الرسائل' } })).id;
     const rank = await prisma.rank.create({ data: { name: `رتبة رسائل ${crypto.randomUUID()}`, role: 'STAFF', jobId: 'job-office', permissions } });
     const user = await createStaff(prisma, 'STAFF', undefined, rank.id);
+    await prisma.user.update({ where: { id: user.id }, data: { branchId } });
     return { user, session: await loginStaff(app, user.phone) };
   };
 
@@ -369,10 +373,11 @@ describe('Messaging (e2e)', () => {
       const trip = await createTrip();
       await book(trip, await loginPassenger(app), '30');
       await book(trip, await loginPassenger(app), '31');
-      const limited = await employee(['notifications.campaigns']);
+      // App customers belong to no branch, so only a sender holding the permission for the whole city reaches them.
+      const limited = await employee(['notifications.campaigns@city']);
       const campaign = await draft(limited.session, { filters: { tripIds: [trip.id] } });
       await request(http()).post(`${url}/${campaign.id}/send`).set(limited.session.auth).send({ confirmCount: 2 }).expect(403);
-      const unlimited = await employee(['notifications.campaigns', 'notifications.campaigns_unlimited']);
+      const unlimited = await employee(['notifications.campaigns@city', 'notifications.campaigns_unlimited']);
       await request(http()).post(`${url}/${campaign.id}/send`).set(unlimited.session.auth).send({ confirmCount: 2 }).expect(200);
       await request(http()).put(`${API}/settings`).set(admin.auth).send({ campaignMaxRecipients: 5000 }).expect(200);
     });
@@ -380,12 +385,14 @@ describe('Messaging (e2e)', () => {
     it('stops a scheduled send when the sender lost the permission or the audience ballooned', async () => {
       const trip = await createTrip();
       await book(trip, await loginPassenger(app));
-      const sender = await employee(['notifications.campaigns']);
+      const branchOnly = await employee(['notifications.campaigns']);
+      expect((await count(branchOnly.session, { tripIds: [trip.id] })).count).toBe(0);
+      const sender = await employee(['notifications.campaigns@city']);
       const campaign = await draft(sender.session, { filters: { tripIds: [trip.id] } });
       await request(http()).post(`${url}/${campaign.id}/send`).set(sender.session.auth).send({ confirmCount: 1, scheduledAt: new Date(Date.now() + 3_600_000).toISOString() }).expect(200);
 
       await prisma.campaign.update({ where: { id: campaign.id }, data: { scheduledAt: new Date(Date.now() - 1000) } });
-      await prisma.user.update({ where: { id: sender.user.id }, data: { revokedPermissions: ['notifications.campaigns'] } });
+      await prisma.user.update({ where: { id: sender.user.id }, data: { revokedPermissions: cashierKeys(['notifications.campaigns']) } });
       await app.get(CampaignsService).dispatch(campaign.id);
       expect(await prisma.campaign.findUniqueOrThrow({ where: { id: campaign.id } })).toMatchObject({ status: 'CANCELLED', recipients: 0 });
 
@@ -422,8 +429,11 @@ describe('Messaging (e2e)', () => {
       const point = await prisma.boardingPoint.findFirstOrThrow({ where: { tripId: trip.id, name: 'حي الشرم' } });
       await prisma.booking.updateMany({ where: { tripId: trip.id }, data: { boardingPointId: point.id, boardingPointName: point.name } });
       await openBoarding(prisma, trip.id);
-      return { trip, passenger, point, crew: await loginStaff(app, supervisor.phone) };
+      const crew = await loginStaff(app, supervisor.phone);
+      return { trip, passenger, point, crew };
     };
+    /** The bus moves only once its supervisor started the trip, which puts it at the first point. */
+    const start = (on: { trip: any; crew: any }) => request(http()).post(`${API}/tickets/trips/${on.trip.id}/start`).set(on.crew.auth).expect(201);
     const received = (userId: string, event: string) => prisma.notification.count({ where: { userId, event } });
     const service = () => app.get(StationAlertsService);
 
@@ -449,18 +459,22 @@ describe('Messaging (e2e)', () => {
 
     it('sends the at-stop alert unless the rule is off for this trip, and records it', async () => {
       const on = await trackedTrip();
+      await start(on);
+      expect(await received(on.passenger.user.id, 'BUS_AT_YOUR_POINT')).toBe(0);
       await request(http()).post(`${API}/tickets/trips/${on.trip.id}/status`).set(on.crew.auth).send({ status: 'AT_POINT', boardingPointId: on.point.id }).expect(201);
       expect(await received(on.passenger.user.id, 'BUS_AT_YOUR_POINT')).toBe(1);
       expect(await prisma.stationAlert.count({ where: { tripId: on.trip.id, ruleKey: 'AT_STOP' } })).toBe(1);
 
       const off = await trackedTrip();
       await request(http()).put(`${API}/station-alerts/trips/${off.trip.id}/rules/AT_STOP`).set(admin.auth).send({ isActive: false }).expect(200);
+      await start(off);
       await request(http()).post(`${API}/tickets/trips/${off.trip.id}/status`).set(off.crew.auth).send({ status: 'AT_POINT', boardingPointId: off.point.id }).expect(201);
       expect(await received(off.passenger.user.id, 'BUS_AT_YOUR_POINT')).toBe(0);
     });
 
     it('reminds whoever has not boarded, once, after the stop has lasted long enough', async () => {
       const { trip, passenger, point, crew } = await trackedTrip();
+      await start({ trip, crew });
       await request(http()).post(`${API}/tickets/trips/${trip.id}/status`).set(crew.auth).send({ status: 'AT_POINT', boardingPointId: point.id }).expect(201);
       await prisma.trip.update({ where: { id: trip.id }, data: { departureTime: new Date(Date.now() + 3_600_000), arrivalTime: new Date(Date.now() + 5 * 3_600_000) } });
       await service().sweep();

@@ -4,9 +4,12 @@ import { ApiBearerAuth, ApiOperation, ApiTags, PartialType } from '@nestjs/swagg
 import { Prisma, StatementDocKind } from '@prisma/client';
 import { Transform } from 'class-transformer';
 import { IsArray, IsBoolean, IsEnum, IsIn, IsNumber, IsOptional, IsString, Length, Matches, Max, MaxLength, Min } from 'class-validator';
+import { DESIGN_NEEDS } from '../../common/design-check';
+import { assertPrintable } from '../../common/design-guard';
 import { RequirePermission } from '../../common/decorators/auth.decorators';
 import { InvoiceLedgerService } from '../../common/services/invoice-ledger.service';
 import { PrismaService } from '../../common/services/prisma.service';
+import { contactOf } from '../../common/utils/contact.util';
 import { BusAccountsService } from '../buses/bus-accounts.service';
 import { CashModule } from '../cash/cash.module';
 import { nextCode } from '../finance-vouchers/vouchers.util';
@@ -48,6 +51,8 @@ class CreateStatementTemplateDto {
   @IsOptional() @IsNumber() @Min(0.3) @Max(3) ratio?: number;
   @IsOptional() @IsString() @Matches(COLOR) background?: string;
   @IsOptional() @IsString() @MaxLength(300) backgroundImage?: string | null;
+  /** The background staff confirmed as free of sample data. */
+  @IsOptional() @IsString() @MaxLength(300) confirmedBackground?: string | null;
   @IsOptional() @IsArray() elements?: unknown[];
 }
 
@@ -82,6 +87,7 @@ const SELECT = {
   ratio: true,
   background: true,
   backgroundImage: true,
+  confirmedBackground: true,
   elements: true,
   updatedByName: true,
   updatedAt: true,
@@ -92,6 +98,8 @@ const METHODS: Record<string, string> = { TRANSFER: 'تحويل بنكي', CASH:
 const round = (value: number) => Math.round(value * 100) / 100;
 const riyadhToday = () => new Date(Date.now() + 3 * 3600000).toISOString().slice(0, 10);
 const dayOf = (value: Date | string) => (typeof value === 'string' ? value.slice(0, 10) : value.toISOString().slice(0, 10));
+
+const RULES = { fields: STATEMENT_FIELDS, needs: DESIGN_NEEDS.STATEMENT };
 
 type Actor = { userId: string; name?: string | null; branchId?: string | null };
 
@@ -126,6 +134,7 @@ export class StatementDocsService {
       ...(dto.ratio !== undefined && { ratio: dto.ratio }),
       ...(dto.background !== undefined && { background: dto.background }),
       ...(dto.backgroundImage !== undefined && { backgroundImage: imageUrl(dto.backgroundImage) }),
+      ...(dto.confirmedBackground !== undefined && { confirmedBackground: imageUrl(dto.confirmedBackground) }),
       ...(dto.elements !== undefined && { elements: clean(dto.elements, kind) as Prisma.InputJsonValue }),
     };
   }
@@ -142,7 +151,10 @@ export class StatementDocsService {
         data: { ...this.data(dto, dto.kind), name: dto.name, kind: dto.kind, isActive: !!dto.isActive, elements: clean(dto.elements ?? [], dto.kind) as Prisma.InputJsonValue, updatedByName },
         select: SELECT,
       });
-      if (row.isActive) await this.deactivateOthers(tx, row.kind, row.id, row.ratio);
+      if (row.isActive) {
+        assertPrintable(row, RULES);
+        await this.deactivateOthers(tx, row.kind, row.id, row.ratio);
+      }
       return row;
     });
   }
@@ -159,7 +171,10 @@ export class StatementDocsService {
         data: { ...this.data({ ...dto, elements }, kind), ...(dto.kind !== undefined && { kind }), ...(dto.isActive !== undefined && { isActive: dto.isActive }), updatedByName },
         select: SELECT,
       });
-      if (row.isActive) await this.deactivateOthers(tx, row.kind, row.id, row.ratio);
+      if (row.isActive) {
+        assertPrintable(row, RULES, current);
+        await this.deactivateOthers(tx, row.kind, row.id, row.ratio);
+      }
       return row;
     });
   }
@@ -174,6 +189,7 @@ export class StatementDocsService {
         ratio: source.ratio,
         background: source.background,
         backgroundImage: source.backgroundImage,
+        confirmedBackground: source.confirmedBackground,
         elements: source.elements as Prisma.InputJsonValue,
         updatedByName: await this.authorName(actor.userId),
       },
@@ -302,7 +318,7 @@ export class StatementDocsService {
       to: statement.to,
       scope,
       tripCode,
-      party: { id: hotel.id, name: hotel.name, attn: hotel.contactName, mobile: hotel.phone, city: hotel.city, address: hotel.address },
+      party: { id: hotel.id, name: hotel.name, ...contactOf(hotel.contactName, hotel.phone), city: hotel.city, address: hotel.address },
       hotel: { rateUnit: hotel.rateUnit, nightlyRate: hotel.nightlyRate, privateNightlyRate: hotel.privateNightlyRate, earlyCheckInRate: hotel.earlyCheckInRate },
       lines,
       extras,
@@ -345,7 +361,7 @@ export class StatementDocsService {
       firstIssuedAt: issue.issuedAt,
       from: statement.from,
       to: statement.to,
-      party: { id: office.id, name: office.name, attn: office.contactName, mobile: office.phone, contractNumber: office.contractNumber, buses: statement.buses.length },
+      party: { id: office.id, name: office.name, ...contactOf(office.contactName, office.phone), contractNumber: office.contractNumber, buses: statement.buses.length },
       rates: office.rates.map((r: any) => ({ origin: r.origin, destination: r.destination, price: Number(r.price) })),
       lines: rows.map((r) => ({
         tripId: r.tripId,

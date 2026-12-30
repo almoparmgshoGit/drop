@@ -380,7 +380,7 @@ export class AuthService {
     });
     return {
       canSwitch: allBranches,
-      allCities: cities.all,
+      allCities: allBranches && cities.all,
       branches: branches.map(({ cityRef, ...branch }) => ({ ...branch, cityName: cityRef.name, cityCode: cityRef.code })),
     };
   }

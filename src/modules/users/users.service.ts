@@ -453,7 +453,7 @@ export class UsersService implements OnModuleInit, OnModuleDestroy {
 
   /** A customer is stopped by customers.block, an employee by employees.manage. Either way, open sessions end at once. */
   async setBlocked(actor: UserActor, userId: string, blocked: boolean, reason?: string) {
-    const user = await this.prisma.user.findUnique({ where: { id: userId }, include: { rank: true, extraRanks: EXTRA_RANKS_SELECT } });
+    const user = await this.prisma.user.findUnique({ where: { id: userId }, include: { rank: { include: { job: { select: { permissions: true } } } }, extraRanks: EXTRA_RANKS_SELECT } });
     if (!user) throw new NotFoundException('User not found');
     if (actor.userId === userId) throw new BadRequestException('لا يمكنك إيقاف حسابك بنفسك');
     if (user.role === 'PASSENGER') {
@@ -974,6 +974,7 @@ export class UsersService implements OnModuleInit, OnModuleDestroy {
     if (!target || target.role === 'PASSENGER') throw new NotFoundException('الموظف غير موجود');
     this.assertEmployeeReach(actor, target, STAFF_MANAGE_KEYS);
     if (target.role === 'ADMIN') throw new BadRequestException('المدير العام يرى كل المدن دائمًا');
+    if (userId === actor.userId && actor.role !== 'ADMIN') throw new ForbiddenException('لا يمكنك تغيير نطاق مدنك بنفسك');
     const cities = data.cityScope === 'CITIES' ? [...new Set((data.scopeCities ?? []).map((city) => city.trim()).filter(Boolean))] : [];
     if (data.cityScope === 'CITIES' && cities.length === 0) throw new BadRequestException('اختر مدينة واحدة على الأقل');
     const mine = await loadCityScope(this.prisma, actor.userId);
@@ -1022,7 +1023,7 @@ export class UsersService implements OnModuleInit, OnModuleDestroy {
   }
 
   async promoteToEmployee(actor: UserActor, userId: string, data: StaffIdentityInput & { rankId: string; email?: string; password?: string; iqamaNumber?: string; licenseExpiry?: string; hireDate?: string }) {
-    const existing = await this.prisma.user.findUnique({ where: { id: userId }, include: { rank: true, extraRanks: EXTRA_RANKS_SELECT, driverProfile: { select: { isActive: true } } } });
+    const existing = await this.prisma.user.findUnique({ where: { id: userId }, include: { rank: { include: { job: { select: { permissions: true } } } }, extraRanks: EXTRA_RANKS_SELECT, driverProfile: { select: { isActive: true } } } });
     if (!existing) throw new NotFoundException('User not found');
     if (actor.userId === userId) throw new BadRequestException('لا يمكنك تغيير رتبة حسابك بنفسك');
     if (existing.role === 'ADMIN') throw new BadRequestException('لا يمكن تغيير رتبة المدير العام من هنا');
@@ -1127,7 +1128,7 @@ export class UsersService implements OnModuleInit, OnModuleDestroy {
   }
 
   async updateUserAdmin(actor: UserActor, userId: string, data: ProfileDetails & { birthDate?: string | null; idIssueDate?: string | null; idExpiryDate?: string | null; name?: string; phone?: string; email?: string | null; rankId?: string | null; branchId?: string | null; password?: string; messageLanguage?: string }) {
-    const existing = await this.prisma.user.findUnique({ where: { id: userId }, include: { rank: true, extraRanks: EXTRA_RANKS_SELECT } });
+    const existing = await this.prisma.user.findUnique({ where: { id: userId }, include: { rank: { include: { job: { select: { permissions: true } } } }, extraRanks: EXTRA_RANKS_SELECT } });
     if (!existing) throw new NotFoundException('User not found');
     this.assertCanManage(actor, existing);
     // «فرعه / مدينته»: a customer with a booking in reach, an employee of a branch in reach (and moved only to one in reach).
@@ -1243,7 +1244,8 @@ export class UsersService implements OnModuleInit, OnModuleDestroy {
     if (amount === 0) throw new BadRequestException('يجب أن يكون المبلغ أكبر من صفر');
     const admin = { id: actor.userId, name: actor.name };
     const descText = `${description.trim()} (بواسطة: ${admin.name || 'الإدارة'})`;
-    await this.assertCustomerReach(actor, 'wallet.adjust', userId);
+    // Their own wallet is no customer in reach: wallet.adjust_self alone decides it, below.
+    if (actor.userId !== userId) await this.assertCustomerReach(actor, 'wallet.adjust', userId);
 
     return this.prisma.$transaction(async (tx) => {
       await this.assertCanAdjustWallet(tx, actor, userId, amount);
@@ -1266,7 +1268,8 @@ export class UsersService implements OnModuleInit, OnModuleDestroy {
 
   async resetWalletBalance(actor: UserActor, userId: string) {
     const admin = { id: actor.userId, name: actor.name };
-    await this.assertCustomerReach(actor, 'wallet.adjust', userId);
+    // Their own wallet is no customer in reach: wallet.adjust_self alone decides it, below.
+    if (actor.userId !== userId) await this.assertCustomerReach(actor, 'wallet.adjust', userId);
     return this.prisma.$transaction(async (tx) => {
       const user = await tx.user.findUnique({ where: { id: userId } });
       if (!user) throw new NotFoundException('User not found');
@@ -1288,7 +1291,7 @@ export class UsersService implements OnModuleInit, OnModuleDestroy {
   }
 
   async deleteUser(actor: UserActor, userId: string) {
-    const user = await this.prisma.user.findUnique({ where: { id: userId }, include: { rank: true, extraRanks: EXTRA_RANKS_SELECT } });
+    const user = await this.prisma.user.findUnique({ where: { id: userId }, include: { rank: { include: { job: { select: { permissions: true } } } }, extraRanks: EXTRA_RANKS_SELECT } });
     if (!user) throw new NotFoundException('User not found');
     // Deleting for good has its own permission per kind of account, apart from the right to edit them.
     if (user.role === 'PASSENGER') {

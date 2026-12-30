@@ -1,4 +1,5 @@
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { assertTripUnlocked, hiddenJourneyIds } from '../../common/utils/trip-account-lock.util';
 import { ClosingKind, ClosingPeriod, CollectionMethod, Prisma } from '@prisma/client';
 import { PrismaService } from '../../common/services/prisma.service';
 import { FINANCE_ALL_BRANCHES, ScopedActor, scopedBranchIds } from '../../common/utils/branch-scope.util';
@@ -21,7 +22,7 @@ const money = (value: Prisma.Decimal | number | null | undefined) => halalas(val
 const MONTHS_AR = ['يناير', 'فبراير', 'مارس', 'أبريل', 'مايو', 'يونيو', 'يوليو', 'أغسطس', 'سبتمبر', 'أكتوبر', 'نوفمبر', 'ديسمبر'];
 const QUARTERS_AR = ['الأول', 'الثاني', 'الثالث', 'الرابع'];
 export const KIND_LABELS: Record<ClosingKind, string> = { TRIPS: 'تقفيل الرحلات', EMPLOYEES: 'تقفيل حساب الموظفين', COMPREHENSIVE: 'التقفيل الشامل' };
-const METHOD_LABELS: Record<CollectionMethod | 'ONLINE', string> = { CASH: 'نقدًا (الصندوق)', NETWORK: 'الشبكة', TRANSFER: 'الحوالات البنكية', SALARY_DEDUCTION: SALARY_DEDUCTION_LABEL, ONLINE: 'الدفع الإلكتروني (التطبيق)' };
+const METHOD_LABELS: Record<CollectionMethod, string> = { CASH: 'نقدًا (الصندوق)', NETWORK: 'الشبكة', TRANSFER: 'الحوالات البنكية', SALARY_DEDUCTION: SALARY_DEDUCTION_LABEL, ONLINE: 'الدفع الإلكتروني (التطبيق)' };
 
 /** Every month YYYY-MM from `first` to `last`, both included. */
 const monthsBetween = (first: string, last: string) => {
@@ -125,6 +126,9 @@ const summarize = (sections: {
   };
 };
 
+/** The figures of a trip's row in the closing. */
+const TRIP_KEYS = ['passengers', 'tickets', 'otherIncome', 'revenue', 'hotels', 'bus', 'driver', 'admin', 'other', 'expenses', 'net', 'collected', 'remaining'] as const;
+
 @Injectable()
 export class ClosingsService {
   constructor(
@@ -184,9 +188,10 @@ export class ClosingsService {
   /** The closing as it stands now, every section worked out from the live records. */
   async preview(query: ClosingQuery, actor?: ScopedActor) {
     const scope = await this.scopeOf(query);
+    if (scope.trip) await assertTripUnlocked(this.prisma, actor, scope.trip.id);
     // An employee held to some branches (or a city asked for) gets those branches' closing only.
     const branches = await scopedBranchIds(this.prisma, actor, { cityId: query.cityId || undefined }, FINANCE_ALL_BRANCHES);
-    const report = await this.build(scope, branches);
+    const report = await this.build(scope, branches, await hiddenJourneyIds(this.prisma, actor));
     const existing = await this.standingClosing(scope);
     return { ...report, approved: existing && { id: existing.id, number: existing.number, createdAt: existing.createdAt, createdByName: existing.createdByName } };
   }
@@ -198,11 +203,14 @@ export class ClosingsService {
     if (await this.standingClosing(scope)) throw new ConflictException('يوجد تقفيل معتمد لهذه الفترة، ألغِ اعتماده أولًا لإعادة التقفيل');
 
     if (scope.trip) {
+      await assertTripUnlocked(this.prisma, actor, scope.trip.id);
       const row = (await this.accounts.list({ view: 'month', date: scope.from, from: scope.from, to: scope.to })).items.find((item) => item.id === scope.trip!.id);
       if (!row || row.closing === 'OPEN') throw new ConflictException('لا تُقفل الرحلة قبل تنفيذها');
       // Approving the trip's closing is its financial closing too, so its lines become final.
       if (row.closing === 'AWAITING_CLOSE') await this.accounts.close(actor, scope.trip.id);
     }
+    // A finished trip without its bus rent shows a profit that is not there, so no period is approved over one.
+    if (scope.kind !== 'EMPLOYEES') await this.assertRentsRecorded(scope);
 
     const report = { ...(await this.build(scope)), ...extra };
     try {
@@ -227,6 +235,16 @@ export class ClosingsService {
     } catch (err) {
       if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') throw new ConflictException('يوجد تقفيل معتمد لهذه الفترة');
       throw err;
+    }
+  }
+
+  private async assertRentsRecorded(scope: Scope) {
+    const { items } = await this.accounts.list({ view: 'month', date: scope.from, from: scope.from, to: scope.to });
+    const missing = items.filter((item) => item.rentMissing && item.closing !== 'OPEN' && (!scope.trip || item.id === scope.trip.id)).map((item) => item.journeyCode ?? item.tripCode);
+    if (missing.length) {
+      throw new ConflictException(
+        `لا يُعتمد التقفيل قبل تسجيل إيجار الباص لكل الرحلات المنفذة. بلا إيجار: ${missing.slice(0, 10).join('، ')}${missing.length > 10 ? ` و${missing.length - 10} غيرها` : ''}`,
+      );
     }
   }
 
@@ -265,11 +283,13 @@ export class ClosingsService {
     ]);
     // The saved figures are the whole company's: an employee held to some branches (or a city asked for) sees their part of each.
     const limited = new Map<string, { revenue: number; expenses: number; net: number }>();
-    if (branches !== undefined && rows.length) {
-      const names = await this.branchNamesOf(branches);
+    const hidden = await hiddenJourneyIds(this.prisma, actor);
+    if ((branches !== undefined || hidden.size) && rows.length) {
+      const names = branches === undefined ? [] : await this.branchNamesOf(branches);
       const reports = await this.prisma.accountClosing.findMany({ where: { id: { in: rows.map((row) => row.id) } }, select: { id: true, report: true } });
       for (const saved of reports) {
-        const { summary } = this.limitSavedReport(saved.report as Record<string, any>, branches, names);
+        const visible = this.withoutHidden(saved.report as Record<string, any>, hidden);
+        const { summary } = branches === undefined ? visible : this.limitSavedReport(visible, branches, names);
         limited.set(saved.id, { revenue: summary?.revenue ?? 0, expenses: summary?.expenses ?? 0, net: summary?.net ?? 0 });
       }
     }
@@ -286,6 +306,8 @@ export class ClosingsService {
         expenses: Number(row.expenses),
         net: Number(row.net),
         ...limited.get(row.id),
+        // A locked trip's own closing keeps its line without its figures.
+        ...(row.tripId && hidden.has(row.tripId) && { hidden: true, revenue: null, expenses: null, net: null }),
       })),
     };
   }
@@ -293,9 +315,11 @@ export class ClosingsService {
   async get(id: string, actor?: ScopedActor, cityId?: string | null) {
     const row = await this.prisma.accountClosing.findUnique({ where: { id } });
     if (!row) throw new NotFoundException('التقفيل غير موجود');
+    if (row.tripId) await assertTripUnlocked(this.prisma, actor, row.tripId);
+    const whole = await this.savedWithoutHidden(row.report as Record<string, any>, await hiddenJourneyIds(this.prisma, actor));
     const branches = await scopedBranchIds(this.prisma, actor, { cityId: cityId || undefined }, FINANCE_ALL_BRANCHES);
     const report =
-      branches === undefined ? (row.report as Record<string, unknown>) : this.limitSavedReport(row.report as Record<string, any>, branches, await this.branchNamesOf(branches));
+      branches === undefined ? (whole as Record<string, unknown>) : this.limitSavedReport(whole, branches, await this.branchNamesOf(branches));
     return {
       ...report,
       approved: { id: row.id, number: row.number, createdAt: row.createdAt, createdByName: row.createdByName, note: row.note, voidedAt: row.voidedAt, voidedByName: row.voidedByName, voidReason: row.voidReason },
@@ -326,6 +350,40 @@ export class ClosingsService {
   private async branchNamesOf(branchIds: string[] | null) {
     if (!branchIds?.length) return [];
     return (await this.prisma.branch.findMany({ where: { id: { in: branchIds } }, select: { name: true } })).map((row) => row.name);
+  }
+
+  /**
+   * A saved closing for someone who may not see some of its trips («قفل حساب الرحلة برقم سري»): their rows go, the totals
+   * are added up again, and the month's settlement saved beside them, which holds their profit, is left out. The report
+   * itself when none of its trips is hidden.
+   */
+  private withoutHidden(report: Record<string, any>, hidden: ReadonlySet<string>): Record<string, any> {
+    const trips = report.sections?.trips;
+    const rows = ((trips?.rows ?? []) as any[]).filter((row) => !hidden.has(row.id));
+    const removed = (trips?.rows?.length ?? 0) - rows.length;
+    if (!removed) return report;
+    const totals = Object.fromEntries(
+      TRIP_KEYS.map((key) => [key, key === 'passengers' ? rows.reduce((sum, row) => sum + (Number(row[key]) || 0), 0) : sar(rows.reduce((sum, row) => sum + money(row[key]), 0))]),
+    );
+    const counted = { count: rows.length, awaitingClose: rows.filter((row) => row.closing === 'AWAITING_CLOSE').length, open: rows.filter((row) => row.closing === 'OPEN').length };
+    const sections = { ...report.sections, trips: { ...trips, rows, totals: { ...trips.totals, ...totals, ...counted } } };
+    return {
+      ...report,
+      sections,
+      settlement: undefined,
+      summary: summarize(sections as Parameters<typeof summarize>[0]),
+      warnings: [...(report.warnings ?? []), `${removed} رحلة حسابها مقفل برقم سري لا تظهر هنا ولا تدخل في الإجماليات`],
+    };
+  }
+
+  /** The same for one opened closing: a trips closing also counts its own bookings' money, so the hidden trips' leave it. */
+  private async savedWithoutHidden(report: Record<string, any>, hidden: ReadonlySet<string>) {
+    const visible = this.withoutHidden(report, hidden);
+    if (visible === report || report.kind !== 'TRIPS') return visible;
+    const outbound = (visible.sections.trips.rows as { id: string }[]).map((row) => row.id);
+    const legs = await this.prisma.trip.findMany({ where: { OR: [{ id: { in: outbound } }, { reverseOfTripId: { in: outbound } }] }, select: { id: true } });
+    const sections = { ...visible.sections, collections: await this.collectionsSection({ legIds: legs.map((leg) => leg.id) }) };
+    return { ...visible, sections, summary: summarize(sections as Parameters<typeof summarize>[0]) };
   }
 
   /**
@@ -470,10 +528,10 @@ export class ClosingsService {
    * `branch` limits every section to one branch (null: the head office's own records). The trips and the bus offices
    * belong to no branch, so a branch's closing leaves them out; the head office's keeps them.
    */
-  private async build(scope: Scope, branch?: BranchLimit) {
+  private async build(scope: Scope, branch?: BranchLimit, hidden?: ReadonlySet<string>) {
     const { kind } = scope;
     const withTrips = kind !== 'EMPLOYEES';
-    const allTrips = withTrips ? await this.tripsSection(scope) : null;
+    const allTrips = withTrips ? await this.tripsSection(scope, hidden) : null;
     const legIds = allTrips?.legIds ?? [];
     const trips = toBranches(branch) ? null : allTrips;
     // A trip closing counts what its own bookings brought in, whenever paid; the comprehensive one, the money that moved in the period.
@@ -526,15 +584,16 @@ export class ClosingsService {
   }
 
   /** Each DR journey that departed in the period, as the trip accounts page works it out. */
-  private async tripsSection(scope: Scope) {
-    const data = await this.accounts.list({ view: 'month', date: scope.from, from: scope.from, to: scope.to });
+  private async tripsSection(scope: Scope, hidden?: ReadonlySet<string>) {
+    const data = await this.accounts.list({ view: 'month', date: scope.from, from: scope.from, to: scope.to }, undefined, hidden);
     const items = scope.trip ? data.items.filter((item) => item.id === scope.trip!.id) : data.items;
-    const keys = ['passengers', 'tickets', 'otherIncome', 'revenue', 'hotels', 'bus', 'driver', 'admin', 'other', 'expenses', 'net', 'collected', 'remaining'] as const;
+    const keys = TRIP_KEYS;
     const totals = Object.fromEntries(keys.map((key) => [key, key === 'passengers' ? items.reduce((sum, item) => sum + item.passengers, 0) : sar(items.reduce((sum, item) => sum + money(item[key]), 0))])) as Record<
       (typeof keys)[number],
       number
     >;
     return {
+      hidden: scope.trip ? 0 : data.hiddenTrips.length,
       legIds: items.flatMap((item) => item.legs.map((leg) => leg.id)),
       rows: items.map((item) => ({
         id: item.id,
@@ -559,7 +618,8 @@ export class ClosingsService {
     // Limited to a branch: its own collections and drawer refunds; the app's money and refunds to cards are the head office's.
     const onBranch = nullableBranch(branch);
     const [staff, online, refunds, branches] = await Promise.all([
-      this.prisma.bookingCollection.groupBy({ by: ['method', 'branchId'], where: { ...bookingWhere, ...onBranch }, _sum: { amount: true }, _count: true }),
+      // By period, a payment an edit moved counts once where it was taken; by trip it counts on the trip it now pays for.
+      this.prisma.bookingCollection.groupBy({ by: ['method', 'branchId'], where: { ...bookingWhere, ...onBranch, ...(!byBooking && { carriedBookingId: null }) }, _sum: { amount: true }, _count: true }),
       // Staff collections are written to the register too, with who took them; what the app charged has nobody behind it.
       this.prisma.paymentTransaction.groupBy({ by: ['method'], where: { ...bookingWhere, ...onBranch, type: 'CHARGE', status: 'SUCCEEDED', processedById: null }, _sum: { amount: true }, _count: true }),
       this.prisma.paymentTransaction.groupBy({ by: ['destination', 'branchId'], where: { ...bookingWhere, ...onBranch, type: 'REFUND', status: 'SUCCEEDED' }, _sum: { amount: true }, _count: true }),
@@ -571,11 +631,11 @@ export class ClosingsService {
       const rows = staff.filter((row) => row.method === method);
       return { method, label: METHOD_LABELS[method], count: rows.reduce((sum, row) => sum + row._count, 0), amount: sar(rows.reduce((sum, row) => sum + money(row._sum.amount), 0)) };
     });
-    methods.push({ method: 'ONLINE', label: METHOD_LABELS.ONLINE, count: online.reduce((sum, row) => sum + row._count, 0), amount: sar(online.reduce((sum, row) => sum + money(row._sum.amount), 0)) });
+    methods.push({ method: 'ONLINE', label: METHOD_LABELS.ONLINE, count: online.reduce((sum, row) => sum + row._count, 0), amount: sar([...online, ...staff.filter((row) => row.method === 'ONLINE')].reduce((sum, row) => sum + money(row._sum.amount), 0)) });
 
     const perBranch = new Map<string, { name: string; cash: number; network: number; transfer: number; count: number }>();
     // A salary deduction («غير محصّل») is no branch's money in; it is listed under decisions below.
-    for (const row of staff.filter((entry) => entry.method !== 'SALARY_DEDUCTION')) {
+    for (const row of staff.filter((entry) => entry.method !== 'SALARY_DEDUCTION' && entry.method !== 'ONLINE')) {
       const key = row.branchId ?? 'none';
       const entry = perBranch.get(key) ?? { name: row.branchId ? (branchName.get(row.branchId) ?? '—') : 'بدون فرع', cash: 0, network: 0, transfer: 0, count: 0 };
       const amount = money(row._sum.amount);
@@ -919,7 +979,7 @@ export class ClosingsService {
       this.prisma.custody.findMany({ where: { status: 'SETTLED', settledAt: scope.range }, select: { recipientId: true, recipientName: true, spentAmount: true, returnedAmount: true } }),
       this.prisma.custody.findMany({ where: { status: 'OPEN' }, select: { recipientId: true, recipientName: true, amount: true } }),
       // Money the employee took in; a salary deduction («غير محصّل») was recorded by the decider, not collected by anyone.
-      this.prisma.bookingCollection.groupBy({ by: ['createdById', 'method'], where: { createdAt: scope.range, method: { in: [...MONEY_COLLECTION_METHODS] } }, _sum: { amount: true }, _count: true }),
+      this.prisma.bookingCollection.groupBy({ by: ['createdById', 'method'], where: { createdAt: scope.range, carriedBookingId: null, method: { in: [...MONEY_COLLECTION_METHODS] } }, _sum: { amount: true }, _count: true }),
       this.prisma.finalSettlement.findMany({ where: { status: 'PAID', paidAt: scope.range }, select: { userId: true, net: true } }),
     ]);
     // Only an approved payroll is final; a draft is listed but its figures are not yet the company's cost.
@@ -1097,6 +1157,7 @@ export class ClosingsService {
   ) {
     const list: string[] = [];
     if (trips) {
+      if (trips.hidden) list.push(`${trips.hidden} رحلة حسابها مقفل برقم سري لا تظهر هنا ولا تدخل في الإجماليات`);
       if (trips.totals.open) list.push(`${trips.totals.open} رحلة لم تُنفذ بعد`);
       if (trips.totals.awaitingClose) list.push(`${trips.totals.awaitingClose} رحلة منفذة لم يُغلق حسابها ماليًا`);
       const missingRent = trips.rows.filter((row) => row.rentMissing).length;

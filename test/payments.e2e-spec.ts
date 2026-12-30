@@ -1,7 +1,7 @@
 import { INestApplication } from '@nestjs/common';
 import * as request from 'supertest';
 import { PrismaService } from '../src/common/services/prisma.service';
-import { API, createStaff, createTestApp, loginPassenger, loginStaff, nextPhone, resetDatabase, tripPayload } from './helpers';
+import { API, cashierKeys, createStaff, createTestApp, loginPassenger, loginStaff, nextPhone, openCashierBox, resetDatabase, tripPayload } from './helpers';
 
 const DAY = 24 * 60 * 60 * 1000;
 
@@ -13,6 +13,16 @@ describe('Payments register, cancellation review and refunds', () => {
   let tripCounter = 0;
 
   const http = () => app.getHttpServer();
+
+  /** An employee at a branch, holding exactly these permissions in the cashier program. */
+  const staffWith = async (rankId: string, permissions: string[], branchId?: string) => {
+    const keys = cashierKeys(permissions);
+    await prisma.rank.upsert({ where: { id: rankId }, create: { id: rankId, name: rankId, role: 'STAFF', jobId: 'job-office', permissions: keys }, update: { permissions: keys } });
+    const user = await createStaff(prisma, 'STAFF', nextPhone(), rankId);
+    const branch = branchId ?? (await prisma.branch.create({ data: { name: `فرع ${rankId}` } })).id;
+    await prisma.user.update({ where: { id: user.id }, data: { branchId: branch } });
+    return loginStaff(app, user.phone);
+  };
 
   const makeTrip = async (price = 300, daysAhead = 10) => {
     const trip = (await request(http()).post(`${API}/trips`).set(admin.auth).send(tripPayload({ price, tripCode: `PAY-${++tripCounter}` })).expect(201)).body;
@@ -36,6 +46,17 @@ describe('Payments register, cancellation review and refunds', () => {
   const walletOf = async (id: string) => Number((await prisma.user.findUniqueOrThrow({ where: { id }, select: { walletBalance: true } })).walletBalance);
   const customerNotification = (event: string) => prisma.notification.findFirstOrThrow({ where: { userId: customer.user.id, event }, orderBy: { createdAt: 'desc' } });
   const credited = async (bookingId: string) => (await prisma.creditNote.findMany({ where: { bookingId } })).reduce((sum, note) => sum + Number(note.total), 0);
+
+  const heldOf = async (id: string) => Number((await prisma.booking.findUniqueOrThrow({ where: { id }, select: { heldForCustomer: true } })).heldForCustomer);
+  /** Decides a deposit request as another manager: nobody approves their own. */
+  const approveDeposit = async (bookingId: string) => {
+    const waiting = await prisma.walletDepositRequest.findFirstOrThrow({ where: { bookingId, status: 'PENDING' } });
+    const approve = (auth: any) => request(http()).post(`${API}/customer-holds/deposits/${waiting.id}/approve`).set(auth);
+    await approve(admin.auth).expect(403);
+    const manager = await loginStaff(app, (await createStaff(prisma, 'ADMIN')).phone);
+    await approve(manager.auth).expect(201);
+    await approve(manager.auth).expect(409);
+  };
 
   beforeAll(async () => {
     ({ app, prisma } = await createTestApp());
@@ -142,8 +163,7 @@ describe('Payments register, cancellation review and refunds', () => {
     it('is closed to customers and to staff without the permission', async () => {
       await request(http()).get(`${API}/payments`).set(customer.auth).expect(403);
       await request(http()).get(`${API}/cancellations`).set(customer.auth).expect(403);
-      await prisma.rank.upsert({ where: { id: 'test-pay-none' }, create: { id: 'test-pay-none', name: 'test-pay-none', role: 'STAFF', jobId: 'job-office', permissions: ['bookings.view'] }, update: {} });
-      const staff = await loginStaff(app, (await createStaff(prisma, 'STAFF', nextPhone(), 'test-pay-none')).phone);
+      const staff = await staffWith('test-pay-none', ['bookings.view']);
       await request(http()).get(`${API}/payments`).set(staff.auth).expect(403);
       await request(http()).get(`${API}/cancellations/counts`).set(staff.auth).expect(403);
     });
@@ -164,10 +184,24 @@ describe('Payments register, cancellation review and refunds', () => {
       expect(before.cancelReason).toBe('ظرف طارئ');
 
       await review(booking.id, { approve: true, refundAmount: 300, refundDestination: 'WALLET', note: 'نأمل خدمتكم قريبًا' }).expect(201);
-      expect(await walletOf(customer.user.id)).toBe(300);
+      // The money waits for the customer; nothing enters the wallet with the cancellation itself.
+      expect(await walletOf(customer.user.id)).toBe(0);
+      expect(await heldOf(booking.id)).toBe(300);
+      expect(await credited(booking.id)).toBe(300);
       const finished = await tab('finished');
       expect(finished.counts).toMatchObject({ review: 0, refunding: 0, finished: 1 });
       expect(finished.counts.reviewedThisMonth).toBe(1);
+
+      const hold = await prisma.customerHold.findFirstOrThrow({ where: { bookingId: booking.id } });
+      const deposit = (reason: string) => request(http()).post(`${API}/customer-holds/deposits`).set(admin.auth).send({ holdIds: [hold.id], reason });
+      await deposit('').expect(400);
+      await deposit('يريد استخدامه في رحلة قادمة').expect(201);
+      await deposit('مرة أخرى').expect(409);
+      expect(await walletOf(customer.user.id)).toBe(0);
+      await approveDeposit(booking.id);
+      expect(await walletOf(customer.user.id)).toBe(300);
+      expect(await heldOf(booking.id)).toBe(0);
+      expect(await credited(booking.id)).toBe(300);
 
       const after = await details(booking.id);
       expect(after.refunds).toHaveLength(1);
@@ -202,8 +236,8 @@ describe('Payments register, cancellation review and refunds', () => {
     });
 
     it('still lets a rank without approval only reject', async () => {
-      await prisma.rank.upsert({ where: { id: 'test-pay-reviewer' }, create: { id: 'test-pay-reviewer', name: 'test-pay-reviewer', role: 'STAFF', jobId: 'job-office', permissions: ['cancellations.review'] }, update: {} });
-      const reviewer = await loginStaff(app, (await createStaff(prisma, 'STAFF', nextPhone(), 'test-pay-reviewer')).phone);
+      // An app booking belongs to no branch: the staff of the trip's city who hold the permission «مدينته» review it.
+      const reviewer = await staffWith('test-pay-reviewer', ['cancellations.review@city']);
       const booking = await book(customer, await makeTrip());
       await requestCancel(customer, booking.id);
       await request(http()).get(`${API}/cancellations?tab=review`).set(reviewer.auth).expect(200);
@@ -296,7 +330,7 @@ describe('Payments register, cancellation review and refunds', () => {
       expect((await prisma.booking.findUniqueOrThrow({ where: { id: booking.id } })).status).toBe('PENDING_CANCELLATION_REVIEW');
     });
 
-    it('can move a stuck refund to the wallet, once', async () => {
+    it('can ask for a stuck refund to go to the wallet, once', async () => {
       const booking = await book(customer, await makeTrip());
       await approveOriginal(booking.id, 300);
       const row = await pendingRow(booking.id);
@@ -307,18 +341,20 @@ describe('Payments register, cancellation review and refunds', () => {
       await move().expect(409);
       await execute(row.id, { gatewayReference: 'GW-2' }).expect(409);
 
+      expect(await walletOf(customer.user.id)).toBe(0);
+      expect(await heldOf(booking.id)).toBe(300);
+      await approveDeposit(booking.id);
       expect(await walletOf(customer.user.id)).toBe(300);
       const stored = await prisma.booking.findUniqueOrThrow({ where: { id: booking.id } });
       expect(Number(stored.refundAmount)).toBe(300);
       expect(Number(stored.externalRefunded)).toBe(0);
       expect(await credited(booking.id)).toBe(300);
       expect((await details(booking.id)).refunds.map((refund: any) => refund.status)).toEqual(['FAILED', 'SUCCEEDED']);
-      expect((await customerNotification('REFUND_COMPLETED')).body).toContain('محفظتك');
+      expect((await customerNotification('WALLET_CREDITED')).body).toContain('300');
     });
 
     it('requires its own permission to execute', async () => {
-      await prisma.rank.upsert({ where: { id: 'test-pay-approver' }, create: { id: 'test-pay-approver', name: 'test-pay-approver', role: 'STAFF', jobId: 'job-office', permissions: ['cancellations.approve'] }, update: {} });
-      const approver = await loginStaff(app, (await createStaff(prisma, 'STAFF', nextPhone(), 'test-pay-approver')).phone);
+      const approver = await staffWith('test-pay-approver', ['cancellations.approve@city']);
       const booking = await book(customer, await makeTrip());
       await approveOriginal(booking.id, 300);
       const row = await pendingRow(booking.id);
@@ -349,11 +385,15 @@ describe('Payments register, cancellation review and refunds', () => {
           .expect(201);
         return booking;
       };
-      const drawer = async () => (await request(http()).get(`${API}/cash/branches/${branchId}/overview`).set(admin.auth).expect(200)).body.lines;
+      const overview = async () => (await request(http()).get(`${API}/cash/branches/${branchId}/overview`).set(admin.auth).expect(200)).body;
+      // Booking cash is in the cashier's own box, never in the branch's main one.
+      const drawer = async () => (await overview()).cashierBoxes[0].lines;
 
       beforeEach(async () => {
         branchId = (await prisma.branch.create({ data: { name: 'فرع الحدائق' } })).id;
         await request(http()).post(`${API}/cash/branches/${branchId}/sessions`).set(admin.auth).send({ openingBalance: 50 }).expect(201);
+        await prisma.user.update({ where: { id: admin.user.id }, data: { branchId } });
+        await openCashierBox(app, admin.auth, branchId, admin.user.id, 50);
       });
 
       it('pays out of the drawer only when executed, and needs no reference', async () => {
@@ -377,10 +417,7 @@ describe('Payments register, cancellation review and refunds', () => {
         const row = await pendingRow(booking.id);
 
         const otherBranch = await prisma.branch.create({ data: { name: 'فرع العليا' } });
-        await prisma.rank.upsert({ where: { id: 'test-pay-cashier' }, create: { id: 'test-pay-cashier', name: 'test-pay-cashier', role: 'STAFF', jobId: 'job-office', permissions: ['refunds.execute'] }, update: {} });
-        const cashierUser = await createStaff(prisma, 'STAFF', nextPhone(), 'test-pay-cashier');
-        await prisma.user.update({ where: { id: cashierUser.id }, data: { branchId: otherBranch.id } });
-        const cashier = await loginStaff(app, cashierUser.phone);
+        const cashier = await staffWith('test-pay-cashier', ['refunds.execute'], otherBranch.id);
         await request(http()).post(`${API}/cancellations/refunds/${row.id}/execute`).set(cashier.auth).send({}).expect(403);
       });
 
@@ -388,12 +425,15 @@ describe('Payments register, cancellation review and refunds', () => {
         const booking = await makeCashBooking(await makeTrip());
         await approveOriginal(booking.id, 100);
         const row = await pendingRow(booking.id);
-        const overview = (await request(http()).get(`${API}/cash/branches/${branchId}/overview`).set(admin.auth).expect(200)).body;
-        await request(http())
-          .post(`${API}/cash/sessions/${overview.session.id}/close`)
+        const { session, lines } = (await overview()).cashierBoxes[0];
+        const closing = await request(http())
+          .post(`${API}/cash/sessions/${session.id}/close`)
           .set(admin.auth)
-          .send({ expectedBalance: overview.lines.expected, countedCash: overview.lines.expected })
+          .send({ expectedBalance: lines.expected, countedCash: lines.expected })
           .expect(201);
+        // Neither while the count waits for the treasurer, nor after it.
+        await execute(row.id, {}).expect(409);
+        await request(http()).post(`${API}/cash/handovers/${closing.body.pendingHandover.id}/receive`).set(admin.auth).send({ receivedAmount: lines.expected }).expect(201);
         await execute(row.id, {}).expect(409);
         expect((await prisma.paymentTransaction.findUniqueOrThrow({ where: { id: row.id } })).status).toBe('PENDING');
       });

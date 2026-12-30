@@ -10,6 +10,7 @@ import { RealtimeService } from './services/realtime.service';
 import { RoomAllocationService } from './services/room-allocation.service';
 import { InvoiceLedgerService } from './services/invoice-ledger.service';
 import { PaymentLedgerService } from './services/payment-ledger.service';
+import { HoldLedgerService } from './services/hold-ledger.service';
 import { AppSettingsService } from './services/app-settings.service';
 import { IntegrationsService } from './services/integrations.service';
 import { RoutingService } from './services/routing.service';
@@ -24,7 +25,7 @@ import { BannerRewardsService } from './services/banner-rewards.service';
 import { SmsService } from './services/sms.service';
 import { MailService } from './services/mail.service';
 
-const SHARED_SERVICES = [PrismaService, RealtimeService, RedisService, WalletService, BookingCancellationService, BookingEventsService, LoyaltyService, NotificationsService, RoomAllocationService, InvoiceLedgerService, PaymentLedgerService, AppSettingsService, IntegrationsService, RoutingService, WhatsAppService, StationAlertsService, TicketAlertsService, TicketCompensationService, CustomerLookupService, PushService, WaitlistService, BannerRewardsService, SmsService, MailService];
+const SHARED_SERVICES = [PrismaService, RealtimeService, RedisService, WalletService, BookingCancellationService, BookingEventsService, LoyaltyService, NotificationsService, RoomAllocationService, InvoiceLedgerService, PaymentLedgerService, HoldLedgerService, AppSettingsService, IntegrationsService, RoutingService, WhatsAppService, StationAlertsService, TicketAlertsService, TicketCompensationService, CustomerLookupService, PushService, WaitlistService, BannerRewardsService, SmsService, MailService];
 
 @Global()
 @Module({

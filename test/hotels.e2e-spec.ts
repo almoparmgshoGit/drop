@@ -2,7 +2,7 @@ import { INestApplication } from '@nestjs/common';
 import { randomUUID } from 'crypto';
 import * as request from 'supertest';
 import { PrismaService } from '../src/common/services/prisma.service';
-import { API, createStaff, createTestApp, loginPassenger, loginStaff, resetDatabase, tripPayload } from './helpers';
+import { API, createStaff, createTestApp, loginBranchStaff, loginPassenger, loginStaff, resetDatabase, tripPayload } from './helpers';
 
 describe('Hotels and rooming (e2e)', () => {
   let app: INestApplication;
@@ -36,7 +36,7 @@ describe('Hotels and rooming (e2e)', () => {
     http = () => app.getHttpServer();
     await resetDatabase(prisma);
     admin = await loginStaff(app, (await createStaff(prisma, 'ADMIN')).phone);
-    staff = await loginStaff(app, (await createStaff(prisma, 'STAFF')).phone);
+    staff = await loginBranchStaff(app, prisma);
   });
 
   afterAll(async () => {
@@ -137,7 +137,9 @@ describe('Hotels and rooming (e2e)', () => {
       const assign = (passengerIds: string[]) =>
         request(http()).post(`${API}/hotels/bookings/${id}/rooms`).set(staff.auth).send({ passengerIds, roomNumber: '1', roomType: 'SHARED' });
       await assign([stranger.booking.passengers[0].id]).expect(400);
-      await assign(['does-not-exist']).expect(404);
+      // Staff held to their branch cannot tell a passenger that does not exist from one out of their reach; the admin can.
+      await assign(['does-not-exist']).expect(403);
+      await request(http()).post(`${API}/hotels/bookings/${id}/rooms`).set(admin.auth).send({ passengerIds: ['does-not-exist'], roomNumber: '1', roomType: 'SHARED' }).expect(404);
       await request(http()).post(`${API}/bookings/${cancelled.booking.id}/admin-cancel`).set(admin.auth).send({ note: 'قرار إداري' }).expect(201);
       await assign([cancelled.booking.passengers[0].id]).expect(409);
     });
@@ -231,7 +233,7 @@ describe('Hotels and rooming (e2e)', () => {
         { roomNumber: '1', roomType: 'SHARED', capacity: 4, passengerIds: ids.slice(0, 2) },
         { roomNumber: '2', roomType: 'SHARED', capacity: 2, passengerIds: [ids[2]] },
       ]).expect(201);
-      expect(saved.body).toEqual({ rooms: 2, passengers: 3 });
+      expect(saved.body).toEqual({ rooms: 2, passengers: 3, released: 0 });
       const rooms = await prisma.hotelRoom.findMany({ where: { hotelBookingId: id }, orderBy: { number: 'asc' }, include: { _count: { select: { occupants: true } } } });
       expect(rooms.map((r) => [r.number, r.capacity, r._count.occupants])).toEqual([['1', 4, 2], ['2', 2, 1]]);
     });
@@ -398,8 +400,8 @@ describe('Hotels and rooming (e2e)', () => {
   });
 
   describe('naming a traveler on a complaint', () => {
-    const record = (hotel: any, body: object) =>
-      request(http()).post(`${API}/hotels/${hotel.id}/complaints`).set(staff.auth).send({ source: 'HOTEL', subject: 'إزعاج ليلي', details: 'تفاصيل الشكوى', ...body });
+    const record = (hotel: any, body: object, session = staff) =>
+      request(http()).post(`${API}/hotels/${hotel.id}/complaints`).set(session.auth).send({ source: 'HOTEL', subject: 'إزعاج ليلي', details: 'تفاصيل الشكوى', ...body });
     const search = async (hotel: any, q = '') => (await request(http()).get(`${API}/hotels/${hotel.id}/complaint-travelers`).query({ q }).set(staff.auth).expect(200)).body;
 
     it('finds everyone on the hotel\'s trips, roomed or not, and nobody else', async () => {
@@ -444,7 +446,8 @@ describe('Hotels and rooming (e2e)', () => {
       const hotel = await createHotel();
       const stranger = await book(await hotelTrip(), ['30']);
       await record(hotel, { passengerId: stranger.booking.passengers[0].id }).expect(400);
-      await record(hotel, { passengerId: 'missing' }).expect(404);
+      await record(hotel, { passengerId: 'missing' }).expect(403);
+      await record(hotel, { passengerId: 'missing' }, admin).expect(404);
 
       const typed = (await record(hotel, { travelerName: 'ضيف غير مسجل', roomNumber: '12' }).expect(201)).body;
       expect(await prisma.hotelComplaint.findUniqueOrThrow({ where: { id: typed.id } })).toMatchObject({ travelerName: 'ضيف غير مسجل', roomNumber: '12', passengerId: null });
@@ -641,8 +644,7 @@ describe('Hotels and rooming (e2e)', () => {
     it('lets hotel managers upload photos, and keeps everyone else out', async () => {
       const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(32)]);
       // A rank that manages hotels and nothing else that uploads photos.
-      const rank = await prisma.rank.create({ data: { name: `فنادق فقط ${Date.now()}`, role: 'STAFF', jobId: 'job-office', permissions: ['hotels.view', 'hotels.manage'] } });
-      const manager = await loginStaff(app, (await createStaff(prisma, 'STAFF', undefined, rank.id)).phone);
+      const manager = await loginBranchStaff(app, prisma, { permissions: ['cashier:hotels.view', 'cashier:hotels.manage'] });
       const upload = await request(http()).post(`${API}/trips/images`).set(manager.auth).attach('images', PNG, 'hotel.png').expect(201);
       const hotel = await createHotel();
       expect(urlsOf((await patch(hotel, { images: [upload.body[0].url] }, manager).expect(200)).body)).toEqual([upload.body[0].url]);

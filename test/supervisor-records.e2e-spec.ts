@@ -1,7 +1,7 @@
 import { INestApplication } from '@nestjs/common';
 import * as request from 'supertest';
 import { PrismaService } from '../src/common/services/prisma.service';
-import { API, createStaff, createTestApp, loginStaff, resetDatabase, tripPayload } from './helpers';
+import { API, createStaff, createTestApp, loginBranchStaff, loginStaff, resetDatabase, tripPayload } from './helpers';
 
 describe('Supervisor records: assignment history and custody (e2e)', () => {
   let app: INestApplication;
@@ -58,9 +58,9 @@ describe('Supervisor records: assignment history and custody (e2e)', () => {
   });
 
   it('keeps the custody log from staff without cash access', async () => {
-    const viewer = await createStaff(prisma, 'STAFF');
-    await prisma.user.update({ where: { id: viewer.id }, data: { rankId: null, extraPermissions: ['employees.view'] } });
-    const session = await loginStaff(app, viewer.phone);
+    // Works in the supervisor's branch, so it is the missing cash permission that refuses them.
+    await prisma.user.update({ where: { id: supervisorId }, data: { branchId } });
+    const session = await loginBranchStaff(app, prisma, { panelPermissions: ['employees.view'], branchId });
     await http().get(`${API}/supervisors/${supervisorId}/history`).set(session.auth).expect(200);
     await http().get(`${API}/supervisors/${supervisorId}/custodies`).set(session.auth).expect(403);
   });

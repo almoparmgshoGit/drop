@@ -3,7 +3,7 @@ import * as request from 'supertest';
 import { PrismaService } from '../src/common/services/prisma.service';
 import { inTravelOrder } from '../src/common/utils/trip-route.util';
 import { TripsService } from '../src/modules/trips/trips.service';
-import { API, createStaff, createTestApp, loginPassenger, loginStaff, openBoarding, resetDatabase, tripPayload } from './helpers';
+import { API, createStaff, createTestApp, loginBranchStaff, loginPassenger, loginStaff, openBoarding, resetDatabase, tripPayload } from './helpers';
 
 describe('Late and stopped tickets, and the booking card in support chat', () => {
   let app: INestApplication;
@@ -37,7 +37,12 @@ describe('Late and stopped tickets, and the booking card in support chat', () =>
     return { trip, points, customer, booking, crew: await loginStaff(app, staff.phone) };
   };
 
-  const setAt = (crew: any, tripId: string, boardingPointId: string) => request(http()).post(`${API}/tickets/trips/${tripId}/status`).set(crew.auth).send({ status: 'AT_POINT', boardingPointId }).expect(201);
+  /** The crew reports a point; the first report of a trip comes after its supervisor pressed "start", which is what opens the statuses. */
+  const setAt = async (crew: any, tripId: string, boardingPointId: string) => {
+    const { liveStatus } = await prisma.trip.findUniqueOrThrow({ where: { id: tripId }, select: { liveStatus: true } });
+    if (liveStatus === 'NOT_STARTED') await request(http()).post(`${API}/tickets/trips/${tripId}/start`).set(crew.auth).expect(201);
+    await request(http()).post(`${API}/tickets/trips/${tripId}/status`).set(crew.auth).send({ status: 'AT_POINT', boardingPointId }).expect(201);
+  };
   const setOnRoad = (crew: any, tripId: string) => request(http()).post(`${API}/tickets/trips/${tripId}/status`).set(crew.auth).send({ status: 'ON_ROAD' }).expect(201);
   const boardingOf = async (customer: any, bookingId: string) => (await request(http()).get(`${API}/bookings/${bookingId}`).set(customer.auth).expect(200)).body.boarding;
   const scan = (crew: any, tripId: string, booking: any, index = 0, extra: object = {}) =>
@@ -50,7 +55,6 @@ describe('Late and stopped tickets, and the booking card in support chat', () =>
 
   afterAll(async () => {
     await resetDatabase(prisma);
-    await prisma.rank.deleteMany({ where: { id: { startsWith: 'test-comp-' } } });
     await app.close();
   });
 
@@ -262,17 +266,14 @@ describe('Late and stopped tickets, and the booking card in support chat', () =>
       await stop(ctx);
       await setSetting('ticketCompensationPercent', '10');
       const paid = await paidOf(ctx.booking.id);
-      const rank = (permissions: string[]) => prisma.rank.create({ data: { id: `test-comp-${permissions.length}`, name: `تعويض ${permissions.length}`, role: 'STAFF', jobId: 'job-office', permissions } as any });
-      await prisma.rank.deleteMany({ where: { id: { startsWith: 'test-comp-' } } });
-      const staffWith = async (permissions: string[]) => {
-        const created = await rank(permissions);
-        return loginStaff(app, (await createStaff(prisma, 'STAFF', undefined, created.id)).phone);
-      };
-      const none = await staffWith(['bookings.view', 'bookings.all_branches']);
+      // An app booking has no branch, so it is reached at city level.
+      const staffWith = (panelPermissions: string[]) => loginBranchStaff(app, prisma, { panelPermissions });
+      const none = await staffWith(['bookings.view@city']);
+      await request(http()).get(`${API}/bookings/admin/${ctx.booking.id}`).set(none.auth).expect(200);
       await request(http()).post(url(ctx.booking.id)).set(none.auth).send({ note: 'بدون صلاحية' }).expect(403);
 
-      const limited = await staffWith(['bookings.view', 'bookings.all_branches', 'bookings.compensate']);
-      await request(http()).post(url(ctx.booking.id)).set(limited.auth).send({ amount: paid, note: 'فوق النسبة' }).expect(403);
+      const limited = await staffWith(['bookings.view@city', 'bookings.compensate@city']);
+      await request(http()).post(url(ctx.booking.id)).set(limited.auth).send({ amount: paid, note: 'فوق النسبة' }).expect(403).expect((res) => expect(res.body.message).toContain('نسبة التعويض'));
       await request(http()).post(url(ctx.booking.id)).set(limited.auth).send({ note: 'ضمن النسبة' }).expect(201);
     });
 
@@ -290,9 +291,9 @@ describe('Late and stopped tickets, and the booking card in support chat', () =>
     describe('automatic', () => {
       const finish = async (ctx: any, boardOne = true) => {
         if (boardOne) {
-          await setAt(ctx.crew, ctx.trip.id, ctx.points[0].id);
           const other = await loginPassenger(app);
           const rider = (await request(http()).post(`${API}/bookings`).set(other.auth).send({ paymentMethod: 'mada', category: 'SINGLES', legs: [{ tripId: ctx.trip.id, seats: ['34'], boardingPointId: ctx.points[0].id }], passengers: [{ fullName: 'راكب ثالث' }] }).expect(201)).body.bookings[0];
+          await setAt(ctx.crew, ctx.trip.id, ctx.points[0].id);
           await scan(ctx.crew, ctx.trip.id, rider);
         }
         // Arrived, because a trip the crew still reports at a point or on the road stays open past its arrival time.

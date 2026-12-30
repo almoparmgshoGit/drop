@@ -63,7 +63,8 @@ export class StaffAchievementsService {
     const end = to ? riyadhDayRange(to)?.end : undefined;
     if ((from && !start) || (to && !end)) throw new BadRequestException('صيغة التاريخ غير صحيحة');
     if (start && end && start >= end) throw new BadRequestException('بداية الفترة بعد نهايتها');
-    return { start: start ?? new Date(0), end: end ?? new Date(8.64e15) };
+    // The last day Prisma can send as a query value; JavaScript's own last date is refused and answers 500.
+    return { start: start ?? new Date(0), end: end ?? new Date('9999-12-31T00:00:00Z') };
   }
 
   async figures(range: AchievementRange, userIds?: string[]): Promise<Map<string, AchievementFigures>> {

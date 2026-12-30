@@ -32,6 +32,7 @@ const BOARD_TRIP_SELECT = {
   arrivalTime: true,
   tripStatus: true,
   liveStatus: true,
+  stage: true,
   reverseOfTripId: true,
   reverseTrip: { select: { id: true } },
   busId: true,

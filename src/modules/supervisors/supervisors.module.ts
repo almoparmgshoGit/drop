@@ -167,7 +167,7 @@ class SupervisorsService {
     if (!person) throw new NotFoundException('المشرف غير موجود');
     await this.assertVisible(supervisorId, viewer);
     const now = new Date();
-    const trip = { select: { id: true, tripCode: true, origin: true, destination: true, departureTime: true, tripStatus: true } } as const;
+    const trip = { select: { id: true, tripCode: true, origin: true, destination: true, departureTime: true, tripStatus: true, stage: true } } as const;
     // Only what happened on the viewer's cities' trips (2026-12-13).
     const inCity = tripWhere(viewer);
     const onCityTrip = seesEveryCity(viewer) || !viewer ? {} : { trip: inCity };

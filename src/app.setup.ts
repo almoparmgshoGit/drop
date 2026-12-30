@@ -3,6 +3,7 @@ import { ConfigService } from '@nestjs/config';
 import { NestExpressApplication } from '@nestjs/platform-express';
 import helmet from 'helmet';
 import { join } from 'path';
+import { requestContextMiddleware } from './common/request-context';
 import { cashierInstaller } from './common/utils/cashier-installer.util';
 
 /**
@@ -35,6 +36,9 @@ export function configureApp(app: INestApplication) {
     methods: 'GET,HEAD,PUT,PATCH,POST,DELETE,OPTIONS',
     credentials: true,
   });
+
+  // The status log names who changed a trip and from which screen; the code that writes it is far below the controllers.
+  app.use(requestContextMiddleware);
 
   app.setGlobalPrefix('api/v1');
 

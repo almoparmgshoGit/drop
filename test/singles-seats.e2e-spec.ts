@@ -47,7 +47,7 @@ describe('Singles seats set on the bus (e2e)', () => {
     await request(http()).put(`${API}/buses/${bus.id}`).set(admin.auth).send({ singlesFromSeat: 45 }).expect(400);
   });
 
-  it('holds singles inside both ends of the range, and families everywhere outside it', async () => {
+  it('holds singles inside both ends of the range, and lets families sit anywhere', async () => {
     const bus = await createBus(25, 44);
     const trip = await createTrip({ busId: bus.id });
     const user = await loginPassenger(app);
@@ -57,10 +57,21 @@ describe('Singles seats set on the bus (e2e)', () => {
     await bookReq(user, trip.id, '44').expect(201);
     await bookReq(user, trip.id, ['1', '2'], 'FAMILY').expect(201);
     await bookReq(user, trip.id, ['48', '49'], 'FAMILY').expect(201);
-    await bookReq(user, trip.id, ['30', '31'], 'FAMILY').expect(400);
+    await bookReq(user, trip.id, ['30', '31'], 'FAMILY').expect(201);
     expect(await seatMap(user, trip.id)).toMatchObject({ singlesFromSeat: 25, singlesToSeat: 44 });
 
     await request(http()).post(`${API}/bookings/holds`).set(user.auth).send({ tripId: trip.id, seats: ['46'], category: 'SINGLES' }).expect(400);
+  });
+
+  it('opens the family seats to singles once their section is full and the bus is booked to the percent', async () => {
+    const trip = await createTrip({ busId: (await createBus(48, 49)).id, singlesOverflowPercent: 8 });
+    const user = await loginPassenger(app);
+    await bookReq(user, trip.id, '3').expect(400);
+    await bookReq(user, trip.id, ['48', '49']).expect(201);
+    // The section is full, but 2 of 49 seats are 4%.
+    expect((await bookReq(user, trip.id, '3').expect(400)).body.message).toContain('8%');
+    await bookReq(user, trip.id, ['10', '11'], 'FAMILY').expect(201);
+    await bookReq(user, trip.id, '3').expect(201);
   });
 
   it('follows the settings until a bus is assigned, then the bus', async () => {
@@ -76,22 +87,25 @@ describe('Singles seats set on the bus (e2e)', () => {
     await bookReq(user, trip.id, '49').expect(400);
   });
 
-  it('refuses a bus that leaves a singles passenger outside its range, until they are moved', async () => {
+  it('lets a bus through over a singles passenger outside its range, who keeps the seat, but not a later range edit until they are moved', async () => {
     const trip = await createTrip();
     const user = await loginPassenger(app);
     const booking = (await bookReq(user, trip.id, '48').expect(201)).body.bookings[0];
 
     const bus = await createBus(25, 44);
-    const refused = await assign(trip.id, bus.id).expect(409);
+    await assign(trip.id, bus.id).expect(200);
+    expect((await prisma.trip.findUniqueOrThrow({ where: { id: trip.id } })).busId).toBe(bus.id);
+    expect((await prisma.bookingPassenger.findFirstOrThrow({ where: { bookingId: booking.id } })).seatNumber).toBe('48');
+    const editRange = () => request(http()).put(`${API}/buses/${bus.id}`).set(admin.auth).send({ singlesFromSeat: 25, singlesToSeat: 43 });
+    const refused = await editRange().expect(409);
     expect(refused.body.message).toContain('48');
     expect(refused.body.message).toContain(trip.tripCode);
-    expect((await prisma.trip.findUniqueOrThrow({ where: { id: trip.id } })).busId).toBeNull();
 
     const passenger = booking.passengers[0];
     await request(http()).post(`${API}/bookings/admin/${booking.id}/passengers/${passenger.id}/seat`).set(admin.auth)
       .send({ seatNumber: '30', reason: 'نقل لنطاق الباص', expectedUpdatedAt: (await prisma.booking.findUniqueOrThrow({ where: { id: booking.id } })).updatedAt })
       .expect((res) => expect(res.status).toBeLessThan(300));
-    await assign(trip.id, bus.id).expect(200);
+    await editRange().expect(200);
   });
 
   it('lets a bus through when its families stay outside its singles range', async () => {
@@ -104,8 +118,11 @@ describe('Singles seats set on the bus (e2e)', () => {
     const bus = await createBus(25, 44);
     const trip = await createTrip({ busId: bus.id });
     await bookReq(await loginPassenger(app), trip.id, '40').expect(201);
-    await request(http()).put(`${API}/buses/${bus.id}`).set(admin.auth).send({ singlesToSeat: 35 }).expect(409);
-    await request(http()).put(`${API}/buses/${bus.id}`).set(admin.auth).send({ singlesToSeat: 42 }).expect(200);
+    const edit = (body: object) => request(http()).put(`${API}/buses/${bus.id}`).set(admin.auth).send(body);
+    // The range is sent whole: both ends, or both empty to follow the vehicle type.
+    await edit({ singlesToSeat: 42 }).expect(400);
+    expect((await edit({ singlesFromSeat: 25, singlesToSeat: 35 }).expect(409)).body.message).toContain('40');
+    await edit({ singlesFromSeat: 25, singlesToSeat: 42 }).expect(200);
   });
 
   it('checks the settings range too, against trips with no bus yet', async () => {
@@ -124,7 +141,7 @@ describe('Singles seats set on the bus (e2e)', () => {
     await settings({ defaultSinglesFromSeat: 26 }).expect((res) => expect(res.status).toBeLessThan(300));
   });
 
-  it('checks the reverse as well when the outbound takes a new bus', async () => {
+  it('gives the reverse the new bus of the outbound as well, its singles keeping their seats', async () => {
     const departure = Date.now() + 90 * 86_400_000;
     const trip = await createTrip({
       departureTime: new Date(departure).toISOString(),
@@ -138,18 +155,22 @@ describe('Singles seats set on the bus (e2e)', () => {
     await bookReq(await loginPassenger(app), trip.id, '30').expect(201);
     // Publishing the trip opened its way back.
     const reverse = await prisma.trip.findFirstOrThrow({ where: { reverseOfTripId: trip.id } });
-    await bookReq(await loginPassenger(app), reverse.id, '48').expect(201);
+    const seated = (await bookReq(await loginPassenger(app), reverse.id, '48').expect(201)).body.bookings[0];
 
-    await assign(trip.id, (await createBus(25, 44)).id).expect(409);
-    expect((await prisma.trip.findUniqueOrThrow({ where: { id: trip.id } })).busId).toBeNull();
+    const bus = await createBus(25, 44);
+    await assign(trip.id, bus.id).expect(200);
+    const both = await prisma.trip.findMany({ where: { id: { in: [trip.id, reverse.id] } } });
+    expect(both.map((row) => row.busId)).toEqual([bus.id, bus.id]);
+    expect((await prisma.bookingPassenger.findFirstOrThrow({ where: { bookingId: seated.id } })).seatNumber).toBe('48');
+    await bookReq(await loginPassenger(app), reverse.id, '49').expect(400);
   });
 
-  it('keeps families out of the singles seats, on holds and bookings', async () => {
+  it('lets families take the singles seats too, on holds and bookings', async () => {
     const trip = await createTrip({ busId: (await createBus(26, 49)).id });
     const user = await loginPassenger(app);
-    await bookReq(user, trip.id, ['30', '31'], 'FAMILY').expect(400);
+    await bookReq(user, trip.id, ['30', '31'], 'FAMILY').expect(201);
     // Left out, the category is FAMILY.
-    await hold(user, trip.id, ['27', '28']).expect(400);
+    await hold(user, trip.id, ['27', '28']).expect(201);
     await hold(user, trip.id, ['3', '4']).expect(201);
     await bookReq(user, trip.id, ['3', '4'], 'FAMILY').expect(201);
   });
@@ -163,8 +184,8 @@ describe('Singles seats set on the bus (e2e)', () => {
       await bookReq(user, trip.id, '5', 'FAMILY', 'FEMALE').expect(201);
       expect((await bookReq(user, trip.id, '7', 'FAMILY', 'MALE').expect(400)).body.message).toContain('حجز أفراد');
       expect((await bookReq(user, trip.id, ['30', '31'], 'SINGLES', 'FEMALE').expect(400)).body.message).toContain('حجز عائلات');
-      // Never a family seat inside the singles range, even for her.
-      await bookReq(user, trip.id, '32', 'FAMILY', 'FEMALE').expect(400);
+      // A booking with a woman sits anywhere, inside the singles range too.
+      await bookReq(user, trip.id, '32', 'FAMILY', 'FEMALE').expect(201);
       await bookReq(user, trip.id, '35', 'SINGLES', 'MALE').expect(201);
     }
   });
@@ -183,13 +204,11 @@ describe('Singles seats set on the bus (e2e)', () => {
     expect(booking.passengers.map((p: any) => p.seatNumber).sort()).toEqual(['10', '11']);
   });
 
-  it('refuses editing a bus range over a seated family on its open trips', async () => {
+  it('lets a bus range grow over a seated family on its open trips, since families sit anywhere', async () => {
     const bus = await createBus(26, 49);
     const trip = await createTrip({ busId: bus.id });
     await bookReq(await loginPassenger(app), trip.id, ['20', '21'], 'FAMILY').expect(201);
-    const refused = await request(http()).put(`${API}/buses/${bus.id}`).set(admin.auth).send({ singlesFromSeat: 21 }).expect(409);
-    expect(refused.body.message).toContain('21');
-    expect(refused.body.message).toContain(trip.tripCode);
-    await request(http()).put(`${API}/buses/${bus.id}`).set(admin.auth).send({ singlesFromSeat: 22 }).expect(200);
+    await request(http()).put(`${API}/buses/${bus.id}`).set(admin.auth).send({ singlesFromSeat: 20, singlesToSeat: 49 }).expect(200);
+    expect(await seatMap(await loginPassenger(app), trip.id)).toMatchObject({ singlesFromSeat: 20, singlesToSeat: 49 });
   });
 });

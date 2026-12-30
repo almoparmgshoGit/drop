@@ -1,7 +1,7 @@
 import { INestApplication } from '@nestjs/common';
 import * as request from 'supertest';
 import { PrismaService } from '../src/common/services/prisma.service';
-import { API, createStaff, createTestApp, loginStaff, nextPhone, officialDetails, resetDatabase } from './helpers';
+import { API, createStaff, createTestApp, givePanelRole, loginStaff, nextPhone, officialDetails, resetDatabase } from './helpers';
 
 const riyadhToday = () => new Date(Date.now() + 3 * 3_600_000).toISOString().slice(0, 10);
 const shiftDays = (day: string, days: number) => new Date(new Date(`${day}T00:00:00Z`).getTime() + days * 86_400_000).toISOString().slice(0, 10);
@@ -98,7 +98,10 @@ describe('Human resources (e2e)', () => {
 
     it('hides salaries from staff without hr.salaries', async () => {
       const viewer = await createStaff(prisma, 'STAFF');
-      await prisma.user.update({ where: { id: viewer.id }, data: { extraPermissions: ['hr.view', 'hr.all_branches'] } });
+      // Employment files are the panel's, and a panel role reaches the staff of the holder's own branch.
+      const { id: branchId } = await prisma.branch.create({ data: { name: 'فرع الموارد' } });
+      await prisma.user.updateMany({ where: { id: { in: [viewer.id, workerId] } }, data: { branchId } });
+      await givePanelRole(prisma, viewer.id, ['hr.view']);
       const session = await loginStaff(app, viewer.phone);
       const res = await http().get(`${API}/hr/employees/${workerId}`).set(session.auth).expect(200);
       expect(res.body.salaries).toBeNull();
@@ -196,7 +199,10 @@ describe('Human resources (e2e)', () => {
     it('asks for a new calculation after a change, then freezes on approval', async () => {
       await http().post(`${API}/hr/adjustments`).set(admin.auth).send({ userId: workerId, category: 'OTHER_DEDUCTION', amount: 50, reason: 'غرامة مرور' }).expect(201);
       await http().post(`${API}/hr/payroll/${runId}/approve`).set(admin.auth).expect(409);
-      await http().post(`${API}/hr/payroll/${runId}/calculate`).set(admin.auth).expect(201);
+      // A new calculation writes the lines again.
+      const recalculated = await http().post(`${API}/hr/payroll/${runId}/calculate`).set(admin.auth).expect(201);
+      expect(recalculated.body.lines.filter((row) => row.userId === workerId)).toHaveLength(1);
+      lineId = recalculated.body.lines.find((row) => row.userId === workerId).id;
       const approved = await http().post(`${API}/hr/payroll/${runId}/approve`).set(admin.auth).expect(201);
       expect(approved.body.status).toBe('APPROVED');
 
@@ -207,6 +213,7 @@ describe('Human resources (e2e)', () => {
       await http().post(`${API}/hr/adjustments`).set(admin.auth).send({ userId: workerId, category: 'BONUS', amount: 10, month, reason: 'متأخرة' }).expect(409);
       await http().post(`${API}/hr/payroll/${runId}/calculate`).set(admin.auth).expect(409);
       await expect(prisma.payrollLine.update({ where: { id: lineId }, data: { net: 1 } })).rejects.toThrow();
+      expect(Number((await prisma.payrollLine.findUniqueOrThrow({ where: { id: lineId } })).net)).not.toBe(1);
     });
 
     it('pays by transfer and shows the employee the payslip', async () => {

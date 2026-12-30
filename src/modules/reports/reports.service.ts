@@ -132,6 +132,7 @@ const BOOKING_SELECT = {
   totalPrice: true,
   refundAmount: true,
   externalRefunded: true,
+  heldForCustomer: true,
   branch: { select: { name: true } },
   // A booking on a multi-city route counts under its own stretch of it (مدينة الصعود ← مدينة النزول).
   boardingCity: true,
@@ -166,6 +167,7 @@ const CANCELLED_MONEY_SELECT = {
   totalPrice: true,
   refundAmount: true,
   externalRefunded: true,
+  heldForCustomer: true,
   payment: { select: { amount: true, walletAmount: true, status: true } },
   collections: { select: { amount: true } },
   cashMovements: { where: { type: 'BOOKING_REFUND' as const }, select: { amount: true } },
@@ -1125,7 +1127,7 @@ export class ReportsService {
         where,
         orderBy: { departureTime: 'asc' },
         take: MAX_RECORDS,
-        select: { id: true, tripCode: true, origin: true, destination: true, departureTime: true, tripStatus: true, totalSeats: true, availableSeats: true },
+        select: { id: true, tripCode: true, origin: true, destination: true, departureTime: true, tripStatus: true, stage: true, totalSeats: true, availableSeats: true },
       }),
     ]);
     return {
@@ -1133,7 +1135,7 @@ export class ReportsService {
       total,
       rows: rows.map((trip) => {
         const taken = Math.max(0, trip.totalSeats - trip.availableSeats);
-        return { id: trip.id, tripCode: trip.tripCode, route: routeLabel(trip.origin, trip.destination), departureTime: trip.departureTime, status: trip.tripStatus, taken, offered: trip.totalSeats, occupancy: percent(taken, trip.totalSeats) };
+        return { id: trip.id, tripCode: trip.tripCode, route: routeLabel(trip.origin, trip.destination), departureTime: trip.departureTime, status: trip.tripStatus, stage: trip.stage, taken, offered: trip.totalSeats, occupancy: percent(taken, trip.totalSeats) };
       }),
     };
   }

@@ -1,4 +1,5 @@
 import { BadRequestException, ForbiddenException, Injectable } from '@nestjs/common';
+import { hiddenJourneyIds } from '../../common/utils/trip-account-lock.util';
 import { GeneralExpenseCategory, Prisma } from '@prisma/client';
 import { InvoiceLedgerService } from '../../common/services/invoice-ledger.service';
 import { PrismaService } from '../../common/services/prisma.service';
@@ -19,8 +20,8 @@ const monthsFrom = (first: string, last: string) => {
 };
 
 /** Which OPEX line an office expense belongs to, as the client's design groups them. */
-type OpexLine = 'rent' | 'salaries' | 'marketing' | 'services' | 'general';
-const opexLineOf = (category: GeneralExpenseCategory): OpexLine =>
+export type OpexLine = 'rent' | 'salaries' | 'marketing' | 'services' | 'general';
+export const opexLineOf = (category: GeneralExpenseCategory): OpexLine =>
   category === 'OFFICE_RENT'
     ? 'rent'
     : category === 'MARKETING' || category === 'MARKETER_COMMISSION'
@@ -99,11 +100,13 @@ export class FinancialIndicatorsService {
     const previous = { from: shiftDay(from, -length), to: shiftDay(from, -1) };
     const months = monthsFrom(from.slice(0, 7), to.slice(0, 7));
 
+    // Trips locked by a number to whoever reads this are left out of every figure.
+    const hidden = await hiddenJourneyIds(this.prisma, actor);
     const inBranches = scope ? { branchId: { in: scope.branchIds } } : {};
     const [vatRate, allNow, allBefore, generals, custodies, allFixed, runs, settlements, branchNames] = await Promise.all([
       this.ledger.vatRate(this.prisma),
-      this.accounts.list({ view: 'month', date: from, from, to }),
-      this.accounts.list({ view: 'month', date: previous.from, from: previous.from, to: previous.to }),
+      this.accounts.list({ view: 'month', date: from, from, to }, undefined, hidden),
+      this.accounts.list({ view: 'month', date: previous.from, from: previous.from, to: previous.to }, undefined, hidden),
       // One named on a trip is inside that journey's costs (COGS), like a trip custody. Only approved ones are spent.
       this.prisma.generalExpense.findMany({
         where: { voidedAt: null, status: 'APPROVED', tripId: null, spentOn: days, ...(scope && { OR: [{ branchId: { in: scope.branchIds } }, { branchId: null, cityId: { in: scope.cityIds } }] }) },
@@ -201,6 +204,7 @@ export class FinancialIndicatorsService {
       previous,
       vatRate,
       cityIds: scope?.cityIds ?? null,
+      lockedTrips: allNow.hiddenTrips.length,
       // The fixed expenses are charged a whole month at a time, so a period inside a month carries the month's full share.
       partialMonth: from.slice(8) !== '01' || shiftDay(to, 1).slice(8) !== '01' || to > today,
       journeys: { ended: ended.length, running: now.items.length - ended.length },
@@ -213,7 +217,7 @@ export class FinancialIndicatorsService {
         previousRevenue: sar(previousRevenue),
         /** Of the figures above: the bus charters (حجز باصات) earned in the period. */
         charters: { count: charterMoney.count, sales: sar(charterMoney.sales), revenue: sar(charterMoney.revenue), cost: sar(charterMoney.cost), roomsCost: sar(charterMoney.rooms), profit: sar(charterMoney.revenue - charterMoney.cost) },
-        years: await this.yearlyRevenue(to, vatRate, scope?.cityIds),
+        years: await this.yearlyRevenue(to, vatRate, scope?.cityIds, [...hidden]),
       },
       operations: { seatsOffered, seatsSold: income.seatsSold, collected: sar(income.collected), remaining: sar(income.remaining) },
       // Every journey of the period, the ones still to run too: break-even matters most before a trip leaves.
@@ -245,12 +249,13 @@ export class FinancialIndicatorsService {
     return new Map(rows.map((row) => [row.id, row.ownerCityId]));
   }
 
-  private async yearlyRevenue(to: string, vatRate: number, cityIds?: string[]) {
+  private async yearlyRevenue(to: string, vatRate: number, cityIds?: string[], hidden: string[] = []) {
     const rows = await this.prisma.$queryRaw<{ year: number; total: Prisma.Decimal | null }[]>`
       SELECT EXTRACT(YEAR FROM (t."departureTime" AT TIME ZONE 'UTC' AT TIME ZONE 'Asia/Riyadh'))::int AS "year", SUM(b."totalPrice") AS "total"
       FROM "Booking" b JOIN "Trip" t ON t."id" = b."tripId"
       WHERE b."status" <> 'CANCELLED' AND t."tripStatus" <> 'CANCELLED' AND t."departureTime" <= NOW()
         AND (${!cityIds} OR t."ownerCityId" = ANY(${cityIds ?? []}::text[]))
+        AND NOT (COALESCE(t."reverseOfTripId", t."id") = ANY(${hidden}::text[]))
         AND t."departureTime" < ${new Date(`${Number(to.slice(0, 4)) + 1}-01-01T00:00:00+03:00`)}
       GROUP BY 1 ORDER BY 1`;
     return rows.map((row) => ({ year: Number(row.year), revenue: sar(Math.round((halalas(row.total ?? 0) * 100) / (100 + vatRate))) }));

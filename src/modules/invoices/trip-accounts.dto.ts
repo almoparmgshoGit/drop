@@ -109,7 +109,7 @@ export class CreateEntryDto {
   @IsBoolean()
   hotelExtra?: boolean;
 
-  /** How an office expense is paid. Cash paid now leaves the recorder's own cash box. */
+  /** How a paid expense was paid, whoever it was paid to: asked for unless it is left for the month's end. Cash leaves the recorder's own box. */
   @IsOptional()
   @IsIn(MONEY_COLLECTION_METHODS, { message: 'طريقة الدفع غير صحيحة' })
   method?: MoneyCollectionMethod;
@@ -118,6 +118,26 @@ export class CreateEntryDto {
   @IsString()
   @Length(8, 80)
   idempotencyKey: string;
+}
+
+/** Paying a line left for the month's end, and saying how an old paid line was paid. */
+export class EntryMethodDto {
+  @IsIn(MONEY_COLLECTION_METHODS, { message: 'اختر طريقة الدفع: نقدي أو شبكة أو تحويل' })
+  method: MoneyCollectionMethod;
+}
+
+/** «قفل الرحلة»: who else may enter, each by their own number. */
+export class TripAccountLockDto {
+  @IsArray()
+  @ArrayMaxSize(200)
+  @IsString({ each: true })
+  @MaxLength(64, { each: true })
+  userIds: string[];
+}
+
+export class TripAccountPinDto {
+  @Matches(/^\d{4}$/, { message: 'الرقم السري أربعة أرقام' })
+  pin: string;
 }
 
 export class VoidEntryDto {

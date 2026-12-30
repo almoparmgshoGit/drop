@@ -2,7 +2,7 @@ import { INestApplication } from '@nestjs/common';
 import * as request from 'supertest';
 import { PrismaService } from '../src/common/services/prisma.service';
 import { riyadhDate, riyadhMonth } from '../src/common/utils/time.util';
-import { API, createStaff, createTestApp, loginPassenger, loginStaff, nextPhone, resetDatabase, tripPayload } from './helpers';
+import { API, cashierKeys, createStaff, createTestApp, loginPassenger, loginStaff, nextPhone, resetDatabase, tripPayload } from './helpers';
 
 let keyCounter = 0;
 const key = () => `custody-expense-${++keyCounter}`;
@@ -68,13 +68,18 @@ describe('Custody expenses from the app', () => {
 
   describe('access', () => {
     it('gives the supervisor and driver ranks the permission through the migration, and nobody else', async () => {
-      for (const id of ['rank-supervisor', 'rank-driver']) expect((await prisma.rank.findUniqueOrThrow({ where: { id } })).permissions).toContain('crew.custody');
-      expect((await prisma.rank.findUniqueOrThrow({ where: { id: 'rank-accountant' } })).permissions).not.toContain('crew.custody');
+      // The crew's permissions are kept on the supervisor's and the driver's jobs, for the team app.
+      const heldBy = async (id: string) => {
+        const rank = await prisma.rank.findUniqueOrThrow({ where: { id }, include: { job: true } });
+        return [...rank.permissions, ...rank.job.permissions];
+      };
+      for (const id of ['rank-supervisor', 'rank-driver']) expect(await heldBy(id)).toContain('team:crew.custody');
+      expect((await heldBy('rank-accountant')).filter((key) => key.includes('crew.custody'))).toEqual([]);
     });
 
     it('refuses anonymous callers, customers and staff without the permission on every route', async () => {
       const customer = await loginPassenger(app);
-      await prisma.rank.create({ data: { id: 'test-ce-none', name: 'test-ce-none', role: 'STAFF', jobId: 'job-office', permissions: ['crew.trips'] } }).catch(() => null);
+      await prisma.rank.create({ data: { id: 'test-ce-none', name: 'test-ce-none', role: 'STAFF', jobId: 'job-office', permissions: ['team:crew.trips'] } }).catch(() => null);
       const plain = await loginStaff(app, (await createStaff(prisma, 'STAFF', nextPhone(), 'test-ce-none')).phone);
       const routes: [string, string][] = [['get', '/crew/custodies'], ['get', '/crew/custodies/x'], ['post', '/crew/custodies/x/expenses'], ['post', '/crew/custodies/expenses/x/void'], ['get', '/crew/custodies/attachments/x']];
       for (const [method, url] of routes) {
@@ -102,8 +107,11 @@ describe('Custody expenses from the app', () => {
       const id = await issue();
       const expense = (await spend(id).expect(201)).body;
       await post(`/cash/custody-expenses/${expense.id}/void`, { reason: 'لا صلاحية' }, supervisor.auth).expect(403);
-      await prisma.rank.upsert({ where: { id: 'test-ce-settler' }, create: { id: 'test-ce-settler', name: 'test-ce-settler', role: 'STAFF', jobId: 'job-office', permissions: ['custody.settle'] }, update: {} });
-      const stranger = await loginStaff(app, (await createStaff(prisma, 'STAFF', nextPhone(), 'test-ce-settler')).phone);
+      await prisma.rank.upsert({ where: { id: 'test-ce-settler' }, create: { id: 'test-ce-settler', name: 'test-ce-settler', role: 'STAFF', jobId: 'job-office', permissions: cashierKeys(['custody.settle']) }, update: {} });
+      const strangerUser = await createStaff(prisma, 'STAFF', nextPhone(), 'test-ce-settler');
+      const otherBranch = await prisma.branch.create({ data: { name: 'فرع العليا' } });
+      await prisma.user.update({ where: { id: strangerUser.id }, data: { branchId: otherBranch.id } });
+      const stranger = await loginStaff(app, strangerUser.phone);
       await post(`/cash/custody-expenses/${expense.id}/void`, { reason: 'فرع آخر' }, stranger.auth).expect(403);
     });
   });
@@ -289,16 +297,16 @@ describe('Custody expenses from the app', () => {
     const account = async () => (await request(http()).get(`${API}/trip-accounts/${tripId}`).set(admin.auth).expect(200)).body;
     const tax = async () => (await request(http()).get(`${API}/invoices/tax-report?month=${riyadhMonth(new Date())}`).set(admin.auth).expect(200)).body.totals;
 
-    it('stays out of the trip account and the tax report until settled', async () => {
+    it('counts in the trip account once, from the day it is entered, and in the tax report only when settled', async () => {
       const id = await issue(500);
       await spend(id, { amount: 115, hasTaxInvoice: true }).expect(201);
-      expect((await account()).figures.expenses).toBe(0);
+      expect((await account()).figures).toMatchObject({ other: 115, expenses: 115 });
       expect((await account()).pendingCustody).toBe(115);
       expect((await tax()).inputVat).toBe(0);
 
       await settle(id, 115).expect(201);
       const after = await account();
-      expect(after.figures.other).toBe(115);
+      expect(after.figures).toMatchObject({ other: 115, expenses: 115 });
       expect(after.pendingCustody).toBe(0);
       expect((await tax()).inputVat).toBe(15);
     });

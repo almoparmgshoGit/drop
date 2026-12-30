@@ -15,6 +15,7 @@ import { lockTripsWithLinked, releaseLinkedSeats, returningBookingIds, ridesBack
 import { MergeGroup, planMergeSeating } from '../../common/utils/merge-seating.util';
 import { SeatOccupant, seatOccupants, singlesRangeFromFamilyRows, soloWomanConflict } from '../../common/utils/seat-neighbours.util';
 import { riyadhDate } from '../../common/utils/time.util';
+import { recordTripStage } from '../../common/utils/trip-stage.util';
 import { signTicketToken } from '../../common/utils/ticket-token.util';
 import { randomCode } from '../bookings/bookings.service';
 
@@ -531,6 +532,7 @@ export class TripMergeService {
         snapshots.get(child.id)!.rent = { busRentalPrice: plan.returnSource!.busRentalPrice?.toString() ?? null };
         await tx.trip.update({ where: { id: plan.returnSource!.id }, data: { tripStatus: 'CANCELLED', mergedIntoId: plan.returnTarget!.id, busRentalPrice: null } });
       }
+      await recordTripStage(tx, [plan.source.id, ...(child ? [plan.returnSource!.id] : [])], { note: 'دمج الرحلة في رحلة أخرى' });
 
       // 4. Who hears of it: the moved customers with their new trip, seats and ticket; the crews of both buses.
       const notify = request.notify ?? {};
@@ -716,6 +718,7 @@ export class TripMergeService {
           where: { id: row.sourceTripId },
           data: { tripStatus: row.sourceStatus, mergedIntoId: null, ...(snapshot.rent && { busRentalPrice: snapshot.rent.busRentalPrice === null ? null : new Prisma.Decimal(snapshot.rent.busRentalPrice) }) },
         });
+        await recordTripStage(tx, [row.sourceTripId], { note: 'التراجع عن الدمج' });
         const back = snapshot.moved.map((moved) => moved.bookingId);
         const notify = (root.notify ?? {}) as MergeNotify;
         if (back.length && (notify.inApp !== false || notify.whatsapp !== false)) {

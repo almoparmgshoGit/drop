@@ -8,6 +8,7 @@ import { legOwed } from '../../common/utils/journey-money.util';
 import { decisionClosure, PAID_PAYMENT_STATUSES } from '../../common/utils/payment.util';
 import { branchIdWhere, canReachBranchIn, loadScopeFor } from '../../common/utils/permission-scope.util';
 import { riyadhDate, riyadhDaysRange } from '../../common/utils/time.util';
+import { awaitsDecision, DECISION_MODE_LABELS, decisionCode, OWING_STATUSES, suggestedEmployeeOf, tripEndedAt } from '../../common/utils/uncollected.util';
 import { toHalalas, toSar } from '../bookings/bookings.service';
 import { CashActor } from '../cash/cash.service';
 import { CollectionsService } from '../cash/collections.service';
@@ -21,13 +22,12 @@ const TX_OPTIONS = { maxWait: 10_000, timeout: 30_000 };
 const PAGE_SIZE = 50;
 /** The most unpaid records of ended trips read at once; past it the answer says it was cut. */
 const CANDIDATE_CAP = 5000;
-/** A booking that was confirmed (or boarded) and never paid in full; an unconfirmed app booking (PENDING) is not chased. */
-const OWING: ('CONFIRMED' | 'BOARDED')[] = ['CONFIRMED', 'BOARDED'];
+
 const NOT_AWAITING_APPROVAL: Prisma.BookingWhereInput = { OR: [{ marketerApproval: null }, { marketerApproval: { not: 'PENDING' } }] };
-const MODE_LABELS: Record<string, string> = { DEDUCT: 'خصم كامل من راتب الموظف', PARTIAL: 'خصم جزئي من الراتب وإعفاء الباقي', WAIVE: 'إعفاء كامل (خسارة على الشركة)' };
+
 const SOURCE_LABELS: Record<string, string> = { assignee: 'المسؤول عن التحصيل', creator: 'منشئ الحجز', chosen: 'اختاره صاحب القرار' };
 
-const decisionCode = (number: number) => `UD-${String(number).padStart(4, '0')}`;
+
 const adjustmentCode = (number: number) => `ADJ-${String(number).padStart(4, '0')}`;
 
 const LEG_SELECT = {
@@ -85,26 +85,19 @@ const DECISION_SELECT = {
 type DecisionRow = Prisma.UncollectedDecisionGetPayload<{ select: typeof DECISION_SELECT }>;
 type Share = { bookingId: string; deducted: number; waived: number; collectionId: string | null; previousMethod: string | null };
 
-/** When a trip is over: its expected arrival, else its scheduled one. */
-const endedAt = (trip: Leg['trip']) => trip.estimatedArrivalAt ?? trip.arrivalTime;
+
 const byDeparture = (a: Leg, b: Leg) => a.trip.departureTime.getTime() - b.trip.departureTime.getTime() || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 const phoneDigits = (text: string) => {
   const digits = text.replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d))).replace(/\D/g, '');
   return digits.startsWith('966') ? digits.slice(3) : digits.replace(/^0/, '');
 };
 
-/** Who answers for a journey's unpaid balance: whoever its collection was assigned to, else whoever made it. */
-function suggestedOf(head: Leg): { id: string; name: string | null; why: 'assignee' | 'creator' } | null {
-  if (head.collectionAssigneeId) return { id: head.collectionAssigneeId, name: head.collectionAssignee?.name ?? head.collectionAssigneeName, why: 'assignee' };
-  if (head.createdById) return { id: head.createdById, name: head.createdByName, why: 'creator' };
-  return null;
-}
 
 /** One journey (all live records of a booking) as a row of the list. Money in SAR. */
 function journeyRow(legs: Leg[]) {
   const sorted = [...legs].sort(byDeparture);
   const head = sorted[0];
-  const last = sorted.reduce((latest, leg) => (endedAt(leg.trip) > endedAt(latest.trip) ? leg : latest), sorted[0]);
+  const last = sorted.reduce((latest, leg) => (tripEndedAt(leg.trip) > tripEndedAt(latest.trip) ? leg : latest), sorted[0]);
   const total = sorted.reduce((sum, leg) => sum + toHalalas(leg.totalPrice), 0);
   const remaining = sorted.reduce((sum, leg) => sum + legOwed(leg), 0);
   const passenger = head.passengers[0];
@@ -128,7 +121,7 @@ function journeyRow(legs: Leg[]) {
       departureTime: head.trip.departureTime,
       origin: head.trip.origin,
       destination: head.trip.destination,
-      finishedAt: endedAt(last.trip),
+      finishedAt: tripEndedAt(last.trip),
     },
     tripCodes: sorted.map((leg) => leg.trip.tripCode),
     branchId: head.branchId,
@@ -140,7 +133,7 @@ function journeyRow(legs: Leg[]) {
     remaining: toSar(remaining),
     salaryDeducted: toSar(closure.salaryDeducted),
     waived: toSar(closure.waived),
-    suggestedEmployee: suggestedOf(head),
+    suggestedEmployee: suggestedEmployeeOf(head),
     /** Internal: the journey's whole state for the decision. */
     _legs: sorted,
   };
@@ -174,7 +167,7 @@ export class UncollectedService {
   async waitingRows(actor: CashActor, filter: { branchId?: string; cityId?: string }) {
     const scope = await this.bookingScope(actor, filter.branchId, filter.cityId);
     const candidates = await this.prisma.booking.findMany({
-      where: { AND: [scope, NOT_AWAITING_APPROVAL], status: { in: OWING }, trip: { tripStatus: 'COMPLETED' }, payment: { status: { notIn: PAID_PAYMENT_STATUSES } } },
+      where: { AND: [scope, NOT_AWAITING_APPROVAL], status: { in: OWING_STATUSES }, trip: { tripStatus: 'COMPLETED' }, payment: { status: { notIn: PAID_PAYMENT_STATUSES } } },
       orderBy: { trip: { arrivalTime: 'asc' } },
       take: CANDIDATE_CAP + 1,
       select: { id: true, groupReference: true },
@@ -195,10 +188,7 @@ export class UncollectedService {
       journeys.set(key, [...(journeys.get(key) ?? []), leg]);
     }
     const rows = [...journeys.values()]
-      .filter((records) =>
-        records.every((leg) => leg.trip.tripStatus === 'COMPLETED' && leg.status !== 'PENDING_CANCELLATION_REVIEW' && leg.marketerApproval !== 'PENDING') &&
-        records.some((leg) => (OWING as string[]).includes(leg.status)),
-      )
+      .filter(awaitsDecision)
       .map(journeyRow)
       .filter((row) => row.remaining > 0)
       .sort((a, b) => a.trip.finishedAt.getTime() - b.trip.finishedAt.getTime());
@@ -321,7 +311,7 @@ export class UncollectedService {
       code: decisionCode(row.number),
       status: row.status,
       mode: row.mode,
-      modeLabel: MODE_LABELS[row.mode] ?? row.mode,
+      modeLabel: DECISION_MODE_LABELS[row.mode] ?? row.mode,
       bookingId: row.bookingId,
       bookingIds: row.bookingIds,
       branchId: row.branchId,
@@ -380,7 +370,7 @@ export class UncollectedService {
       const waive = total - deduct;
 
       // Who is charged: the one picked, else the suggested one. A full waiver keeps the responsible employee for the record.
-      const suggested = suggestedOf(head);
+      const suggested = suggestedEmployeeOf(head);
       const pickedId = dto.employeeId?.trim() || null;
       const employeeId = pickedId ?? suggested?.id ?? null;
       const source = pickedId && pickedId !== suggested?.id ? 'chosen' : suggested?.why ?? null;
@@ -407,7 +397,7 @@ export class UncollectedService {
       await assertPeriodOpen(tx, riyadhDate(new Date()));
       if (await tx.uncollectedDecision.findFirst({ where: { bookingId: head.id, status: 'DECIDED' }, select: { id: true } })) throw new ConflictException('سبق اتخاذ قرار على هذا الحجز');
 
-      const lastLeg = legs.reduce((latest, leg) => (endedAt(leg.trip) > endedAt(latest.trip) ? leg : latest), legs[0]);
+      const lastLeg = legs.reduce((latest, leg) => (tripEndedAt(leg.trip) > tripEndedAt(latest.trip) ? leg : latest), legs[0]);
       const decision = await tx.uncollectedDecision.create({
         data: {
           bookingId: head.id,
@@ -582,7 +572,7 @@ export class UncollectedService {
   /** For the daily reminder: each branch's waiting journeys (every branch, no actor). Money in halalas. */
   async waitingByBranch() {
     const candidates = await this.prisma.booking.findMany({
-      where: { AND: [NOT_AWAITING_APPROVAL], status: { in: OWING }, trip: { tripStatus: 'COMPLETED' }, payment: { status: { notIn: PAID_PAYMENT_STATUSES } } },
+      where: { AND: [NOT_AWAITING_APPROVAL], status: { in: OWING_STATUSES }, trip: { tripStatus: 'COMPLETED' }, payment: { status: { notIn: PAID_PAYMENT_STATUSES } } },
       take: CANDIDATE_CAP,
       select: { id: true, groupReference: true },
     });

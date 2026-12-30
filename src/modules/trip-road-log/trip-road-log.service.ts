@@ -102,7 +102,8 @@ export class TripRoadLogService {
     const [log, stops, started, arrived] = await Promise.all([
       this.prisma.tripRoadLog.findUnique({ where: { tripId }, select: LOG_FIELDS }),
       this.prisma.tripRoadStop.findMany({ where: { tripId }, select: STOP_FIELDS, orderBy: { at: 'asc' } }),
-      this.prisma.tripStatusUpdate.findFirst({ where: { tripId }, orderBy: { createdAt: 'asc' }, select: { createdAt: true } }),
+      // A trip the office only marked executed has no recorded start, and the moment it was marked is not its arrival.
+      this.prisma.tripStatusUpdate.findFirst({ where: { tripId, status: { in: ['AT_POINT', 'ON_ROAD'] } }, orderBy: { createdAt: 'asc' }, select: { createdAt: true } }),
       this.prisma.tripStatusUpdate.findFirst({ where: { tripId, status: 'ARRIVED' }, orderBy: { createdAt: 'desc' }, select: { createdAt: true } }),
     ]);
     const startOdometer = log?.startOdometer ?? null;
@@ -119,7 +120,7 @@ export class TripRoadLogService {
         distanceKm: startOdometer !== null && endOdometer !== null ? endOdometer - startOdometer : null,
         fuelLevel: log?.fuelLevel ?? null,
         actualStartAt: log?.actualStartAt ?? started?.createdAt ?? null,
-        actualEndAt: log?.actualEndAt ?? (trip.liveStatus === 'ARRIVED' ? (arrived?.createdAt ?? null) : null),
+        actualEndAt: log?.actualEndAt ?? (started && trip.liveStatus === 'ARRIVED' ? (arrived?.createdAt ?? null) : null),
         // Whether the times were typed, or read from the trip's status updates.
         isStartTyped: !!log?.actualStartAt,
         isEndTyped: !!log?.actualEndAt,

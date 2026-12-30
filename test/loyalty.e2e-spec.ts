@@ -2,7 +2,7 @@ import { INestApplication } from '@nestjs/common';
 import * as request from 'supertest';
 import { PrismaService } from '../src/common/services/prisma.service';
 import { TripsService } from '../src/modules/trips/trips.service';
-import { openBoarding, API, createStaff, createTestApp, loginPassenger, loginStaff, resetDatabase, tripPayload } from './helpers';
+import { openBoarding, API, createStaff, createTestApp, loginBranchStaff, loginPassenger, loginStaff, resetDatabase, tripPayload } from './helpers';
 
 describe('Loyalty program (e2e)', () => {
   let app: INestApplication;
@@ -37,7 +37,8 @@ describe('Loyalty program (e2e)', () => {
     for (const passenger of booking.passengers) {
       await request(http()).post(`${API}/tickets/${passenger.ticket.ticketNumber}/board`).set(session.auth).send({ tripId: trip.id }).expect(201);
     }
-    await prisma.trip.update({ where: { id: trip.id }, data: { departureTime: new Date(Date.now() - 7_200_000), arrivalTime: new Date(Date.now() - 3_600_000) } });
+    // The crew reported its arrival: a trip still on the road stays open for hours past its arrival time.
+    await prisma.trip.update({ where: { id: trip.id }, data: { departureTime: new Date(Date.now() - 7_200_000), arrivalTime: new Date(Date.now() - 3_600_000), liveStatus: 'ARRIVED' } });
     await app.get(TripsService).completeFinishedTrips();
   };
 
@@ -95,8 +96,13 @@ describe('Loyalty program (e2e)', () => {
       await request(http()).post(url).set(admin.auth).send({ points: -500, reason: 'تصحيح' }).expect(409);
       expect(await balance(user)).toBe(100);
 
-      const ledger = await request(http()).get(`${API}/loyalty/customers/${id}/transactions`).set(staff.auth).expect(200);
-      expect(ledger.body[0]).toMatchObject({ type: 'ADJUSTED', points: 100, description: 'تعويض عن تأخير', createdByName: 'ADMIN user' });
+      // Staff read the points of customers with a booking in their reach only: this one books on a trip of their city first.
+      const viewer = await loginBranchStaff(app, prisma, { panelPermissions: ['loyalty.view@city'] });
+      const read = () => request(http()).get(`${API}/loyalty/customers/${id}/transactions`).set(viewer.auth);
+      await read().expect(404);
+      await book(user, await createTrip());
+      const ledger = await read().expect(200);
+      expect(ledger.body.find((row: any) => row.type === 'ADJUSTED')).toMatchObject({ type: 'ADJUSTED', points: 100, description: 'تعويض عن تأخير', createdByName: 'ADMIN user' });
     });
 
     it('reports the outstanding liability', async () => {
@@ -157,8 +163,11 @@ describe('Loyalty program (e2e)', () => {
     });
 
     it('splits points across a round trip without losing any', async () => {
-      const out = await createTrip({ price: 100 });
-      const back = await createTrip({ price: 300, origin: 'مكة المكرمة', destination: 'ينبع' });
+      // The app comes back on the trip linked to the outbound, whose price covers both ways.
+      const departure = Date.now() + 200 * 86_400_000;
+      const at = (hours: number) => new Date(departure + hours * 3_600_000).toISOString();
+      const out = await createTrip({ price: 101, direction: 'ROUND_TRIP', departureTime: at(0), arrivalTime: at(5), reverseEnabled: true, reverseDepartureAt: at(8) });
+      const back = await prisma.trip.findFirstOrThrow({ where: { reverseOfTripId: out.id } });
       const user = await loginPassenger(app);
       await givePoints(user, 400);
       const res = await request(http())
@@ -431,34 +440,30 @@ describe('Loyalty program (e2e)', () => {
     const createVoucher = async (body = {}) =>
       (await request(http()).post(`${API}/loyalty/vouchers`).set(admin.auth).send({ name: 'شحن 100', pointsCost: 500, price: 95, value: 100, bonusPoints: 50, ...body }).expect(201)).body;
     const purchase = (user: any, id: string, body: object) => request(http()).post(`${API}/vouchers/${id}/purchase`).set(user.auth).send(body);
-    const redeemCode = (user: any, code: string) => request(http()).post(`${API}/vouchers/redeem`).set(user.auth).send({ code });
     const walletOf = async (user: any) => {
       const row = await prisma.user.findUniqueOrThrow({ where: { id: user.user.id }, select: { walletBalance: true, walletTransportBalance: true } });
       return { total: Number(row.walletBalance), transport: Number(row.walletTransportBalance) };
     };
 
-    it('sells cards for points, each with its own code, redeemable once by whoever has it', async () => {
+    it('sells cards for points, each with its own number, topping up the buyer at once', async () => {
       const voucher = await createVoucher();
       const buyer = await loginPassenger(app);
       await givePoints(buyer, 1200);
       const { body } = await purchase(buyer, voucher.id, { quantity: 2, method: 'POINTS' }).expect(201);
-      expect(await balance(buyer)).toBe(200);
+      // 2 × 500 spent, and the cards' own 2 × 50 bonus points credited with them.
+      expect(await balance(buyer)).toBe(200 + 100);
+      expect(body).toMatchObject({ points: 1000, credited: 200, bonusPoints: 100, walletBalance: 200, loyaltyPoints: 300 });
       expect(body.cards).toHaveLength(2);
       expect(body.cards[0].code).not.toBe(body.cards[1].code);
-      expect(body.cards[0].qr).toMatch(/^DUROB-TOPUP:/);
+      expect(await walletOf(buyer)).toEqual({ total: 200, transport: 0 });
+      expect(await prisma.walletTransaction.count({ where: { userId: buyer.user.id, type: 'VOUCHER_TOPUP' } })).toBe(2);
 
-      // A friend scans the QR: they get the balance and the bonus points, the buyer gets nothing more.
+      // Already used by its buyer: there is no code left for anyone to enter.
       const friend = await loginPassenger(app);
-      const redeemed = await redeemCode(friend, body.cards[0].qr).expect(201);
-      expect(redeemed.body).toMatchObject({ value: 100, bonusPoints: 50 });
-      expect(await walletOf(friend)).toEqual({ total: 100, transport: 0 });
-      expect(await balance(friend)).toBe(50);
-      await redeemCode(buyer, body.cards[0].code).expect(409);
-
-      // Typed by hand without dashes works too.
-      await redeemCode(buyer, body.cards[1].code.replace(/-/g, '').toLowerCase()).expect(201);
+      await request(http()).post(`${API}/vouchers/redeem`).set(friend.auth).send({ code: body.cards[0].code }).expect(404);
+      expect(await walletOf(friend)).toEqual({ total: 0, transport: 0 });
       const mine = (await request(http()).get(`${API}/vouchers/mine`).set(buyer.auth).expect(200)).body;
-      expect(mine.map((c: any) => c.status).sort()).toEqual(['REDEEMED', 'REDEEMED']);
+      expect(mine.map((c: any) => [c.status, c.redeemedByMe])).toEqual([['REDEEMED', true], ['REDEEMED', true]]);
     });
 
     it('sells for money in simulated mode and adds transport-only balance when the voucher says so', async () => {
@@ -467,7 +472,6 @@ describe('Loyalty program (e2e)', () => {
       const { body } = await purchase(user, voucher.id, { quantity: 1, method: 'MONEY', paymentMethod: 'mada' }).expect(201);
       expect(body.amount).toBe(95);
       await purchase(user, voucher.id, { quantity: 1, method: 'POINTS' }).expect(400);
-      await redeemCode(user, body.cards[0].code).expect(201);
       expect(await walletOf(user)).toEqual({ total: 100, transport: 100 });
     });
 
@@ -483,17 +487,14 @@ describe('Loyalty program (e2e)', () => {
       await request(http()).patch(`${API}/loyalty/vouchers/${voucher.id}`).set(admin.auth).send({ stockTotal: 2 }).expect(400);
     });
 
-    it('refuses expired or unknown codes and hides inactive vouchers', async () => {
+    it('hides inactive vouchers and refuses to sell them', async () => {
       const voucher = await createVoucher();
       const user = await loginPassenger(app);
-      const { body } = await purchase(user, voucher.id, { quantity: 1, method: 'MONEY' }).expect(201);
-      await prisma.voucherCard.updateMany({ data: { expiresAt: new Date(Date.now() - 1000) } });
-      await redeemCode(user, body.cards[0].code).expect(409);
-      await redeemCode(user, 'AAAA-BBBB-CCCC-DDDD').expect(404);
-
+      expect((await request(http()).get(`${API}/vouchers/catalog`).set(user.auth).expect(200)).body.map((row: any) => row.id)).toEqual([voucher.id]);
       await request(http()).patch(`${API}/loyalty/vouchers/${voucher.id}`).set(admin.auth).send({ isActive: false }).expect(200);
       expect((await request(http()).get(`${API}/vouchers/catalog`).set(user.auth).expect(200)).body).toEqual([]);
       await purchase(user, voucher.id, { quantity: 1, method: 'MONEY' }).expect(404);
+      expect(await walletOf(user)).toEqual({ total: 0, transport: 0 });
     });
 
     it('needs a price and something to give', async () => {

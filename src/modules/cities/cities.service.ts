@@ -194,6 +194,12 @@ export class CitiesService {
     assertCity(await this.accessOf(actor), id);
     const city = await this.prisma.city.findUnique({ where: { id }, select: { id: true } });
     if (!city) throw new NotFoundException('المدينة غير موجودة');
+    // Nobody widens (or changes) their own reach: a city role brings its city's trips and money to its holder.
+    if (!(await this.accessOf(actor)).all) {
+      const mine = await this.prisma.cityStaff.findUnique({ where: { cityId_userId: { cityId: id, userId: actor.userId } }, select: { role: true } });
+      const wanted = dto.staff.find((row) => row.userId === actor.userId)?.role ?? null;
+      if (wanted !== (mine?.role ?? null)) throw new ForbiddenException('لا يمكنك تغيير دورك في المدينة بنفسك، اطلبه من المالك أو من يرى كل المدن');
+    }
     const userIds = dto.staff.map((row) => row.userId);
     if (new Set(userIds).size !== userIds.length) throw new BadRequestException('الموظف مذكور أكثر من مرة؛ لكل موظف دور واحد في المدينة');
     if (userIds.length) {

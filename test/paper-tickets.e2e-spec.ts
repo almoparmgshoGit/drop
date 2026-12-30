@@ -16,7 +16,7 @@ describe('Printed branch tickets and branch performance', () => {
   const http = () => request(app.getHttpServer());
 
   /** A ticket for several travellers, as the counter form sends it. */
-  const counterBooking = async (travellers: number, names: string[] = []) => {
+  const counterBooking = async (travellers: number, names: string[] = [], payments: object[] = []) => {
     const singles = travellers === 1;
     const seats = Array.from({ length: travellers }, () => String(singles ? ++singleSeat : ++seat));
     const res = await http()
@@ -29,11 +29,11 @@ describe('Printed branch tickets and branch performance', () => {
         legs: [{ leg: 'OUTBOUND', tripId: trip.id, seats }],
         customer: { name: 'صاحب الحجز', phone: nextPhone().replace('+966', '0'), nationality: 'مصري', city: 'جدة', gender: 'MALE', birthDate: '1990-01-01', idType: 'PASSPORT', idNumber: 'A1234567' },
         passengers: seats.map((_, index) => ({ fullName: names[index] ?? `مسافر ${index + 1}` })),
-        payments: [],
+        payments,
         idempotencyKey: `paper-${seats[0]}-${Math.random()}`,
       })
       .expect(201);
-    return res.body.legs[0] as { id: string; reference: string };
+    return { ...res.body.legs[0], journey: res.body.groupReference } as { id: string; reference: string; journey: string };
   };
 
   const printable = async (bookingId: string) => (await http().get(`${API}/invoices/bookings/${bookingId}`).set(admin.auth).expect(200)).body;
@@ -63,11 +63,18 @@ describe('Printed branch tickets and branch performance', () => {
     expect(invoice.passengerCount).toBe(3);
     expect(invoice.seats).toHaveLength(3);
     expect(invoice.total).toBe(300);
-    expect(invoice.boardingCode).toMatch(new RegExp(`^${booking.reference}\\.`));
+    // The code names the journey, so the one ticket boards both ways; the booking is found by its own number.
+    expect(booking.journey).toMatch(/^GRP-/);
+    expect(invoice.boardingCode).toMatch(new RegExp(`^${booking.journey}\\.`));
   });
 
   it('boards everyone on the ticket with one scan, and refuses a second', async () => {
-    const booking = await counterBooking(2);
+    const unpaid = await counterBooking(2);
+    const refused = await scan((await printable(unpaid.id)).boardingCode, supervisor, { allowOtherPoint: true }).expect(201);
+    expect(refused.body.result).toBe('NOT_PAID');
+
+    // 100 a seat, paid in full: a trip boards nobody who still owes unless it was set to.
+    const booking = await counterBooking(2, [], [{ method: 'NETWORK', amount: 200 }]);
     const { boardingCode } = await printable(booking.id);
 
     const first = await scan(boardingCode, supervisor, { allowOtherPoint: true }).expect(201);

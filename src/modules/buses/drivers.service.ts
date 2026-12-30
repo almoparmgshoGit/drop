@@ -136,7 +136,7 @@ export class DriversService {
   }
 
   async update(actor: DriverActor, id: string, dto: UpdateDriverDto) {
-    const driver = await this.prisma.user.findFirst({ where: { AND: [{ id }, DRIVER_WHERE, driversReach(actor as ScopeUser)] }, include: { rank: true, extraRanks: EXTRA_RANKS_SELECT, driverProfile: { select: { nationality: true } } } });
+    const driver = await this.prisma.user.findFirst({ where: { AND: [{ id }, DRIVER_WHERE, driversReach(actor as ScopeUser)] }, include: { rank: { include: { job: { select: { permissions: true } } } }, extraRanks: EXTRA_RANKS_SELECT, driverProfile: { select: { nationality: true } } } });
     if (!driver) throw new NotFoundException('السائق غير موجود');
     this.assertWithinOwnAccess(actor, permissionsOf(driver));
 

@@ -81,6 +81,7 @@ const PUBLIC_DATA_TOPICS: Record<string, string> = {
   TripDriver: 'Trip',
   TripSupervisor: 'Trip',
   TripStatusUpdate: 'Trip',
+  TripStageLog: 'Trip',
   // The trip screen shows its bus and hotel, and the seat map takes the family/singles sections from the bus.
   Bus: 'Seat',
   BusImage: 'Trip',

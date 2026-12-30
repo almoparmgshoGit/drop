@@ -26,7 +26,8 @@ import { riyadhDayRange, startOfRiyadhMonth } from '../../common/utils/time.util
 import { compareSeats, NO_SEAT_LABEL, seatLabel } from '../../common/utils/seat-label.util';
 import { assertIdsFreeOnTrips } from '../../common/utils/passenger-ids.util';
 import { singlesOverflow } from '../../common/utils/singles-seats.util';
-import { allocate, BookingsService, holdAvailableTo, randomCode, toHalalas, toSar } from './bookings.service';
+import { shareLayers } from '../../common/utils/money-split.util';
+import { BookingsService, holdAvailableTo, randomCode, toHalalas, toSar } from './bookings.service';
 import { LIVE_PASSENGER } from '../../common/utils/ticket-cancel.util';
 import { POINT_AREA_SELECT, bookingRoute, withRoute } from '../../common/utils/booking-route.util';
 import { bookingMarketerInfo } from '../marketers/marketer-commission.util';
@@ -70,8 +71,8 @@ const LIST_INCLUDE = {
   user: { select: { id: true, name: true, phone: true } },
 } satisfies Prisma.BookingInclude;
 
-// DR-1028.sig before the shared numbering, DH-2611-0123.sig after it.
-const PAPER_CODE = /^([A-Za-z]+-\d+(?:-\d+)?)\.[\w-]+$/;
+// DR-1028.sig before the shared numbering, DH-2611-0123.sig after it, and GRP-XXXXXXXXXX.sig for a whole journey.
+const PAPER_CODE = /^([A-Za-z]+-\d+(?:-\d+)?|GRP-[A-Za-z0-9]{10})\.[\w-]+$/i;
 
 /**
  * A search-only employee's search, matched whole: the customer's or a passenger's full phone or ID number, a name of
@@ -359,6 +360,7 @@ export class BookingsAdminService {
       phone: [{ user: { phone: { contains: q } } }, { passengers: { some: { phone: { contains: q } } } }],
       reference: [
         { bookingReference: { contains: q, mode: 'insensitive' } },
+        { groupReference: { equals: q, mode: 'insensitive' } },
         { tickets: { some: { ticketNumber: { equals: q, mode: 'insensitive' } } } },
       ],
       trip: [{ trip: { tripCode: { equals: q, mode: 'insensitive' } } }],
@@ -379,9 +381,11 @@ export class BookingsAdminService {
       const isCancelled = booking.status === 'CANCELLED';
       // A private room is the owner's alone, so it shows on the first passenger and not on the companions.
       const weights = passengerWeights(booking);
-      const shares = allocate(toHalalas(booking.totalPrice), weights);
       const figures = paymentFigures(booking.payment, booking.collections);
-      const owed = allocate(isCancelled ? 0 : figures.remaining, weights);
+      // What is paid is shared and the rest is owed, so each passenger's paid and remaining make their price.
+      const remaining = isCancelled ? 0 : figures.remaining;
+      const [paid, owed] = shareLayers([toHalalas(booking.totalPrice) - remaining, remaining], weights);
+      const shares = paid.map((value, idx) => value + owed[idx]);
       return booking.passengers.map((passenger, idx) => ({
         passengerId: passenger.id,
         bookingId: booking.id,
@@ -510,7 +514,7 @@ export class BookingsAdminService {
         passengers: { select: { id: true, fullName: true, phone: true, nationalId: true, gender: true, nationality: true, notes: true, roomNote: true, seatNumber: true, cancelled: true, hotelRoom: { select: { number: true, type: true, hotelBooking: { select: { hotel: { select: { id: true, name: true } } } } } }, ticket: TICKET_SELECT } },
         payment: true,
         paymentTransactions: { where: { type: 'REFUND' }, orderBy: { number: 'asc' } },
-        collections: { orderBy: { createdAt: 'asc' }, select: { id: true, method: true, amount: true, reference: true, createdByName: true, createdAt: true } },
+        collections: { orderBy: { createdAt: 'asc' }, select: { id: true, method: true, amount: true, reference: true, createdByName: true, createdAt: true, carriedBookingId: true } },
         coupon: { select: { code: true } },
         user: { select: { id: true, name: true, phone: true, walletBalance: true } },
         events: { orderBy: { createdAt: 'asc' } },

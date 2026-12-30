@@ -1,7 +1,7 @@
 import { INestApplication } from '@nestjs/common';
 import * as request from 'supertest';
 import { PrismaService } from '../src/common/services/prisma.service';
-import { API, createStaff, createTestApp, loginStaff, nextPhone, resetDatabase } from './helpers';
+import { API, cashierKeys, createStaff, createTestApp, loginStaff, nextPhone, resetDatabase } from './helpers';
 
 const PNG = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex');
 
@@ -64,8 +64,8 @@ describe('Monthly settlement: remittances, fixed expenses and the statement', ()
     branchId = (await prisma.branch.create({ data: { name: 'فرع الحدائق' } })).id;
     await prisma.rank.upsert({
       where: { id: 'test-settle-manager' },
-      create: { id: 'test-settle-manager', name: 'مدير فرع', role: 'STAFF', jobId: 'job-office', permissions: ['cash.view', 'cash.operate', 'remittances.create'] },
-      update: { permissions: ['cash.view', 'cash.operate', 'remittances.create'] },
+      create: { id: 'test-settle-manager', name: 'test-settle-manager', role: 'STAFF', jobId: 'job-office', permissions: cashierKeys(['cash.view', 'cash.operate', 'remittances.create']) },
+      update: { permissions: cashierKeys(['cash.view', 'cash.operate', 'remittances.create']) },
     });
     managerUser = await createStaff(prisma, 'STAFF', nextPhone(), 'test-settle-manager');
     await prisma.user.update({ where: { id: managerUser.id }, data: { branchId } });
@@ -108,22 +108,49 @@ describe('Monthly settlement: remittances, fixed expenses and the statement', ()
 
     it('lets only the owner confirm, with the WhatsApp code, and records a short amount as a difference on its maker', async () => {
       await dayWith(1500);
-      const made = (await remit('CASH_HANDOVER').expect(201)).body;
+      const sent = (await remit('CASH_HANDOVER').expect(201)).body;
+      // The branch's cash goes to its city's box first, so the owner has nothing to confirm on it: the city's treasurer counts it.
+      await post(`/remittances/${sent.id}/confirm`, manager.auth, {}).expect(403);
+      await post(`/remittances/${sent.id}/code`, admin.auth).expect(409);
+      await post(`/cash-transfers/${sent.id}/receive`, manager.auth, { receivedAmount: 1500 }).expect(403);
+      const { cityId } = await prisma.branch.findUniqueOrThrow({ where: { id: branchId } });
+      const treasurerPermissions = cashierKeys(['city_box.view', 'city_box.operate']);
+      await prisma.rank.upsert({
+        where: { id: 'test-settle-treasurer' },
+        create: { id: 'test-settle-treasurer', name: 'test-settle-treasurer', role: 'STAFF', jobId: 'job-office', permissions: treasurerPermissions },
+        update: { permissions: treasurerPermissions },
+      });
+      const treasurerUser = await createStaff(prisma, 'STAFF', nextPhone(), 'test-settle-treasurer');
+      await prisma.cityStaff.create({ data: { cityId, userId: treasurerUser.id } });
+      const treasurer = await loginStaff(app, treasurerUser.phone);
+      const cityBalance = async () => Number((await prisma.cityBoxEntry.aggregate({ where: { cityId, type: 'TRANSFER_IN' }, _sum: { amount: true } }))._sum.amount ?? 0);
+      const balanceBefore = await cityBalance();
+      await post(`/cash-transfers/${sent.id}/receive`, treasurer.auth, { receivedAmount: 1480, note: 'نقص في العد' }).expect(201);
+      expect((await cityBalance()) - balanceBefore).toBe(1480);
+      // What was short is a custody on whoever sent it.
+      const shortage = await prisma.custody.findFirstOrThrow({ where: { branchId, recipientId: managerUser.id } });
+      expect(Number(shortage.amount)).toBe(20);
+
+      // The city then remits to the owner, who alone confirms it.
+      const toOwner = await request(server()).post(`${API}/cash-transfers/city-to-owner`).set(treasurer.auth).field('cityId', cityId).field('amount', '1480').field('method', 'CASH_HANDOVER').field('idempotencyKey', key()).expect(201);
+      const made = toOwner.body as { id: string };
       await post(`/remittances/${made.id}/confirm`, manager.auth, {}).expect(403);
+      await post(`/remittances/${made.id}/confirm`, treasurer.auth, {}).expect(403);
 
       const devCode = await code(made.id);
-      await post(`/remittances/${made.id}/confirm`, admin.auth, { code: '0000', receivedAmount: 1450 }).expect((res) => expect([400, 409]).toContain(res.status));
-      await post(`/remittances/${made.id}/confirm`, admin.auth, { code: devCode, receivedAmount: 1450 }).expect(201);
+      await post(`/remittances/${made.id}/confirm`, admin.auth, { code: '0000', receivedAmount: 1430 }).expect((res) => expect([400, 409]).toContain(res.status));
+      await post(`/remittances/${made.id}/confirm`, admin.auth, { code: devCode, receivedAmount: 1430 }).expect(201);
 
       const row = await prisma.cashRemittance.findUniqueOrThrow({ where: { id: made.id } });
       expect(row.status).toBe('DIFFERENCE');
       expect(Number(row.difference)).toBe(-50);
-      expect(await prisma.notification.count({ where: { userId: managerUser.id, event: 'REMITTANCE_DIFFERENCE' } })).toBe(1);
+      expect(await prisma.notification.count({ where: { userId: treasurerUser.id, event: 'REMITTANCE_DIFFERENCE' } })).toBe(1);
 
       // A confirmed remittance cannot be withdrawn, and its explanation clears it.
       await post(`/remittances/${made.id}/cancel`, admin.auth, { reason: 'سحب' }).expect(409);
       await post(`/remittances/${made.id}/justify`, admin.auth, { reason: 'فئة 50 تالفة' }).expect(201);
-      expect((await get('/remittances', admin.auth).expect(200)).body.items[0].unexplained).toBe(false);
+      const listed = (await get('/remittances', admin.auth).expect(200)).body.items.find((item: { id: string }) => item.id === made.id);
+      expect(listed.unexplained).toBe(false);
     });
 
     it('matches a deposit to the bank statement', async () => {

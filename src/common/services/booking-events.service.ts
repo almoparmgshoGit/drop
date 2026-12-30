@@ -28,6 +28,11 @@ export type BookingEventAction =
   | 'TICKET_CANCELLED'
   | 'REFUND_EXECUTED'
   | 'REFUND_MOVED_TO_WALLET'
+  /** «معلّق للعميل»: a held amount was handed back in cash or by the original method, or asked for, approved into or refused to the wallet. */
+  | 'HOLD_REFUNDED'
+  | 'WALLET_DEPOSIT_REQUESTED'
+  | 'WALLET_DEPOSIT_APPROVED'
+  | 'WALLET_DEPOSIT_REJECTED'
   | 'COMPENSATED'
   /** On an edited booking's new version: what it replaced. */
   | 'BOOKING_EDITED'

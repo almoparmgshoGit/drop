@@ -20,12 +20,14 @@ import { halalas, netBookingFigures, paymentFigures } from '../../common/utils/p
 import { recordIntercityDue } from '../../common/utils/intercity.util';
 import { normalizeSaudiPhone } from '../../common/utils/phone.util';
 import { signTicketToken } from '../../common/utils/ticket-token.util';
-import { allocate, BookingsService, randomCode, toSar } from '../bookings/bookings.service';
+import { manualLegAmounts, splitRoundOverLegs, spreadWhole } from '../../common/utils/money-split.util';
+import { CarryMove, CarryPlan, CarrySource, planCarry } from '../../common/utils/booking-carry.util';
+import { BookingsService, randomCode, toSar } from '../bookings/bookings.service';
+import { CustomerHoldsService } from '../customer-holds/customer-holds.service';
 import { CashActor, CashService } from '../cash/cash.service';
 import { CollectionsService } from '../cash/collections.service';
 import { CreateJourneyDto, CustomerDto, JourneyQuoteDto, RebookDto, TripSearchQuery } from './branches.dto';
 import { BookingCancellationService } from '../../common/services/booking-cancellation.service';
-import { WalletService } from '../../common/services/wallet.service';
 import { cancelledTicketsTake } from '../../common/utils/ticket-cancel.util';
 import { identityData, idTypeOfNumber } from '../../common/utils/identity.util';
 import { cityTripWhere, servedCity } from '../../common/utils/branch-city.util';
@@ -41,7 +43,7 @@ import { assertMarketerUnderCap } from '../marketers/marketer-custody.util';
 
 type Db = Prisma.TransactionClient;
 
-/** An edit: the bookings it replaces, whose they are and who made them, and where a cheaper edit's difference goes. */
+/** An edit: the bookings it replaces, whose they are and who made them, and whether a cheaper edit's difference is handed back in cash now. */
 type EditContext = {
   bookingIds: string[];
   references: string[];
@@ -50,6 +52,13 @@ type EditContext = {
   createdByName: string | null;
   reason: string;
   excess: 'WALLET' | 'CASH';
+};
+
+/** What an edit moves, with what is needed to write it on the new bookings. */
+type Carried = CarryPlan & {
+  rows: Map<string, Prisma.BookingCollectionGetPayload<object>>;
+  /** Per old booking: its payment as it was, and when and by whom an online payment on it was made. */
+  payments: Map<string, { id: string; method: string | null; status: string; gatewayReference: string | null; isPaid: boolean; onlineAt: Date }>;
 };
 
 const TX_OPTIONS = { maxWait: 10_000, timeout: 30_000 };
@@ -134,6 +143,14 @@ function describeLastChange(action: string, before: any, after: any): string {
       return 'تعديل الحجز';
     case 'REBOOKED':
       return 'استُبدل بحجز معدَّل';
+    case 'HOLD_REFUNDED':
+      return 'رد مبلغ معلّق للعميل';
+    case 'WALLET_DEPOSIT_REQUESTED':
+      return 'طلب إيداع في المحفظة';
+    case 'WALLET_DEPOSIT_APPROVED':
+      return 'اعتُمد إيداع في المحفظة';
+    case 'WALLET_DEPOSIT_REJECTED':
+      return 'رُفض إيداع في المحفظة';
     case 'COLLECTION_ASSIGNED':
       return 'إسناد التحصيل';
     case 'UNCOLLECTED_DECIDED':
@@ -158,7 +175,7 @@ export class BranchBookingsService {
     private bookings: BookingsService,
     private appSettings: AppSettingsService,
     private cancellation: BookingCancellationService,
-    private wallet: WalletService,
+    private holds: CustomerHoldsService,
   ) {}
 
   // ---------------------------------------------------------------- what the screen needs
@@ -481,6 +498,7 @@ export class BranchBookingsService {
           totalPrice: true,
           refundAmount: true,
           externalRefunded: true,
+          heldForCustomer: true,
           boardingPointName: true,
           stayNights: true,
           stayHotel: { select: { name: true } },
@@ -581,6 +599,7 @@ export class BranchBookingsService {
         totalPrice: true,
         refundAmount: true,
         externalRefunded: true,
+        heldForCustomer: true,
         trip: { select: { tripCode: true } },
         branch: { select: { name: true } },
         passengers: { where: { cancelled: false }, select: { fullName: true, nationalId: true, phone: true, seatNumber: true } },
@@ -693,7 +712,9 @@ export class BranchBookingsService {
     }
     const trips = found.map((trip) => soldAs(trip, dto.packageId));
     const rules = await this.appSettings.panelSales();
-    const listed = dto.legs.map((leg) => {
+    // The outbound first whatever order the screen sent: it carries the stay and whatever does not divide into whole riyals.
+    const orderedLegs = [...dto.legs].sort((a, b) => Number(a.leg === 'RETURN') - Number(b.leg === 'RETURN'));
+    const listed = orderedLegs.map((leg) => {
       const trip = trips.find((row) => row.id === leg.tripId);
       this.assertSellable(trip, rules);
       const seats = normalizeSeats(leg.seats);
@@ -721,14 +742,14 @@ export class BranchBookingsService {
     const roundJourney = linkedPair && (dto.kind === 'TRANSPORT_ROUND' || (dto.kind === 'PACKAGE_ROUND_STAY' && !!dto.pairedReturn));
     const roundShares =
       roundJourney && outboundListed && listed.every((row) => !row.trip.package)
-        ? allocate(outboundListed.transport, listed.map((row) => row.transport))
+        ? splitRoundOverLegs(outboundListed.transport / persons, persons, listed.map((row) => row.leg))
         : null;
     // A fixed package booked with its outbound and the trip back set for it: the package's group total is the whole price, so
     // it is charged once and split between the two tickets, the return adding nothing of its own.
     const packageRow = listed.find((row) => row.trip.package);
     const packageShares =
       packageRow?.trip.package && listed.length === 2 && listed.some((row) => row.trip.id === packageRow.trip.packageReturnTripId)
-        ? allocate(packageGroupTotal(packageRow.trip.package, persons), listed.map(() => 1))
+        ? splitRoundOverLegs(packageGroupTotal(packageRow.trip.package, persons), 1, listed.map((row) => row.leg))
         : null;
     const shares = roundShares ?? packageShares;
     const priced = shares
@@ -747,12 +768,18 @@ export class BranchBookingsService {
 
     const transport = priced.reduce((sum, row) => sum + row.transport, 0);
     const listTotal = transport + (stay?.amount ?? 0);
-    const total = dto.finalTotal === undefined ? listTotal : halalas(dto.finalTotal);
     // Housing is carried on the first trip of the journey, so each invoice still adds up to its own trip.
     const listByLeg = priced.map((row, index) => row.transport + (index === 0 ? stay?.amount ?? 0 : 0));
-    const totals = allocate(total, listTotal > 0 ? listByLeg : priced.map(() => 1));
+    const totals = this.manualTotals(dto, priced.map((row, index) => ({ leg: row.leg.leg, transport: row.transport, stay: index === 0 ? stay?.amount ?? 0 : 0 })), listTotal) ?? listByLeg;
+    const total = totals.reduce((sum, value) => sum + value, 0);
     const vatRate = await this.invoices.vatRate(db);
-    const legs = priced.map((row, index) => ({ ...row, listTotal: listByLeg[index], total: totals[index], vat: vatInside(totals[index], vatRate), housing: index === 0 ? stay?.amount ?? 0 : 0 }));
+    const legs = priced.map((row, index) => {
+      const housing = index === 0 ? stay?.amount ?? 0 : 0;
+      // The stay's part of what this leg charges, once a price was typed by hand.
+      const typedStay = dto.partPrices?.stay;
+      const stayTotal = housing === 0 && typedStay === undefined ? 0 : index > 0 ? 0 : typedStay !== undefined ? Math.min(halalas(typedStay), totals[index]) : totals[index] === listByLeg[index] ? housing : spreadWhole(totals[index], [row.transport, housing])[1];
+      return { ...row, listTotal: listByLeg[index], total: totals[index], vat: vatInside(totals[index], vatRate), housing, stayTotal, ticketTotal: totals[index] - stayTotal };
+    });
     const vat = legs.reduce((sum, leg) => sum + leg.vat, 0);
     // Visits come with the trip's programme and add nothing to the price; the booking records whether the customer takes them.
     const offersVisits = priced.some((row) => includesVisits(row.trip.bookingType));
@@ -773,11 +800,13 @@ export class BranchBookingsService {
         kindLabel: bookingTypeLabel({ serviceType, kind: dto.kind, packageId: dto.packageId }),
         persons,
         tickets: priced.reduce((sum, row) => sum + row.seats.length, 0),
-        legs: priced.map((row) => ({ leg: row.leg.leg, tripId: row.trip.id, tripCode: row.trip.tripCode, seats: row.seats, pricePerSeat: toSar(row.unitPrice), amount: toSar(row.transport) })),
+        // amount is the listed ticket price; charged is what the leg's tickets come to after a typed price, and total adds the stay on it.
+        legs: legs.map((row) => ({ leg: row.leg.leg, tripId: row.trip.id, tripCode: row.trip.tripCode, seats: row.seats, pricePerSeat: toSar(row.unitPrice), amount: toSar(row.transport), charged: toSar(row.ticketTotal), total: toSar(row.total) })),
         transport: toSar(transport),
-        stay: stay && { hotelName: stay.hotelName, roomType: stay.roomType, nights: stay.nights, period: stay.period, amount: toSar(stay.amount), perPerson: toSar(stay.amount / persons) },
+        stay: stay && { hotelName: stay.hotelName, roomType: stay.roomType, nights: stay.nights, period: stay.period, amount: toSar(stay.amount), charged: toSar(legs[0].stayTotal), perPerson: toSar(stay.amount / persons) },
         listTotal: toSar(listTotal),
         total: toSar(total),
+        priceChanged: legs.some((row) => row.total !== row.listTotal),
         discount: toSar(Math.max(0, listTotal - total)),
         surcharge: toSar(Math.max(0, total - listTotal)),
         vatRate,
@@ -785,6 +814,24 @@ export class BranchBookingsService {
         taxable: toSar(total - vat),
       },
     };
+  }
+
+  /** What each leg charges after «تعديل السعر», or null when the listed prices stand. */
+  private manualTotals(dto: JourneyQuoteDto, legs: { leg: string; transport: number; stay: number }[], listTotal: number) {
+    const parts = dto.partPrices;
+    const typed = parts && (parts.outbound !== undefined || parts.return !== undefined || parts.stay !== undefined);
+    if (typed && dto.finalTotal !== undefined) throw new BadRequestException('عدّل أسعار الأجزاء أو الإجمالي، لا الاثنين معًا');
+    if (!typed) {
+      if (dto.finalTotal === undefined || halalas(dto.finalTotal) === listTotal) return null;
+      return manualLegAmounts({ total: halalas(dto.finalTotal) }, legs);
+    }
+    if (parts.outbound !== undefined && !legs.some((leg) => leg.leg !== 'RETURN')) throw new BadRequestException('لا توجد رحلة ذهاب في هذا الحجز لتعديل سعرها');
+    if (parts.return !== undefined && !legs.some((leg) => leg.leg === 'RETURN')) throw new BadRequestException('لا توجد رحلة عودة في هذا الحجز لتعديل سعرها');
+    if (parts.stay !== undefined && !dto.stay) throw new BadRequestException('لا يوجد سكن في هذا الحجز لتعديل سعره');
+    const amount = (value?: number) => (value === undefined ? undefined : halalas(value));
+    const totals = manualLegAmounts({ outbound: amount(parts.outbound), return: amount(parts.return), stay: amount(parts.stay) }, legs);
+    if (totals.reduce((sum, value) => sum + value, 0) <= 0) throw new BadRequestException('السعر النهائي يجب أن يكون أكبر من صفر');
+    return totals;
   }
 
   private async priceStay(db: Db, dto: JourneyQuoteDto, persons: number, trips: JourneyTrip[], outbound?: JourneyTrip, inbound?: JourneyTrip) {
@@ -849,7 +896,7 @@ export class BranchBookingsService {
   private async editedGroup(db: Db, bookingId: string) {
     const select = {
       id: true, bookingReference: true, groupReference: true, tripId: true, userId: true, status: true, kind: true, leg: true, category: true, serviceType: true,
-      packageId: true, customPackageId: true, branchId: true, source: true, createdById: true, createdByName: true, totalPrice: true,
+      packageId: true, customPackageId: true, branchId: true, source: true, createdById: true, createdByName: true, totalPrice: true, priceAdjustment: true, priceAdjustmentReason: true,
       boardingPointId: true, boardingCity: true, dropOffCity: true, stayHotelId: true, stayCheckIn: true, stayCheckOut: true, stayNights: true, roomChoice: true,
       passengers: { where: { cancelled: false }, orderBy: { position: 'asc' as const }, select: { fullName: true, nationalId: true, gender: true, nationality: true, phone: true, seatNumber: true } },
     } satisfies Prisma.BookingSelect;
@@ -885,9 +932,7 @@ export class BranchBookingsService {
 
   /** The cash taken for a booking that is still in a drawer (received less refunded), in halalas. */
   private async cashOn(db: Db, bookingId: string) {
-    const groups = await db.cashMovement.groupBy({ by: ['type'], where: { bookingId, type: { in: ['BOOKING_RECEIPT', 'BOOKING_REFUND'] } }, _sum: { amount: true } });
-    const sum = (type: string) => halalas(groups.find((row) => row.type === type)?._sum.amount ?? 0);
-    return Math.max(0, sum('BOOKING_RECEIPT') - sum('BOOKING_REFUND'));
+    return Math.max(0, await this.cash.netCashOf(db, bookingId));
   }
 
   /** Everything the counter form needs to open on an existing booking, ready to be changed. */
@@ -928,6 +973,10 @@ export class BranchBookingsService {
         checkIn: stayLeg.stayCheckIn?.toISOString().slice(0, 10) ?? null,
       },
       total: toSar(total),
+      /** «تعديل السعر» on the booking being edited: the edited one starts from the listed price, so the screen says what was agreed before. */
+      priceChange: legs.some((leg) => Number(leg.priceAdjustment) !== 0)
+        ? { listTotal: toSar(total - legs.reduce((sum, leg) => sum + halalas(leg.priceAdjustment), 0)), total: toSar(total), reason: legs.find((leg) => leg.priceAdjustmentReason)?.priceAdjustmentReason ?? null }
+        : null,
       /** What the customer has paid and carries over to the edited booking. */
       paid: toSar(held),
       /** Of what was paid, the cash still in a drawer: the most an edit that costs less can hand back in cash. */
@@ -944,9 +993,9 @@ export class BranchBookingsService {
   }
 
   /**
-   * Replaces a booking with its edited version in one go: the old one is cancelled with what was paid credited to the
-   * customer's wallet, and the new one is paid from that credit first. A dearer edit leaves the rest owed or collects it now;
-   * a cheaper one leaves the difference in the wallet or hands it back in cash from the employee's box.
+   * Replaces a booking with its edited version in one go: the old one is cancelled and what was paid moves straight to the new
+   * one, with its method and collector and nothing through the wallet. A dearer edit leaves the rest owed or collects it now;
+   * a cheaper one holds the difference for the customer until it is handed back or a wallet deposit is approved.
    */
   async rebook(actor: CashActor, bookingId: string, dto: RebookDto) {
     const legs = await this.editedGroup(this.prisma, bookingId);
@@ -989,7 +1038,7 @@ export class BranchBookingsService {
     const keyOf = (index: number) => (dto.idempotencyKey ? `${actor.userId}:${dto.idempotencyKey}:${index}` : undefined);
     if (dto.idempotencyKey) {
       const repeated = await this.prisma.booking.findUnique({ where: { idempotencyKey: keyOf(0) }, select: { groupReference: true } });
-      if (repeated?.groupReference) return this.summary(repeated.groupReference);
+      if (repeated?.groupReference) return this.summary(repeated.groupReference, edit?.bookingIds);
     }
 
     const phone = normalizeSaudiPhone(dto.customer.phone);
@@ -1022,11 +1071,13 @@ export class BranchBookingsService {
         const quote = await this.computeQuote(tx, dto);
         if (seller) assertMarketerMayBook(seller, marketerBookingKind(dto.packageId, quote.serviceType));
         // An edit gives back the old booking first, so its seats, places and travellers' IDs are free for the new one,
-        // and carries what was paid over to it.
-        const carried = edit ? await this.releaseEdited(tx, actor, branchId!, edit, quote.total) : 0;
+        // and what was paid moves over to it.
+        const plan = edit ? await this.releaseEdited(tx, actor, edit, quote.legs.map((leg) => ({ total: leg.total, transport: leg.ticketTotal }))) : null;
+        const paidByLeg = plan?.paidByLeg ?? quote.legs.map(() => 0);
+        const carried = paidByLeg.reduce((sum, value) => sum + value, 0);
         // After the trips are locked, so two counters typing the same ID at once cannot both get through.
         await assertIdsFreeOnTrips(tx, dto.legs.map((leg) => leg.tripId), passengers.map((passenger) => passenger.nationalId));
-        const changed = quote.total !== quote.listTotal;
+        const changed = quote.publicQuote.priceChanged;
         if (changed && !actor.permissions.includes('bookings.price_override')) throw new ForbiddenException('ليست لديك صلاحية تعديل سعر الحجز');
         // A price that is not the listed one must say why, so whoever reads the booking later can see the reason.
         const priceReason = dto.priceReason?.trim() || null;
@@ -1035,10 +1086,11 @@ export class BranchBookingsService {
         if (paying > quote.total - carried) throw new BadRequestException(`مجموع الدفعات أكبر من المتبقي على الحجز (${toSar(quote.total - carried)} ر.س)`);
 
         const customer = await this.customerFor(tx, phone, dto.customer);
-        // The paid money waits in this customer's wallet, so the edited booking stays theirs.
+        // The paid money is this customer's, so the edited booking stays theirs.
         if (edit && customer.id !== edit.userId) throw new BadRequestException('لا يُغيَّر العميل في تعديل الحجز، أبقِ رقم جواله كما هو');
-        // What was carried over pays each leg in proportion to its price.
-        const walletShares = carried > 0 ? allocate(carried, quote.legs.map((leg) => leg.total)) : quote.legs.map(() => 0);
+        // Of what an edit carried over, the part that had been paid from the wallet stays the new booking's wallet part.
+        const movedTo = (index: number, kinds: CarryMove['kind'][]) => (plan?.moves ?? []).filter((move) => move.to === index && kinds.includes(move.kind)).reduce((sum, move) => sum + move.amount, 0);
+        const walletShares = quote.legs.map((_, index) => movedTo(index, ['WALLET', 'WALLET_TRANSPORT']));
         const groupReference = `GRP-${randomCode(10)}`;
         const now = new Date();
         const created: { id: string; total: number }[] = [];
@@ -1134,14 +1186,15 @@ export class BranchBookingsService {
               idempotencyKey: keyOf(index),
               passengers: { create: passengers.map((passenger, position) => ({ ...passenger, position, seatNumber: seats[position] })) },
               // What is owed until the collections below settle it, the same as any booking paid at a counter.
-              // An edit's carried-over money is its wallet part; what is left is owed like any counter booking.
+              // What an edit carried over is received already (its collections are written in carryOver); the rest is owed like
+              // any counter booking.
               payment: {
                 create: {
                   amount: toSar(leg.total - walletShares[index]),
                   walletAmount: toSar(walletShares[index]),
+                  walletTransportAmount: toSar(movedTo(index, ['WALLET_TRANSPORT'])),
                   currency: 'SAR',
-                  status: leg.total - walletShares[index] === 0 ? 'COMPLETED' : 'PENDING',
-                  method: walletShares[index] > 0 && leg.total === walletShares[index] ? 'wallet_balance' : null,
+                  ...(plan ? this.carriedPayment(plan, index, leg.total) : { status: leg.total === 0 ? 'COMPLETED' : 'PENDING', method: null }),
                 },
               },
             },
@@ -1171,21 +1224,27 @@ export class BranchBookingsService {
               action: 'PRICE_OVERRIDDEN',
               actorId: actor.userId,
               reason: priceReason ?? undefined,
-              before: { total: toSar(leg.listTotal) },
-              after: { total: toSar(leg.total) },
+              // The journey's own two figures too, so the log reads «من 150 إلى 120» for a round trip as the employee typed it.
+              before: { total: toSar(leg.listTotal), journeyTotal: toSar(quote.listTotal) },
+              after: { total: toSar(leg.total), journeyTotal: toSar(quote.total) },
             });
           }
           // What the payments below still have to fill: the leg less what the edit carried over.
-          created.push({ id: booking.id, total: leg.total - walletShares[index] });
+          created.push({ id: booking.id, total: leg.total - paidByLeg[index] });
         }
 
         if (created[0]) await recordMarketerBooking(tx, { ...credit, customerId: customer.id, bookingId: created[0].id });
-        if (edit) await this.carryOver(tx, actor, edit, created.map((row) => row.id), carried, walletShares, quote.legs.map((leg) => leg.total - leg.housing));
+        if (edit && plan) await this.carryOver(tx, actor, edit, created.map((row) => row.id), plan);
         if (payments.length > 0) await this.takePayments(tx, actor, branchId!, created, payments);
         // Another city's trip sold here: what this city owes the trip's city, once the money is in.
         for (const row of created) await recordIntercityDue(tx, row.id);
         // The bookings an edit replaced were cancelled and their money carried over: their dues are reversed.
         if (edit) for (const id of edit.bookingIds) await recordIntercityDue(tx, id, 'تعديل الحجز');
+        // An older screen that asked for the difference in cash gets it now from the employee's box; what was not paid in cash stays held.
+        if (edit?.excess === 'CASH' && plan && plan.held > 0) {
+          const held = await tx.customerHold.findMany({ where: { bookingId: { in: edit.bookingIds }, source: 'EDIT', status: 'HELD' }, select: { id: true } });
+          await this.holds.settleInTx(tx, actor, { holdIds: held.map((row) => row.id), action: 'CASH', branchId: branchId! });
+        }
         // A marketer's booking is confirmed to the customer, and invoiced, only once a cashier approves it.
         if (!awaitsApproval) await this.notifications.toBookingOwners(tx, 'BOOKING_CONFIRMED', created.map((booking) => booking.id));
         if (!edit && branchId) for (const booking of created) await this.notifications.toBranchStaffAboutBooking(tx, 'STAFF_NEW_BOOKING', branchId, booking.id, { exceptUserId: actor.userId });
@@ -1193,12 +1252,12 @@ export class BranchBookingsService {
         if (!awaitsApproval) for (const booking of created) await this.invoices.ensure(tx, booking.id);
         return groupReference;
       }, TX_OPTIONS);
-      return await this.summary(group);
+      return await this.summary(group, edit?.bookingIds);
     } catch (err) {
       // A retry that lost the race with itself gets the booking its twin already saved.
       if (dto.idempotencyKey && err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
         const repeated = await this.prisma.booking.findUnique({ where: { idempotencyKey: keyOf(0) }, select: { groupReference: true } });
-        if (repeated?.groupReference) return this.summary(repeated.groupReference);
+        if (repeated?.groupReference) return this.summary(repeated.groupReference, edit?.bookingIds);
       }
       throw err;
     }
@@ -1221,63 +1280,107 @@ export class BranchBookingsService {
   }
 
   /**
-   * An edit's first half: cancels the bookings it replaces, everything paid on them credited to the customer's wallet, less
-   * what a cheaper edit hands back in cash now (from the cash those bookings took, through the employee's box). Returns, in
-   * halalas, how much of the credit pays the edited booking: what was paid, up to its new price.
+   * An edit's first half: plans where every riyal already paid goes (booking-carry.util) and cancels the bookings it replaces.
+   * Wallet money that no longer fits returns to the wallet, and received money that no longer fits is held for the customer.
    */
-  private async releaseEdited(tx: Db, actor: CashActor, branchId: string, edit: EditContext, newTotal: number) {
+  private async releaseEdited(tx: Db, actor: CashActor, edit: EditContext, newLegs: { total: number; transport: number }[]): Promise<Carried> {
     for (const id of edit.bookingIds) await this.events.lock(tx, id);
-    const held = await Promise.all(edit.bookingIds.map((id) => this.heldOn(tx, id)));
-    const totalHeld = held.reduce((sum, value) => sum + value, 0);
-    const excess = Math.max(0, totalHeld - newTotal);
-    const cashBack = edit.bookingIds.map(() => 0);
-    if (edit.excess === 'CASH' && excess > 0) {
-      const cash = await Promise.all(edit.bookingIds.map(async (id, index) => Math.min(await this.cashOn(tx, id), held[index])));
-      const cashTotal = cash.reduce((sum, value) => sum + value, 0);
-      if (cashTotal < excess) {
-        throw new BadRequestException(`دُفع من هذا الحجز نقدًا ${toSar(cashTotal)} ر.س فقط، فلا يُرد نقدًا أكثر منه. اختر إبقاء الفرق (${toSar(excess)} ر.س) في محفظة العميل`);
+    const old = await tx.booking.findMany({
+      where: { id: { in: edit.bookingIds } },
+      include: {
+        payment: true,
+        compensation: { select: { amount: true } },
+        collections: { orderBy: { createdAt: 'asc' } },
+        cashMovements: { where: { type: 'BOOKING_REFUND' }, select: { amount: true } },
+        paymentTransactions: { where: { type: 'CHARGE', status: 'SUCCEEDED', processedById: null }, orderBy: { number: 'asc' }, take: 1, select: { createdAt: true } },
+      },
+    });
+    const rows: Carried['rows'] = new Map();
+    const payments: Carried['payments'] = new Map();
+    const sources: CarrySource[] = [];
+    for (const id of edit.bookingIds) {
+      const booking = old.find((row) => row.id === id)!;
+      const { received, wallet, isPaid } = paymentFigures(booking.payment, booking.collections);
+      const collected = booking.collections.reduce((sum, row) => sum + halalas(row.amount), 0);
+      for (const row of booking.collections) rows.set(row.id, row);
+      if (booking.payment) {
+        const { id: paymentId, method, status, gatewayReference, createdAt } = booking.payment;
+        payments.set(id, { id: paymentId, method, status, gatewayReference, isPaid, onlineAt: booking.paymentTransactions[0]?.createdAt ?? createdAt });
       }
-      let left = excess;
-      cash.forEach((value, index) => {
-        cashBack[index] = Math.min(value, left);
-        left -= cashBack[index];
+      sources.push({
+        bookingId: id,
+        rows: booking.collections.map((row) => ({ id: row.id, method: row.method, amount: halalas(row.amount) })),
+        // The app and the website mark the payment paid and write no collection.
+        online: isPaid ? Math.max(0, received - collected) : 0,
+        wallet,
+        walletTransport: halalas(booking.payment?.walletTransportAmount ?? 0),
+        cashOut: booking.cashMovements.reduce((sum, row) => sum + halalas(row.amount), 0),
+        externalOut: halalas(booking.externalRefunded),
+        spent: halalas(booking.compensation?.amount ?? 0) + (await cancelledTicketsTake(tx, id)),
       });
     }
-    for (const [index, id] of edit.bookingIds.entries()) {
+    const plan = planCarry(sources, newLegs);
+    for (const id of edit.bookingIds) {
       await this.cancellation.cancel(tx, id, {
-        refundAmount: toSar(held[index] - cashBack[index]),
-        refundDestination: 'WALLET',
         reviewedById: actor.userId,
         note: `تعديل الحجز: ${edit.reason}`,
         rebook: true,
+        carry: plan.sources.find((row) => row.bookingId === id)!,
       });
-      if (cashBack[index] > 0) await this.cash.recordBookingRefund(tx, actor, { branchId, bookingId: id, amount: toSar(cashBack[index]) });
     }
-    const credited = totalHeld - cashBack.reduce((sum, value) => sum + value, 0);
-    return Math.min(credited, newTotal);
+    return { ...plan, rows, payments };
   }
 
-  /** An edit's second half: the carried-over credit leaves the wallet for the new booking, and both versions name each other. */
-  private async carryOver(tx: Db, actor: CashActor, edit: EditContext, newIds: string[], carried: number, shares: number[], transportByLeg: number[]) {
+  /** The new leg's payment: paid when what came over covers it, by the method it was really paid with. */
+  private carriedPayment(plan: Carried, index: number, total: number) {
+    const moves = plan.moves.filter((move) => move.to === index);
+    const methods = new Set(
+      moves.map((move) => {
+        if (move.kind === 'ROW') return plan.rows.get(move.rowId!)!.method === 'ONLINE' ? (plan.payments.get(move.from)?.method ?? 'online') : plan.rows.get(move.rowId!)!.method.toLowerCase();
+        return move.kind === 'ONLINE' ? (plan.payments.get(move.from)?.method ?? 'online') : 'wallet_balance';
+      }),
+    );
+    const online = moves.find((move) => move.kind === 'ONLINE' || (move.kind === 'ROW' && plan.rows.get(move.rowId!)!.method === 'ONLINE'));
+    const paid = plan.paidByLeg[index] >= total;
+    return {
+      // A trial payment stays marked as one.
+      status: !paid ? 'PENDING' : online && plan.payments.get(online.from)?.status === 'SIMULATED' ? 'SIMULATED' : 'COMPLETED',
+      method: !paid || methods.size === 0 ? null : methods.size > 1 ? 'mixed' : [...methods][0],
+      gatewayReference: online ? (plan.payments.get(online.from)?.gatewayReference ?? null) : null,
+    };
+  }
+
+  /**
+   * An edit's second half: writes the paid money on the booking it moved to, and both versions name each other. A collection
+   * is never rewritten, so each move is two mirrored rows (off the old booking, onto the new) with the original's method,
+   * collector, branch and time: every total by day, branch, method or employee stays what it was. No drawer, custody, register
+   * or wallet row is written, as no money moved.
+   */
+  private async carryOver(tx: Db, actor: CashActor, edit: EditContext, newIds: string[], plan: Carried) {
     const created = await tx.booking.findMany({ where: { id: { in: newIds } }, select: { id: true, bookingReference: true, totalPrice: true } });
     const newRefs = newIds.map((id) => created.find((row) => row.id === id)?.bookingReference ?? '');
-    if (carried > 0) {
-      const transport = transportByLeg.reduce((sum, value) => sum + Math.max(0, value), 0);
-      const debit = await this.wallet.applyDetailed(tx, {
-        userId: edit.userId,
-        amount: -toSar(carried),
-        // Only the tickets' part may come from transport-only credit; the stay is paid from ordinary money.
-        transportAmount: toSar(Math.min(carried, transport)),
-        type: 'DEBIT_SPENT',
-        description: `تعديل الحجز ${edit.references.join(' و ')} إلى ${newRefs.join(' و ')}`,
-        bookingId: newIds[0],
-        createdById: actor.userId,
+    for (const move of plan.moves) {
+      if (move.kind === 'WALLET' || move.kind === 'WALLET_TRANSPORT') continue;
+      const row = move.rowId ? plan.rows.get(move.rowId)! : null;
+      const same = row
+        ? { method: row.method, branchId: row.branchId, reference: row.reference, createdById: row.createdById, createdByName: row.createdByName, createdAt: row.createdAt }
+        : { method: 'ONLINE' as const, branchId: null, reference: plan.payments.get(move.from)?.gatewayReference ?? null, createdById: edit.userId, createdByName: 'دفع إلكتروني من العميل', createdAt: plan.payments.get(move.from)!.onlineAt };
+      await tx.bookingCollection.create({ data: { ...same, bookingId: move.from, amount: -toSar(move.amount), carriedBookingId: newIds[move.to] } });
+      await tx.bookingCollection.create({ data: { ...same, bookingId: newIds[move.to], amount: toSar(move.amount), carriedBookingId: move.from } });
+    }
+    for (const source of plan.sources) {
+      const payment = plan.payments.get(source.bookingId);
+      if (!payment || source.movedReceived + source.movedWallet === 0) continue;
+      await tx.payment.update({
+        where: { id: payment.id },
+        data: {
+          // A paid payment reads its amount as received; an unpaid one reads its collections, which the rows above corrected.
+          ...(payment.isPaid && { amount: { decrement: toSar(source.movedReceived) } }),
+          walletAmount: { decrement: toSar(source.movedWallet) },
+          walletTransportAmount: { decrement: toSar(source.movedTransport) },
+        },
       });
-      // Kept on each payment, so cancelling the new booking later gives transport-only credit back as such.
-      const transportShares = allocate(halalas(debit.transportAmount), shares.some((value) => value > 0) ? shares : shares.map(() => 1));
-      for (const [index, id] of newIds.entries()) {
-        if (transportShares[index] > 0) await tx.payment.update({ where: { bookingId: id }, data: { walletTransportAmount: toSar(transportShares[index]) } });
-      }
+      if (source.movedWallet > 0) await tx.booking.update({ where: { id: source.bookingId }, data: { walletAmount: { decrement: toSar(source.movedWallet) } } });
     }
     for (const [index, id] of newIds.entries()) {
       await this.events.record(tx, {
@@ -1286,7 +1389,7 @@ export class BranchBookingsService {
         actorId: actor.userId,
         reason: edit.reason,
         before: { references: edit.references },
-        after: { carried: toSar(shares[index]) },
+        after: { carried: toSar(plan.paidByLeg[index]), ...(index === 0 && plan.held > 0 && { held: toSar(plan.held) }) },
       });
     }
     // إسناد التحصيل: the edited booking's collection stays with the same employee, so the new version carries the assignment.
@@ -1350,7 +1453,8 @@ export class BranchBookingsService {
     return Object.keys(missing).length ? tx.user.update({ where: { id: existing.id }, data: missing }) : existing;
   }
 
-  private async summary(groupReference: string) {
+  /** replaced: the bookings an edit replaced, so the screen can ask at once what to do with a difference held for the customer. */
+  private async summary(groupReference: string, replaced?: string[]) {
     const bookings = await this.prisma.booking.findMany({
       where: { groupReference },
       orderBy: { leg: 'asc' },
@@ -1401,6 +1505,7 @@ export class BranchBookingsService {
       total: toSar(total),
       paid: toSar(total - remaining),
       remaining: toSar(remaining),
+      held: replaced?.length ? await this.holds.heldAfter(replaced) : null,
     };
   }
 

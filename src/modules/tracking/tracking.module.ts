@@ -1,6 +1,7 @@
 import { bookingWhere, loadScopeFor } from '../../common/utils/permission-scope.util';
 import { Body, Controller, ForbiddenException, ConflictException, Delete, Get, HttpCode, Injectable, Module, NotFoundException, Param, Post, Put, Req } from '@nestjs/common';
 import { TRIP_STOP_REASON_LABELS } from '../../common/utils/trip-status.util';
+import { TRIP_STAGE_LABELS } from '../../common/utils/trip-stage.util';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
 import { Type } from 'class-transformer';
@@ -383,6 +384,7 @@ class TrackingService {
         departureTime: true,
         arrivalTime: true,
         estimatedArrivalAt: true,
+        stage: true,
         liveStatus: true,
         liveStatusAt: true,
         currentBoardingPointId: true,
@@ -492,6 +494,7 @@ class TrackingService {
             departureTime: true,
             arrivalTime: true,
             tripStatus: true,
+            stage: true,
             liveStatus: true,
             liveStatusAt: true,
             stopReason: true,
@@ -516,10 +519,10 @@ class TrackingService {
     const end = trip.arrivalTime.getTime();
     // Only the crew's word moves the trip: it starts when the supervisor (or the office) starts it, never by the clock.
     const stage =
-      trip.tripStatus === 'CANCELLED' ? 'CANCELLED'
-        : trip.liveStatus === 'ARRIVED' || trip.tripStatus === 'COMPLETED' ? 'ARRIVED'
+      trip.stage === 'CANCELLED' ? 'CANCELLED'
+        : trip.stage === 'EXECUTED' ? 'ARRIVED'
         : trip.liveStatus === 'STOPPED' ? 'STOPPED'
-        : trip.liveStatus === 'ON_ROAD' || trip.liveStatus === 'AT_POINT' ? 'IN_PROGRESS'
+        : trip.stage === 'ON_ROAD' ? 'IN_PROGRESS'
           : 'NOT_STARTED';
 
     // Stop times carry no date, so each is read as the first time that clock comes round after departure; a night trip passes midnight.
@@ -532,14 +535,14 @@ class TrackingService {
     const showContact = stage !== 'ARRIVED' && stage !== 'CANCELLED' && now >= start - contactOpensBeforeHours * HOUR_MS;
     const supervisor = trip.supervisors[0]?.user;
     // Once the crew says the bus has arrived, its position is nobody's business any more.
-    const position = trip.liveStatus === 'ARRIVED' ? null : trip.location;
+    const position = stage === 'ARRIVED' ? null : trip.location;
     const isMine = (point: { id: string; name: string }) => booking.boardingPointId === point.id || booking.boardingPointName === point.name;
     const reached = new Set(trip.statusUpdates.filter((row) => row.status === 'AT_POINT').flatMap((row) => [row.boardingPointId, row.pointName]));
     const points = [...trip.boardingPoints]
       .sort((a, b) => a.time.localeCompare(b.time))
       .map((point) => ({ ...point, isMine: isMine(point), isCurrent: point.id === trip.currentBoardingPointId, reached: reached.has(point.id) || reached.has(point.name) }));
 
-    const hasArrived = trip.liveStatus === 'ARRIVED';
+    const hasArrived = stage === 'ARRIVED';
     const route = [
       ...markPassedLegs(orderRouteLegs(points, stops, trip.destination, trip.departureTime), hasArrived),
       { id: 'destination', kind: 'DESTINATION', name: trip.destination, time: formatRiyadhTime(trip.arrivalTime), isMine: false, isCurrent: hasArrived, isPassed: false },
@@ -586,6 +589,9 @@ class TrackingService {
       },
       boardingPoint: booking.boardingPointName ? { name: booking.boardingPointName, time: booking.boardingPointTime } : null,
       stage,
+      // The one status every screen and program reads, with its Arabic word.
+      tripStage: trip.stage,
+      tripStageLabel: TRIP_STAGE_LABELS[trip.stage],
       liveStatus: trip.liveStatus,
       liveStatusAt: trip.liveStatusAt,
       // An office stop is not explained to passengers; a breakdown or an emergency is.

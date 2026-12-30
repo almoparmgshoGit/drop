@@ -1,4 +1,6 @@
 import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { assertTripUnlocked } from '../../common/utils/trip-account-lock.util';
+import { ENTRY_BOX_INCLUDE, entryPartyName } from '../invoices/trip-entry-payment.util';
 import { CashMovementType, Prisma } from '@prisma/client';
 import { PrismaService } from '../../common/services/prisma.service';
 import { branchLimitOf, FINANCE_ALL_BRANCHES } from '../../common/utils/branch-scope.util';
@@ -438,6 +440,7 @@ export class BranchStatementDetailsService {
     });
     if (!row) throw new NotFoundException('الترحيل غير موجود');
     await this.assertBranch(actor, row.columnKey);
+    await assertTripUnlocked(this.prisma, actor, row.tripId);
     const [postings, bookings] = await Promise.all([
       this.prisma.tripProfitPosting.findMany({ where: { tripId: row.tripId }, orderBy: { postedAt: 'asc' } }),
       this.prisma.booking.findMany({
@@ -583,7 +586,7 @@ export class BranchStatementDetailsService {
     const ofIds = (pick: (row: (typeof rows)[number]) => string | null) => [...new Set(rows.map(pick).filter((value): value is string => !!value))];
     const [generals, entries, fixeds, vouchers, settlements, employees, cashierBoxes] = await Promise.all([
       this.prisma.generalExpense.findMany({ where: { id: { in: ofIds((r) => r.generalExpenseId) } }, select: { id: true, number: true, category: true, description: true, supplierName: true, trip: { select: { tripCode: true } } } }),
-      this.prisma.tripAccountEntry.findMany({ where: { id: { in: ofIds((r) => r.tripAccountEntryId) } }, select: { id: true, supplierName: true, notes: true, category: { select: { name: true } }, trip: { select: { tripCode: true } } } }),
+      this.prisma.tripAccountEntry.findMany({ where: { id: { in: ofIds((r) => r.tripAccountEntryId) } }, select: { id: true, supplierName: true, notes: true, chargedTo: true, category: { select: { name: true } }, ...ENTRY_BOX_INCLUDE } }),
       this.prisma.fixedExpensePayment.findMany({ where: { id: { in: ofIds((r) => r.fixedPaymentId) } }, select: { id: true, period: true, expense: { select: { title: true, lessorName: true } } } }),
       this.prisma.financeVoucher.findMany({ where: { id: { in: ofIds((r) => r.voucherId) } }, select: { id: true, code: true, partyName: true, description: true } }),
       this.prisma.marketerSettlement.findMany({ where: { id: { in: ofIds((r) => r.marketerSettlementId) } }, select: { id: true, number: true, marketer: { select: { name: true, code: true } } } }),
@@ -608,8 +611,9 @@ export class BranchStatementDetailsService {
         reason = e ? join(`مصروف عام #${e.number}`, CATEGORY[e.category] ?? e.category, e.description, e.trip ? `رحلة ${e.trip.tripCode}` : null) : 'مصروف عام';
       } else if (m.tripAccountEntryId) {
         const e = entries.find((row) => row.id === m.tripAccountEntryId);
-        source = e?.supplierName ?? null;
-        reason = e ? join('مصروف رحلة', e.category.name, e.trip ? `رحلة ${e.trip.tripCode}` : null, e.notes) : 'مصروف رحلة';
+        // A payment to a hotel or a bus company names it even when nobody typed it.
+        source = e ? entryPartyName(e) : null;
+        reason = e ? join(e.chargedTo === 'HOTEL' ? 'مدفوع للفندق عن رحلة' : e.chargedTo === 'BUS_COMPANY' ? 'مدفوع لشركة الباصات عن رحلة' : 'مصروف رحلة', e.category.name, e.trip ? `رحلة ${e.trip.tripCode}` : null, e.notes) : 'مصروف رحلة';
       } else if (m.fixedPaymentId) {
         const e = fixeds.find((row) => row.id === m.fixedPaymentId);
         source = e?.expense.lessorName ?? null;

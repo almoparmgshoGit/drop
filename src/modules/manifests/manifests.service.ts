@@ -1,4 +1,5 @@
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { assertTripUnlocked, hiddenTripIds } from '../../common/utils/trip-account-lock.util';
 import { tripClosing } from '../closings/period-lock';
 import { BookingStatus, Prisma } from '@prisma/client';
 import { NotificationsService } from '../../common/services/notifications.service';
@@ -15,11 +16,13 @@ import { PermissionScope, ScopeUser, bookingInScope, bookingWhere, canReachTrip,
 import { riyadhDate, riyadhDayRange } from '../../common/utils/time.util';
 import { boardingCities, isMultiCity, routeDestinations } from '../../common/utils/route.util';
 import { POINT_AREA_SELECT, bookingRoute, cityRank, returnRideRoute } from '../../common/utils/booking-route.util';
-import { allocate, toHalalas, toSar } from '../bookings/bookings.service';
+import { shareLayers, shareWhole } from '../../common/utils/money-split.util';
+import { toHalalas, toSar } from '../bookings/bookings.service';
 import { compareSeats } from '../../common/utils/seat-label.util';
 import { RUNNING_EXPENSES_SELECT, runningExpenses } from '../invoices/trip-accounts.service';
 import { EXPENSE_CATEGORY_LABELS } from '../closings/general-expenses.service';
 import { journeyCodeOf } from '../../common/utils/trip-code.util';
+import { tripStageView } from '../../common/utils/trip-stage.util';
 import { PROFILE_ACCOUNT_SELECT, PROFILE_PASSENGER_SELECT, passengerProfiles } from '../../common/utils/passenger-profile.util';
 
 export type ManifestActor = ScopeUser & { userId: string; permissions: string[] };
@@ -31,7 +34,7 @@ const ON_MANIFEST: BookingStatus[] = ['CONFIRMED', 'BOARDED', 'PENDING_CANCELLAT
 
 type PaymentChannel = 'cash' | 'network' | 'transfer';
 const CHANNEL_BY_METHOD: Record<string, PaymentChannel> = { cash: 'cash', transfer: 'transfer', mada: 'network', card: 'network', network: 'network' };
-const CHANNEL_BY_COLLECTION: Record<string, PaymentChannel> = { CASH: 'cash', NETWORK: 'network', TRANSFER: 'transfer' };
+const CHANNEL_BY_COLLECTION: Record<string, PaymentChannel> = { CASH: 'cash', NETWORK: 'network', TRANSFER: 'transfer', ONLINE: 'network' };
 
 const SOURCE_LABELS: Record<string, string> = { APP: 'التطبيق', BRANCH: 'الفرع' };
 
@@ -333,6 +336,7 @@ export class ManifestsService {
         arrivalTime: trip.arrivalTime,
         tripStatus: trip.tripStatus,
         executedAt: trip.executedAt,
+        ...tripStageView(trip),
         bookingType: trip.bookingType,
         busType: trip.busType,
         totalSeats: trip.totalSeats,
@@ -466,13 +470,15 @@ export class ManifestsService {
    * and their sums together. Either leg opens it; a way back cancelled with nothing sold on it is left out.
    */
   async getJourneyInventory(actor: ManifestActor, tripId: string) {
-    const LEG = { id: true, tripCode: true, origin: true, destination: true, departureTime: true, tripStatus: true, codeNumber: true, codePeriod: true, _count: { select: { bookings: true } } } as const;
+    const LEG = { id: true, tripCode: true, origin: true, destination: true, departureTime: true, tripStatus: true, stage: true, codeNumber: true, codePeriod: true, _count: { select: { bookings: true } } } as const;
     const trip = await this.prisma.trip.findUnique({
       where: { id: tripId },
       select: { ...LEG, ownerCityId: true, reverseTrip: { select: LEG }, reverseOf: { select: { ...LEG, reverseTrip: { select: LEG } } } },
     });
     if (!trip) throw new NotFoundException('الرحلة غير موجودة');
     await this.assertTripInReach(actor, trip);
+    // جرد الرحلة is the account's money: a locked account keeps it shut too.
+    await assertTripUnlocked(this.prisma, actor, tripId, { opening: true });
     const scope = await this.visibleBranch(actor, INVENTORY_SCOPE_KEYS);
     const outbound = trip.reverseOf ?? trip;
     const back = trip.reverseOf ? trip : trip.reverseTrip;
@@ -560,6 +566,7 @@ export class ManifestsService {
         destination: leg.destination,
         departureTime: leg.departureTime,
         tripStatus: leg.tripStatus,
+        stage: leg.stage,
         ...inventories[index],
       })),
       places: [...places.values()].map((p) => ({ place: p.place, cash: toSar(p.cash), network: toSar(p.network), transfer: toSar(p.transfer), wallet: toSar(p.wallet), total: toSar(p.total) })),
@@ -596,6 +603,7 @@ export class ManifestsService {
     const trip = await this.prisma.trip.findUnique({ where: { id: tripId }, select: { ownerCityId: true } });
     if (!trip) throw new NotFoundException('Trip not found');
     await this.assertTripInReach(actor, trip);
+    await assertTripUnlocked(this.prisma, actor, tripId, { opening: true });
     return this.inventoryOf(tripId, await this.visibleBranch(actor, INVENTORY_SCOPE_KEYS));
   }
 
@@ -630,6 +638,7 @@ export class ManifestsService {
             totalPrice: true,
             refundAmount: true,
             externalRefunded: true,
+            heldForCustomer: true,
             groupReference: true,
             payment: { select: { amount: true, walletAmount: true, status: true, method: true, waivedAmount: true } },
             collections: { select: { amount: true, method: true, createdByName: true } },
@@ -676,7 +685,7 @@ export class ManifestsService {
       if (booking.status === 'CANCELLED') {
         // Whatever was not refunded stays with the company even though the seats went back on sale.
         const cashRefunded = booking.cashMovements.reduce((sum, row) => sum + toHalalas(row.amount), 0);
-        totals.retained += Math.max(0, online + wallet - toHalalas(booking.refundAmount ?? 0) - toHalalas(booking.externalRefunded) - cashRefunded);
+        totals.retained += Math.max(0, online + wallet - toHalalas(booking.refundAmount ?? 0) - toHalalas(booking.externalRefunded) - toHalalas(booking.heldForCustomer) - cashRefunded);
         continue;
       }
 
@@ -692,15 +701,13 @@ export class ManifestsService {
         byChannel[CHANNEL_BY_METHOD[booking.payment?.method ?? ''] ?? 'network'] = moneyIn;
       }
       const weights = passengerWeights(booking);
-      const prices = allocate(toHalalas(booking.totalPrice), weights);
-      const cashShares = allocate(byChannel.cash, weights);
-      const networkShares = allocate(byChannel.network, weights);
-      const transferShares = allocate(byChannel.transfer, weights);
-      const walletShares = allocate(wallet, weights);
-      const salaryShares = allocate(closure.salaryDeducted, weights);
-      const waivedShares = allocate(closure.waived, weights);
+      const prices = shareWhole(toHalalas(booking.totalPrice), weights);
+      const [cashShares, networkShares, transferShares, walletShares, salaryShares, waivedShares] = shareLayers(
+        [byChannel.cash, byChannel.network, byChannel.transfer, wallet, closure.salaryDeducted, closure.waived],
+        weights,
+      );
       // The stay carried on this booking, inside its price: each traveller's share, so the sheet can show the ticket and the stay apart.
-      const housingShares = allocate(Math.min(toHalalas(booking.housingAmount ?? 0), toHalalas(booking.totalPrice)), weights);
+      const housingShares = shareWhole(Math.min(toHalalas(booking.housingAmount ?? 0), toHalalas(booking.totalPrice)), weights);
       const place = booking.branch?.name ?? SOURCE_LABELS[booking.source] ?? 'غير محدد';
       const tally = places.get(place) ?? { place, cash: 0, network: 0, transfer: 0, wallet: 0 };
       // Staff collections name their collector; an app payment and the wallet go to whoever made the booking, else the app.
@@ -921,6 +928,7 @@ export class ManifestsService {
         destination: true,
         departureTime: true,
         tripStatus: true,
+        stage: true,
         totalSeats: true,
         financeClosedAt: true,
         reverseOf: { select: { id: true, financeClosedAt: true } },
@@ -955,13 +963,16 @@ export class ManifestsService {
         cashHanded: sum(cash.filter((row) => row.handedAt)),
       };
     };
+    const hidden = await hiddenTripIds(this.prisma, actor);
     return trips.map(({ reverseOf, custodies, financeClosedAt, ...trip }) => ({
       ...trip,
+      /** Its account is locked to the caller: the trip shows, its money does not. */
+      locked: hidden.has(trip.id),
       closedAt: reverseOf ? reverseOf.financeClosedAt : financeClosedAt,
       /** The journey's account is kept, and closed, on its way there. */
       accountTripId: reverseOf?.id ?? trip.id,
-      boarding: boardingOf(trip.id),
-      custodies: custodies.map((row) => ({
+      boarding: hidden.has(trip.id) ? null : boardingOf(trip.id),
+      custodies: (hidden.has(trip.id) ? [] : custodies).map((row) => ({
         number: row.number,
         recipientName: row.recipientName,
         purpose: row.purpose,

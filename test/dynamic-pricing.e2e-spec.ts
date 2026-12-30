@@ -118,7 +118,7 @@ describe('Flexible pricing (e2e)', () => {
     expect(seatPricing({ ...base, departureTime: new Date(friday.getTime() - 2 * DAY_MS), pricingRules: weekend }, now).price).toBe(9500);
     const late = { enabled: true, lastMinute: { withinHours: 24, adjustPercent: 25 } };
     expect(seatPricing({ ...base, departureTime: new Date(now.getTime() + 5 * 60 * 60 * 1000), pricingRules: late }, now).price).toBe(12500);
-    // A package's trip never moves.
-    expect(seatPricing({ ...base, packageId: 'p', pricingRules: weekend }, now).price).toBe(10000);
+    // A trip on a package still sells as an ordinary trip at its own moving price; only a package booking is priced by the package.
+    expect(seatPricing({ ...base, packageId: 'p', pricingRules: weekend }, now).price).toBe(11500);
   });
 });

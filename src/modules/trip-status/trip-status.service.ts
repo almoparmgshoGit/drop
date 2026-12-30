@@ -6,6 +6,8 @@ import { NotificationsService } from '../../common/services/notifications.servic
 import { RealtimeService } from '../../common/services/realtime.service';
 import { cityTripWhere, servedCity, tripInCity } from '../../common/utils/branch-city.util';
 import { inTravelOrder } from '../../common/utils/trip-route.util';
+import { fillContractRent } from '../../common/utils/contract-rent.util';
+import { recordTripStage, STAGE_LOG_SELECT, stageLogView } from '../../common/utils/trip-stage.util';
 import { ACTION_PERMISSION, TRIP_STATUS_SELECT, TripStatusAction, TripStatusTrip, tripStatusActions, tripStatusView } from '../../common/utils/trip-status.util';
 import { TripsService } from '../trips/trips.service';
 import { UpdateTripDto } from '../trips/trips.dto';
@@ -29,6 +31,8 @@ export interface ApplyTripStatusInput {
 }
 
 const HISTORY_LIMIT = 30;
+/** Marked executed later than this after its arrival, it is the office tidying the record: the crew is not told. */
+const LATE_RECORD_MS = 12 * 3_600_000;
 const DAY_MS = 24 * 3_600_000;
 const TRAVELLING = ['CONFIRMED', 'BOARDED', 'PENDING_CANCELLATION_REVIEW'] as const;
 
@@ -85,7 +89,7 @@ export class TripStatusService {
   async get(actor: Actor, id: string) {
     await this.assertReach(actor, id);
     const trip = await this.read(id);
-    const [details, points, history, trackingGraceHours] = await Promise.all([
+    const [details, points, history, stageLog, trackingGraceHours] = await Promise.all([
       this.prisma.trip.findUniqueOrThrow({
         where: { id },
         select: {
@@ -103,6 +107,7 @@ export class TripStatusService {
         take: HISTORY_LIMIT,
         select: { id: true, status: true, pointName: true, actorName: true, createdAt: true },
       }),
+      this.prisma.tripStageLog.findMany({ where: { tripId: id }, orderBy: { createdAt: 'desc' }, take: HISTORY_LIMIT, select: STAGE_LOG_SELECT }),
       this.appSettings.number('trackingClosesAfterHours'),
     ]);
     return {
@@ -113,7 +118,9 @@ export class TripStatusService {
       activeBookings: details._count.bookings,
       currentBoardingPointId: details.currentBoardingPointId,
       boardingPoints: inTravelOrder(points),
+      /** Where the crew reported the bus; the status itself is in stageLog. */
       history,
+      stageLog: stageLog.map(stageLogView),
     };
   }
 
@@ -125,7 +132,7 @@ export class TripStatusService {
       scope === 'upcoming'
         ? { departureTime: { gt: new Date(now.getTime() + DAY_MS), lt: new Date(now.getTime() + 7 * DAY_MS) }, tripStatus: { in: ['DRAFT', 'PUBLISHED'] } }
         : scope === 'recent'
-          ? { departureTime: { gt: new Date(now.getTime() - 7 * DAY_MS), lt: now }, tripStatus: { in: ['COMPLETED', 'CANCELLED'] } }
+          ? { departureTime: { gt: new Date(now.getTime() - 7 * DAY_MS), lt: now }, stage: { in: ['EXECUTED', 'CANCELLED'] } }
           : {
               tripStatus: 'PUBLISHED',
               OR: [
@@ -196,6 +203,9 @@ export class TripStatusService {
       case 'ARRIVED':
         await this.tickets.updateLiveStatus(actor, id, input.action, undefined, { fromOffice: true });
         break;
+      case 'EXECUTE':
+        await this.execute(actor, id, name);
+        break;
       case 'STOP':
         await this.tickets.stopTrip(actor, id, { reason: input.stopReason ?? 'OFFICE', note: input.note });
         break;
@@ -228,6 +238,31 @@ export class TripStatusService {
   }
 
   /**
+   * Marks a trip executed that ran without the crew recording it. The road goes to its end with it, so no screen still says
+   * it has not started. Passengers get no arrival message: the bus may have arrived long ago.
+   */
+  private async execute(actor: Actor, id: string, name: string | null) {
+    await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT "id" FROM "Trip" WHERE "id" = ${id} FOR UPDATE`;
+      const trip = await tx.trip.findUniqueOrThrow({ where: { id }, select: { tripStatus: true, liveStatus: true, departureTime: true, arrivalTime: true, estimatedArrivalAt: true } });
+      const now = new Date();
+      if (trip.tripStatus !== 'PUBLISHED' || !['NOT_STARTED', 'STOPPED'].includes(trip.liveStatus)) throw new ConflictException('تغيّرت حالة هذه الرحلة، حدّث الصفحة');
+      if (trip.departureTime > now) throw new ConflictException('لا يمكن تسجيل رحلة منفذة قبل موعد انطلاقها');
+      await tx.trip.update({
+        where: { id },
+        data: { tripStatus: 'COMPLETED', liveStatus: 'ARRIVED', liveStatusAt: now, currentBoardingPointId: null, stopReason: null, stopNote: null },
+      });
+      await fillContractRent(tx, { id });
+      await tx.tripStatusUpdate.create({ data: { tripId: id, status: 'ARRIVED', actorId: actor.userId, actorName: name } });
+      await recordTripStage(tx, [id]);
+      this.realtime.tripChanged(id);
+      if (now.getTime() - (trip.estimatedArrivalAt ?? trip.arrivalTime).getTime() < LATE_RECORD_MS) {
+        await this.notifications.toTripCrew(tx, 'CREW_TRIP_STATUS_CHANGED', id, { exceptUserId: actor.userId, extra: { senderName: name, currentPoint: 'سُجّلت الرحلة منفذة' } });
+      }
+    }, { maxWait: 10_000, timeout: 30_000 });
+  }
+
+  /**
    * Takes back a start made by mistake: the trip is as if it never started, so the crew starts it again from the app or the
    * office from here, and the app sells it again until it leaves. Refused once anyone has boarded, since their boarding hangs
    * on the bus having left.
@@ -250,6 +285,7 @@ export class TripStatusService {
         data: { liveStatus: 'NOT_STARTED', liveStatusAt: new Date(), currentBoardingPointId: null, stopReason: null, stopNote: null },
       });
       await tx.tripStatusUpdate.create({ data: { tripId: id, status: 'NOT_STARTED', actorId: actor.userId, actorName: name } });
+      await recordTripStage(tx, [id], { note: 'التراجع عن بدء الرحلة' });
       this.realtime.tripChanged(id);
       await this.notifications.toTripCrew(tx, 'CREW_TRIP_STATUS_CHANGED', id, {
         exceptUserId: actor.userId,
@@ -265,12 +301,16 @@ export class TripStatusService {
       const trip = await tx.trip.findUniqueOrThrow({ where: { id }, select: { tripStatus: true, liveStatus: true, financeClosedAt: true } });
       if (trip.tripStatus !== 'COMPLETED' || trip.liveStatus !== 'ARRIVED') throw new ConflictException('هذه الرحلة لم تُسجَّل واصلة');
       if (trip.financeClosedAt) throw new ConflictException('أُقفل حساب هذه الرحلة، فلا يمكن إعادتها جارية');
-      await tx.trip.update({ where: { id }, data: { tripStatus: 'PUBLISHED', liveStatus: 'ON_ROAD', liveStatusAt: new Date(), currentBoardingPointId: null } });
-      await tx.tripStatusUpdate.create({ data: { tripId: id, status: 'ON_ROAD', actorId: actor.userId, actorName: name } });
+      // One marked executed without ever being recorded on the road goes back to open, not to a road it was never on.
+      const moved = await tx.tripStatusUpdate.count({ where: { tripId: id, status: { in: ['AT_POINT', 'ON_ROAD'] } } });
+      const liveStatus = moved > 0 ? ('ON_ROAD' as const) : ('NOT_STARTED' as const);
+      await tx.trip.update({ where: { id }, data: { tripStatus: 'PUBLISHED', liveStatus, liveStatusAt: new Date(), currentBoardingPointId: null } });
+      await tx.tripStatusUpdate.create({ data: { tripId: id, status: liveStatus, actorId: actor.userId, actorName: name } });
+      await recordTripStage(tx, [id], { note: 'التراجع عن الوصول' });
       this.realtime.tripChanged(id);
       await this.notifications.toTripCrew(tx, 'CREW_TRIP_STATUS_CHANGED', id, {
         exceptUserId: actor.userId,
-        extra: { senderName: name, currentPoint: 'أُلغي تسجيل الوصول، الرحلة في الطريق' },
+        extra: { senderName: name, currentPoint: moved > 0 ? 'أُلغي تسجيل الوصول، الرحلة في الطريق' : 'أُلغي تسجيل التنفيذ، الرحلة مفتوحة' },
       });
     });
   }

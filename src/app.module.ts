@@ -50,6 +50,7 @@ import { CashModule } from './modules/cash/cash.module';
 import { BranchesModule } from './modules/branches/branches.module';
 import { InvoicesModule } from './modules/invoices/invoices.module';
 import { PaymentsModule } from './modules/payments/payments.module';
+import { CustomerHoldsModule } from './modules/customer-holds/customer-holds.module';
 import { TripReportsModule } from './modules/trip-reports/trip-reports.module';
 import { TripRoadLogModule } from './modules/trip-road-log/trip-road-log.module';
 import { CrewReadinessModule } from './modules/crew-readiness/crew-readiness.module';
@@ -130,6 +131,7 @@ import { AppUpdatesModule } from './modules/app-updates/app-updates.module';
     BranchesModule,
     InvoicesModule,
     PaymentsModule,
+    CustomerHoldsModule,
     TripReportsModule,
     TripRoadLogModule,
     CrewReadinessModule,

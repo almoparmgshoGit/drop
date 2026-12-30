@@ -3,7 +3,7 @@ import * as request from 'supertest';
 import { BookingCancellationService } from '../src/common/services/booking-cancellation.service';
 import { PrismaService } from '../src/common/services/prisma.service';
 import { ManifestsService } from '../src/modules/manifests/manifests.service';
-import { API, createStaff, createTestApp, loginPassenger, loginStaff, nextPhone, resetDatabase, tripPayload } from './helpers';
+import { API, cashierKeys, createStaff, createTestApp, loginPassenger, loginStaff, nextPhone, openCashierBox, resetDatabase, tripPayload } from './helpers';
 
 let keyCounter = 0;
 const key = () => `collect-key-${++keyCounter}`;
@@ -26,6 +26,13 @@ describe('Remaining balances and collection', () => {
     request(http()).post(`${API}/collections/bookings/${bookingId}`).set(auth).send({ method: 'NETWORK', amount: 10, idempotencyKey: key(), ...body });
   const openDrawer = (id = branchId, openingBalance = 100) => request(http()).post(`${API}/cash/branches/${id}/sessions`).set(admin.auth).send({ openingBalance }).expect(201);
   const drawer = async (id = branchId) => (await request(http()).get(`${API}/cash/branches/${id}/overview`).set(admin.auth).expect(200)).body.lines;
+  /** The branch's main box opened, and all its cash floated to the admin's own cashier box: booking cash goes through that one only. */
+  const openBox = async (openingBalance = 100) => {
+    await openDrawer(branchId, openingBalance);
+    await prisma.user.update({ where: { id: adminUser.id }, data: { branchId } });
+    await openCashierBox(app, admin.auth, branchId, adminUser.id, openingBalance);
+  };
+  const box = async () => (await request(http()).get(`${API}/cash/branches/${branchId}/overview`).set(admin.auth).expect(200)).body.cashierBoxes[0].lines;
   const makeTrip = async (daysAhead = 2) => {
     const trip = (await request(http()).post(`${API}/trips`).set(admin.auth).send(tripPayload()).expect(201)).body;
     const departureTime = new Date(Date.now() + daysAhead * DAY);
@@ -65,7 +72,7 @@ describe('Remaining balances and collection', () => {
     otherBranchId = (await prisma.branch.create({ data: { name: 'فرع العليا' } })).id;
     await prisma.rank.upsert({
       where: { id: 'test-collect-staff' },
-      create: { id: 'test-collect-staff', name: 'test-collect-staff', role: 'STAFF', jobId: 'job-office', permissions: ['collections.view', 'collections.collect'] },
+      create: { id: 'test-collect-staff', name: 'test-collect-staff', role: 'STAFF', jobId: 'job-office', permissions: cashierKeys(['collections.view', 'collections.collect']) },
       update: {},
     });
     collectorUser = await createStaff(prisma, 'STAFF', nextPhone(), 'test-collect-staff');
@@ -118,7 +125,7 @@ describe('Remaining balances and collection', () => {
 
   describe('collecting', () => {
     it('takes part payments across methods until the booking is paid', async () => {
-      await openDrawer();
+      await openBox();
       const booking = await makeBooking({ due: 100 });
       await collect(booking.id, { method: 'CASH', amount: 40, branchId }).expect(201);
       let row = (await list()).items[0];
@@ -133,12 +140,13 @@ describe('Remaining balances and collection', () => {
     });
 
     it('puts only cash in the drawer', async () => {
-      await openDrawer();
+      await openBox();
       const booking = await makeBooking({ due: 100 });
       await collect(booking.id, { method: 'NETWORK', amount: 30 }).expect(201);
-      expect((await drawer()).expected).toBe(100);
+      expect((await box()).expected).toBe(100);
       await collect(booking.id, { method: 'CASH', amount: 30, branchId }).expect(201);
-      expect(await drawer()).toMatchObject({ receipts: 30, expected: 130 });
+      expect(await box()).toMatchObject({ receipts: 30, expected: 130 });
+      expect(await drawer()).toMatchObject({ receipts: 0, expected: 0 });
     });
 
     it('needs an open drawer for cash, and rolls everything back without one', async () => {
@@ -146,7 +154,10 @@ describe('Remaining balances and collection', () => {
       const refused = await collect(booking.id, { method: 'CASH', branchId }).expect(409);
       expect(refused.body.message).toContain('الصندوق');
       expect(await prisma.bookingCollection.count()).toBe(0);
-      await prisma.cashSession.create({ data: { branchId, businessDate: new Date('2026-01-01T00:00:00Z'), openingBalance: 0, openedById: adminUser.id } });
+      const main = await prisma.cashSession.create({ data: { branchId, businessDate: new Date('2026-01-01T00:00:00Z'), openingBalance: 0, openedById: adminUser.id } });
+      await collect(booking.id, { method: 'CASH', branchId }).expect(409);
+      // Nor does their own box, once left open from an earlier day.
+      await prisma.cashSession.create({ data: { branchId, kind: 'CASHIER', holderId: adminUser.id, mainSessionId: main.id, businessDate: new Date('2026-01-01T00:00:00Z'), openingBalance: 0, openedById: adminUser.id } });
       await collect(booking.id, { method: 'CASH', branchId }).expect(409);
       expect(await prisma.bookingCollection.count()).toBe(0);
     });
@@ -162,14 +173,14 @@ describe('Remaining balances and collection', () => {
     });
 
     it('records a repeated submit of the same form once', async () => {
-      await openDrawer();
+      await openBox();
       const booking = await makeBooking();
       const idempotencyKey = key();
       const body = { method: 'CASH', amount: 25, branchId, idempotencyKey };
       const first = await collect(booking.id, body).expect(201);
       const second = await collect(booking.id, body).expect(201);
       expect(second.body.id).toBe(first.body.id);
-      expect((await drawer()).receipts).toBe(25);
+      expect((await box()).receipts).toBe(25);
     });
 
     it('refuses paid, cancelled and under-review bookings', async () => {
@@ -256,6 +267,21 @@ describe('Remaining balances and collection', () => {
       await request(http()).get(`${API}/collections?period=forever`).set(admin.auth).expect(400);
     });
 
+    it('waits for a decision once the trip is over, then shows the booking closed by it', async () => {
+      const past = await makeTrip(-3);
+      const booking = await makeBooking({ trip: past, due: 80 });
+      const rowOf = async (query: string) => (await list(query)).items.find((row: { id: string }) => row.id === booking.id);
+      expect((await rowOf('?period=overdue')).awaitingDecision).toBe(false);
+
+      await prisma.trip.update({ where: { id: past }, data: { tripStatus: 'COMPLETED' } });
+      expect(await rowOf('?period=overdue')).toMatchObject({ awaitingDecision: true, remaining: 80, decision: null });
+
+      await request(http()).post(`${API}/collections/uncollected/${booking.id}/decide`).set(admin.auth).send({ mode: 'WAIVE' }).expect(201);
+      expect(await rowOf('?period=overdue')).toBeUndefined();
+      expect(await rowOf('?period=overdue&decided=1')).toMatchObject({ awaitingDecision: false, remaining: 0, decision: { mode: 'WAIVE', waived: 80 } });
+      expect((await list('?period=overdue&decided=1')).summary.remaining).toBe(0);
+    });
+
     it('leaves cancelled bookings out of every figure', async () => {
       await makeBooking({ bookingStatus: 'CANCELLED', due: 500 });
       expect((await list()).summary).toMatchObject({ remaining: 0, count: 0, collected: 0, rate: null, nearest: null });
@@ -269,7 +295,9 @@ describe('Remaining balances and collection', () => {
       await collect(booking.id, { amount: 30 }).expect(201);
       await expect(prisma.$transaction((tx) => cancellation.cancel(tx, booking.id, { refundAmount: 51 }))).rejects.toThrow(/50/);
       const cancelled = await prisma.$transaction((tx) => cancellation.cancel(tx, booking.id));
-      expect(Number(cancelled.refundAmount)).toBe(50);
+      // The 20 paid from the wallet returned to it; the 30 received waits for the customer.
+      expect(Number(cancelled.refundAmount)).toBe(20);
+      expect(Number(cancelled.heldForCustomer)).toBe(30);
     });
 
     it('refunds nothing for a booking nobody paid', async () => {
@@ -280,7 +308,7 @@ describe('Remaining balances and collection', () => {
     });
 
     it('splits the trip inventory by how the money really came in', async () => {
-      await openDrawer();
+      await openBox();
       const manifests = app.get(ManifestsService);
       const booking = await makeBooking({ due: 100 });
       await makeBooking({ due: 70 });
@@ -292,7 +320,7 @@ describe('Remaining balances and collection', () => {
     });
 
     it('keeps retained money honest after a cash refund', async () => {
-      await openDrawer();
+      await openBox();
       const manifests = app.get(ManifestsService);
       const cancellation = app.get(BookingCancellationService);
       const booking = await makeBooking({ due: 100 });

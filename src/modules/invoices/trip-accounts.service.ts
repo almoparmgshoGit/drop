@@ -1,11 +1,12 @@
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
-import { AccountCategoryGroup, AccountParty, EntrySettlement, Prisma, TripStatus } from '@prisma/client';
+import { AccountCategoryGroup, AccountParty, EntrySettlement, Prisma, TripStage, TripStatus } from '@prisma/client';
 import { InvoiceLedgerService } from '../../common/services/invoice-ledger.service';
 import { PrismaService } from '../../common/services/prisma.service';
 import { vatInside } from '../../common/utils/invoice.util';
-import { halalas, hotelBookingCost, hotelCostByType, MONEY_COLLECTION_METHODS, netBookingFigures } from '../../common/utils/payment.util';
+import { halalas, hotelBookingCost, hotelCostByType, MONEY_COLLECTION_METHODS, MoneyCollectionMethod, netBookingFigures } from '../../common/utils/payment.util';
 import { riyadhDate, riyadhDayRange, riyadhDaysRange, riyadhMonthRange } from '../../common/utils/time.util';
 import { journeyCodeOf } from '../../common/utils/trip-code.util';
+import { journeyStage, tripStageView } from '../../common/utils/trip-stage.util';
 import { legOwed } from '../../common/utils/journey-money.util';
 import { fillContractRent } from '../../common/utils/contract-rent.util';
 import { CashActor, CashService, readInvoiceFiles, UploadedInvoice } from '../cash/cash.service';
@@ -16,6 +17,8 @@ import { cityTripWhere, servedCity } from '../../common/utils/branch-city.util';
 import { branchLimitOf, FINANCE_ALL_BRANCHES, ScopedActor } from '../../common/utils/branch-scope.util';
 import { assertCityMonthOpen } from '../closings/period-lock';
 import { loadCityAccess, scopedCityIds } from '../../common/utils/city-scope.util';
+import { assertTripUnlocked, hiddenJourneyIds } from '../../common/utils/trip-account-lock.util';
+import { ENTRY_BOX_INCLUDE, ENTRY_METHOD_LABELS, entryMethodOf, entryPartyName } from './trip-entry-payment.util';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const BY_TRIP_LIMIT = 100;
@@ -31,6 +34,9 @@ const ACCOUNT_SELECT = {
   departureTime: true,
   tripStatus: true,
   executedAt: true,
+  stage: true,
+  stageAt: true,
+  stageByName: true,
   financeClosedAt: true,
   financeClosedByName: true,
   totalSeats: true,
@@ -55,6 +61,7 @@ const ACCOUNT_SELECT = {
       collectionAssigneeName: true,
       collectionAssignee: { select: { name: true } },
       externalRefunded: true,
+      heldForCustomer: true,
       cashMovements: { where: { type: 'BOOKING_REFUND' as const }, select: { amount: true } },
       _count: { select: { passengers: { where: { cancelled: false } } } },
       /** دمج رحلتين: a merge that kept the money on the merged trip counts this booking there, not on the bus it now rides. */
@@ -214,6 +221,7 @@ const JOURNEY_SELECT = {
   ...ACCOUNT_SELECT,
   codeNumber: true,
   codePeriod: true,
+  accountLock: { select: { tripId: true } },
   reverseTrip: { select: ACCOUNT_SELECT },
 } satisfies Prisma.TripSelect;
 
@@ -394,14 +402,14 @@ function legsOf(trip: AccountTrip & { reverseTrip: AccountTrip | null }) {
   return counts ? [trip, back] : [trip];
 }
 
-/** A leg is over once executed (an hour after departure), completed, or cancelled. */
-const legEnded = (leg: { executedAt: Date | null; tripStatus: TripStatus }) => !!leg.executedAt || leg.tripStatus === 'COMPLETED' || leg.tripStatus === 'CANCELLED';
-const ENDED_LEG: Prisma.TripWhereInput = { OR: [{ executedAt: { not: null } }, { tripStatus: { in: ['COMPLETED', 'CANCELLED'] } }] };
+/** A leg is over once its one status is منفذة or ملغاة: the same word every other screen shows, not boarding having closed. */
+const legEnded = (leg: { stage: TripStage }) => leg.stage === 'EXECUTED' || leg.stage === 'CANCELLED';
+const ENDED_LEG: Prisma.TripWhereInput = { stage: { in: ['EXECUTED', 'CANCELLED'] } };
 
 export type ClosingState = 'OPEN' | 'AWAITING_CLOSE' | 'CLOSED';
 
 /** Where a DR journey is in its financial closing: still running, executed and waiting for the office to close it, or closed. */
-function closingOf(outbound: { financeClosedAt: Date | null }, legs: { executedAt: Date | null; tripStatus: TripStatus }[]): ClosingState {
+function closingOf(outbound: { financeClosedAt: Date | null }, legs: { stage: TripStage }[]): ClosingState {
   if (outbound.financeClosedAt) return 'CLOSED';
   return legs.every(legEnded) ? 'AWAITING_CLOSE' : 'OPEN';
 }
@@ -465,6 +473,24 @@ function daysRange(from: string, to: string) {
   return range;
 }
 
+/** What closing a journey reads from each of its legs. */
+const JOURNEY_LEG_SELECT = { id: true, tripCode: true, stage: true, tripStatus: true, busRentalPrice: true, bus: { select: { officeId: true } } } satisfies Prisma.TripSelect;
+
+/** An empty rent was never recorded; a zero was (a bus with no rent). A cancelled leg owes none. */
+export const rentMissing = (leg: { tripStatus: TripStatus; busRentalPrice: Prisma.Decimal | null }) => leg.tripStatus !== 'CANCELLED' && leg.busRentalPrice === null;
+
+/** A closing without the bus rent posts a profit that is not there, so it waits until the rent of every leg is recorded. */
+export function assertRentRecorded(legs: { tripCode: string; tripStatus: TripStatus; busRentalPrice: Prisma.Decimal | null }[]) {
+  const missing = legs.filter(rentMissing).map((leg) => leg.tripCode);
+  if (missing.length) {
+    throw new ConflictException(`لا يُغلق حساب الرحلة ماليًا قبل تسجيل إيجار الباص (${missing.join('، ')})؛ سجّل الإيجار، أو «بلا إيجار» إن كان الباص ملكًا للشركة`);
+  }
+}
+
+/** Paid lines with no payment method: recorded before it was asked for of every party. */
+const WITHOUT_METHOD = { voidedAt: null, method: null, settlement: { not: 'DUE_MONTH_END' }, category: { group: { not: 'INCOME' } } } satisfies Prisma.TripAccountEntryWhereInput;
+const WITHOUT_METHOD_LIMIT = 300;
+
 @Injectable()
 export class TripAccountsService {
   constructor(
@@ -474,16 +500,30 @@ export class TripAccountsService {
   ) {}
 
   /**
-   * The box an office trip expense paid in cash leaves: the recorder's own open cashier box, else the main box of their
-   * branch when they run it. Null when they hold no box (an accountant recording it after the fact): nothing moves then.
+   * The box a trip expense paid in cash leaves, whoever it was paid to: the recorder's own open cashier box, else the main
+   * box of their branch when they run it. With no box the cash would leave nowhere, so it is refused and they say how it was
+   * really paid.
    */
   private async entryDrawer(tx: Prisma.TransactionClient, actor: CashActor) {
     const own = await tx.cashSession.findFirst({ where: { holderId: actor.userId, kind: 'CASHIER', status: 'OPEN' }, select: { branchId: true } });
     const branchId = own?.branchId ?? (await tx.user.findUnique({ where: { id: actor.userId }, select: { branchId: true } }))?.branchId;
-    return branchId ? this.cash.generalExpenseDrawer(tx, actor, branchId) : null;
+    const box = branchId ? await this.cash.generalExpenseDrawer(tx, actor, branchId) : null;
+    if (!box) throw new ConflictException('ليس لك صندوق مفتوح ليُخصم منه المبلغ النقدي؛ افتح صندوقك أولًا، أو اختر شبكة أو تحويل إن دُفع بهما');
+    return box;
   }
 
-  async list(query: TripAccountsQuery, actor?: ScopedActor) {
+  /**
+   * The accounts page: a locked journey the caller may not see keeps its row, with its number and the lock only, and counts
+   * in no total. The other reports read list() itself, with the journeys to leave out.
+   */
+  async listFor(query: TripAccountsQuery, actor: ScopedActor) {
+    const { hiddenTrips, ...data } = await this.list(query, actor, await hiddenJourneyIds(this.prisma, actor));
+    const items = [...data.items.map((item) => ({ ...item, hidden: false as const })), ...hiddenTrips.map((trip) => ({ ...trip, hidden: true as const, locked: true }))];
+    return { ...data, items: items.sort((a, b) => a.departureTime.getTime() - b.departureTime.getTime()) };
+  }
+
+  /** hidden: the journeys (their way there's ids) whose figures are left out everywhere, named apart in hiddenTrips. */
+  async list(query: TripAccountsQuery, actor?: ScopedActor, hidden: ReadonlySet<string> = new Set()) {
     // «نطاق المدن»: an employee sees the accounts of their cities' trips only.
     const cities = actor?.userId ? await servedCity(this.prisma, actor) : null;
     // The trips their cities own (or the one city asked for, checked).
@@ -528,11 +568,16 @@ export class TripAccountsService {
     // "By trip" fetches the latest trips (newest first, capped), then lists them oldest → newest like every other view.
     if (view === 'trip') trips.reverse();
     await withMergeMoney(this.prisma, trips);
-    const rows = trips.map((trip) => ({ trip, legs: legsOf(trip), figures: journeyFigures(legsOf(trip)) }));
+    const rows = trips.filter((trip) => !hidden.has(trip.id)).map((trip) => ({ trip, legs: legsOf(trip), figures: journeyFigures(legsOf(trip)) }));
     const revenue = rows.reduce((sum, row) => sum + row.figures.revenue, 0);
     const expenses = rows.reduce((sum, row) => sum + row.figures.expenses, 0);
     const best = rows.reduce<(typeof rows)[number] | null>((top, row) => (!top || row.figures.net > top.figures.net ? row : top), null);
     const now = new Date();
+    // Money already earned, apart from trips still selling: the journeys whose way there has run, as the periodic report counts them.
+    const executed = rows.filter((row) => {
+      const first = row.legs.find((leg) => leg.tripStatus !== 'CANCELLED');
+      return !!first && (first.tripStatus === 'COMPLETED' || !!first.executedAt);
+    });
 
     return {
       view,
@@ -545,10 +590,25 @@ export class TripAccountsService {
         revenue: sar(revenue),
         expenses: sar(expenses),
         net: sar(revenue - expenses),
+        executedTrips: executed.length,
+        executedNet: sar(executed.reduce((sum, row) => sum + row.figures.net, 0)),
         unfinished: rows.filter((row) => row.trip.tripStatus === 'PUBLISHED' && row.trip.departureTime > now).length,
         best: best && { tripCode: best.trip.tripCode, net: sar(best.figures.net) },
         awaitingClose,
+        hidden: trips.length - rows.length,
       },
+      hiddenTrips: trips
+        .filter((trip) => hidden.has(trip.id))
+        .map((trip) => ({
+          id: trip.id,
+          tripCode: trip.tripCode,
+          journeyCode: journeyCodeOf(trip),
+          origin: trip.origin,
+          destination: trip.destination,
+          departureTime: trip.departureTime,
+          tripStatus: trip.tripStatus,
+          closing: closingOf(trip, legsOf(trip)),
+        })),
       items: rows.map(({ trip, legs, figures }) => ({
         id: trip.id,
         tripCode: trip.tripCode,
@@ -558,10 +618,14 @@ export class TripAccountsService {
         departureTime: trip.departureTime,
         tripStatus: trip.tripStatus,
         executedAt: trip.executedAt,
+        /** The whole DR journey's status: executed only once every leg is. */
+        stage: journeyStage(legs.map((leg) => leg.stage)),
         closing: closingOf(trip, legs),
         financeClosedAt: trip.financeClosedAt,
         financeClosedByName: trip.financeClosedByName,
-        rentMissing: legs.some((leg) => leg.tripStatus !== 'CANCELLED' && leg.busRentalPrice === null),
+        /** «مقفلة برقم سري»: shown beside the figures to whoever may see them. */
+        locked: !!trip.accountLock,
+        rentMissing: legs.some(rentMissing),
         // Each leg's own share, for the row that opens up into D and R.
         legs: legs.map((leg, index) => ({
           id: leg.id,
@@ -569,6 +633,7 @@ export class TripAccountsService {
           role: index === 0 ? 'OUTBOUND' : 'RETURN',
           departureTime: leg.departureTime,
           tripStatus: leg.tripStatus,
+          stage: leg.stage,
           ...figuresInSar(accountFigures(leg)),
         })),
         ...figuresInSar(figures),
@@ -594,6 +659,7 @@ export class TripAccountsService {
       select: JOURNEY_SELECT,
     });
     await withMergeMoney(this.prisma, trips);
+    const hidden = await hiddenJourneyIds(this.prisma, actor);
     const profitOf = (figures: Figures) => {
       const paid = figures.collected + figures.otherIncome;
       // remaining: what its bookings still owe (المتبقي للتحصيل), for the trips list's optional column.
@@ -605,8 +671,13 @@ export class TripAccountsService {
     );
     // The journey's profit sits on its way there; the way back shows its own share and which journey it belongs to.
     return Object.fromEntries(
-      trips.flatMap((trip) => {
+      trips.flatMap((trip): [string, object][] => {
         const legs = legsOf(trip);
+        // A locked account shows its lock and nothing else, on both legs.
+        if (hidden.has(trip.id)) {
+          const lock = { hidden: true, journeyCode: journeyCodeOf(trip) };
+          return [[trip.id, { ...lock, isJourney: legs.length > 1 }], ...(legs[1] ? [[legs[1].id, { ...lock, partOfTripId: trip.id }] as [string, object]] : [])];
+        }
         const journey = {
           ...profitOf(journeyFigures(legs)),
           journeyCode: journeyCodeOf(trip),
@@ -617,7 +688,7 @@ export class TripAccountsService {
         const back = legs[1];
         return [
           [trip.id, journey],
-          ...(back ? [[back.id, { ...profitOf(accountFigures(back)), journeyCode: journeyCodeOf(trip), partOfTripId: trip.id, collectors: collectors.get(back.id) ?? [], assigned: assignedRemaining([back]) }]] : []),
+          ...(back ? ([[back.id, { ...profitOf(accountFigures(back)), journeyCode: journeyCodeOf(trip), partOfTripId: trip.id, collectors: collectors.get(back.id) ?? [], assigned: assignedRemaining([back]) }]] as [string, object][]) : []),
         ];
       }),
     );
@@ -636,7 +707,7 @@ export class TripAccountsService {
     const [collections, online] = await Promise.all([
       this.prisma.bookingCollection.findMany({
         // Money taken in only: a salary deduction («غير محصّل بعد الرحلة») was nobody's collection.
-        where: { booking: { tripId: { in: tripIds } }, method: { in: [...MONEY_COLLECTION_METHODS] }, ...(own && { branchId: Array.isArray(onlyBranch) ? { in: onlyBranch } : onlyBranch }) },
+        where: { booking: { tripId: { in: tripIds } }, method: { in: [...MONEY_COLLECTION_METHODS, 'ONLINE'] }, ...(own && { branchId: Array.isArray(onlyBranch) ? { in: onlyBranch } : onlyBranch }) },
         select: {
           amount: true,
           method: true,
@@ -663,17 +734,23 @@ export class TripAccountsService {
     };
     const METHOD = { CASH: 'cash', NETWORK: 'network', TRANSFER: 'transfer' } as const;
     for (const row of collections) {
+      // An app payment an edit moved between trips: it leaves one trip's online money and joins the other's.
+      if (row.method === 'ONLINE') {
+        add(row.booking.tripId, 'online', { key: 'online', name: 'التطبيق (دفع إلكتروني)', branchName: null }, halalas(row.amount), 'online', false);
+        continue;
+      }
       add(
         row.booking.tripId,
         `${row.createdById}:${row.branchId ?? ''}`,
         { key: `${row.createdById}:${row.branchId ?? ''}`, name: row.createdByName ?? 'موظف', branchName: row.branch?.name ?? null },
         halalas(row.amount),
-        METHOD[row.method],
+        METHOD[row.method as keyof typeof METHOD],
         !!row.branchId && !!row.booking.branchId && row.branchId !== row.booking.branchId,
       );
     }
     for (const row of online) add(row.booking.tripId, 'online', { key: 'online', name: 'التطبيق (دفع إلكتروني)', branchName: null }, halalas(row.amount), 'online', false);
-    for (const list of result.values()) list.sort((a, b) => b.total - a.total);
+    // A collector whose payments all moved to another trip took nothing on this one.
+    for (const [tripId, list] of result) result.set(tripId, list.filter((row) => row.cash || row.network || row.transfer || row.online).sort((a, b) => b.total - a.total));
     return result;
   }
 
@@ -683,7 +760,7 @@ export class TripAccountsService {
    * «نطاق المدن» on a single account, as the list applies it: the trip (or the journey it belongs to) has to run from or to
    * one of the employee's cities. A missing trip stays not found. No actor (an internal caller): no limit.
    */
-  async assertTripReach(actor: ScopedActor | null | undefined, tripId: string) {
+  async assertTripInReach(actor: ScopedActor | null | undefined, tripId: string) {
     // A trip another city owns: its accounts are that city's (selling it is not managing its money).
     const owners = await this.ownerCities(actor);
     if (owners && (await this.prisma.trip.count({ where: { id: tripId, ownerCityId: { notIn: owners } } }))) throw new ForbiddenException('حساب هذه الرحلة يخص مدينة أخرى');
@@ -694,6 +771,12 @@ export class TripAccountsService {
     });
     if (reach) return;
     if (await this.prisma.trip.count({ where: { id: tripId } })) throw new ForbiddenException('حساب هذه الرحلة خارج نطاق مدنك');
+  }
+
+  /** The trip in reach, and its account not locked to them («قفل حساب الرحلة برقم سري»): asked by every route on an account. */
+  async assertTripReach(actor: ScopedActor | null | undefined, tripId: string, options: { opening?: boolean } = {}) {
+    await this.assertTripInReach(actor, tripId);
+    await assertTripUnlocked(this.prisma, actor, tripId, options);
   }
 
   /**
@@ -724,7 +807,7 @@ export class TripAccountsService {
   }
 
   async detail(id: string, actor?: ScopedActor) {
-    await this.assertTripReach(actor, id);
+    await this.assertTripReach(actor, id, { opening: true });
     // Without finance.all_branches the branch expenses listed are their own branch's (the trip's figures stay whole).
     const money = await branchLimitOf(this.prisma, actor, FINANCE_ALL_BRANCHES);
     await fillContractRent(this.prisma, { OR: [{ id }, { reverseOfTripId: id }] });
@@ -778,6 +861,7 @@ export class TripAccountsService {
         departureTime: trip.departureTime,
         tripStatus: trip.tripStatus,
         executedAt: trip.executedAt,
+        ...tripStageView(trip),
         totalSeats: trip.totalSeats,
         busPlate: trip.bus?.plateNumber ?? null,
         officeName: trip.bus?.office?.name ?? null,
@@ -795,12 +879,13 @@ export class TripAccountsService {
         journeyLegs.length > 1
           ? {
               journeyCode: journeyCodeOf(trip),
-              legs: journeyLegs.map((leg, index) => ({ id: leg.id, tripCode: leg.tripCode, role: index === 0 ? 'OUTBOUND' : 'RETURN', tripStatus: leg.tripStatus, departureTime: leg.departureTime })),
+              stage: journeyStage(journeyLegs.map((leg) => leg.stage)),
+              legs: journeyLegs.map((leg, index) => ({ id: leg.id, tripCode: leg.tripCode, role: index === 0 ? 'OUTBOUND' : 'RETURN', tripStatus: leg.tripStatus, stage: leg.stage, departureTime: leg.departureTime })),
               figures: figuresInSar(journeyFigures(journeyLegs)),
             }
           : null,
       pendingCustody: Number(pendingCustody._sum.amount ?? 0),
-      rent: live ? { amount: sar(figures.bus), missing: trip.busRentalPrice === null, hasTaxInvoice: trip.busCost?.rentHasTaxInvoice ?? false } : null,
+      rent: live ? { amount: sar(figures.bus), missing: trip.busRentalPrice === null, ownBus: !trip.bus?.office, hasTaxInvoice: trip.busCost?.rentHasTaxInvoice ?? false } : null,
       hotels: live
         ? trip.hotelBookings.map((booking) => ({
             id: booking.id,
@@ -847,6 +932,7 @@ export class TripAccountsService {
         settlement: entry.settlement,
         hotelExtra: entry.hotelExtra,
         method: entry.method,
+        methodLabel: entry.category.group === 'INCOME' || entry.settlement === 'DUE_MONTH_END' ? null : entry.method ? ENTRY_METHOD_LABELS[entry.method] : 'غير محدد',
         settledAt: entry.settledAt,
         settledByName: entry.settledByName,
         /** Already inside the rent or a hotel bill, so not added to the expenses again. */
@@ -892,10 +978,10 @@ export class TripAccountsService {
     if (taxInvoice && files.length === 0) throw new BadRequestException('ارفع الفاتورة الضريبية');
     const invoices = readInvoiceFiles(files, actor.userId);
     const vat = taxInvoice ? vatInside(halalas(dto.amount), vatRate) : 0;
-    // How the office paid its own expense; a cash one paid now leaves the recorder's box (مصاريف الرحلة تنقص من الصندوق).
-    const officeExpense = category.group !== 'INCOME' && chargedTo === 'OFFICE';
-    const method = officeExpense ? (dto.method ?? null) : null;
-    const cashNow = method === 'CASH' && settlement === 'PAID';
+    // How it was paid, whoever it was paid to: cash paid now leaves the recorder's box (مصاريف الرحلة تنقص من الصندوق).
+    const method = entryMethodOf({ income: category.group === 'INCOME', settlement, method: dto.method });
+    const cashNow = method === 'CASH';
+    if (cashNow && dto.spentOn !== riyadhDate(new Date())) throw new BadRequestException('المصروف النقدي من الصندوق يُسجَّل بتاريخ اليوم');
 
     try {
       return await this.prisma.$transaction(async (tx) => {
@@ -921,9 +1007,8 @@ export class TripAccountsService {
           ...(invoices.length && { attachments: { create: invoices } }),
         },
       });
-      const box = cashNow ? await this.entryDrawer(tx, actor) : null;
-      if (!box) return { ...entry, drawer: null };
-      if (dto.spentOn !== riyadhDate(new Date())) throw new BadRequestException('المصروف النقدي من الصندوق يُسجَّل بتاريخ اليوم');
+      if (!cashNow) return { ...entry, drawer: null };
+      const box = await this.entryDrawer(tx, actor);
       const drawer = await this.cash.generalExpenseMovement(tx, actor, box.drawer, box.branch.name, 'EXPENSE_PAYMENT', dto.amount, { tripAccountEntryId: entry.id });
       return { ...entry, drawer: drawer.name };
       }, { maxWait: 10_000, timeout: 30_000 });
@@ -984,12 +1069,10 @@ export class TripAccountsService {
     const trip = await this.prisma.trip.findUnique({
       where: { id: tripId },
       select: {
-        id: true,
-        executedAt: true,
-        tripStatus: true,
         financeClosedAt: true,
-        reverseTrip: { select: { executedAt: true, tripStatus: true } },
-        reverseOf: { select: { id: true, executedAt: true, tripStatus: true, financeClosedAt: true, reverseTrip: { select: { executedAt: true, tripStatus: true } } } },
+        ...JOURNEY_LEG_SELECT,
+        reverseTrip: { select: JOURNEY_LEG_SELECT },
+        reverseOf: { select: { ...JOURNEY_LEG_SELECT, financeClosedAt: true, reverseTrip: { select: JOURNEY_LEG_SELECT } } },
       },
     });
     if (!trip) throw new NotFoundException('الرحلة غير موجودة');
@@ -999,10 +1082,13 @@ export class TripAccountsService {
 
   /** Financial closing: once the journey was executed, the office reviews its account and closes it. */
   async close(actor: { name?: string | null }, tripId: string) {
+    // The bus may have been given a price for this route since: that is its rent, and nobody has to type it.
+    await fillContractRent(this.prisma, { OR: [{ id: tripId }, { reverseOfTripId: tripId }, { reverseTrip: { is: { id: tripId } } }] });
     const { outbound, legs } = await this.journeyOf(tripId);
     if (outbound.tripStatus === 'DRAFT') throw new ConflictException('هذه الرحلة ما زالت مسودة');
     if (outbound.financeClosedAt) throw new ConflictException('تم الإغلاق المالي لهذه الرحلة مسبقًا');
     if (!legs.every(legEnded)) throw new ConflictException('لا يُغلق حساب الرحلة ماليًا قبل تنفيذها');
+    assertRentRecorded(legs);
     // Closing and posting the profit are one step: a closed account always has its profit posted, exactly once.
     return this.prisma.$transaction(async (tx) => {
       const closedAt = new Date();
@@ -1135,12 +1221,12 @@ export class TripAccountsService {
     };
   }
 
-  /** A line left for the month's end has now been paid. */
-  async settleEntry(actor: CashActor, id: string) {
+  /** A line left for the month's end has now been paid, in the way the payer says. */
+  async settleEntry(actor: CashActor, id: string, method: MoneyCollectionMethod) {
     return this.prisma.$transaction(async (tx) => {
       const settled = await tx.tripAccountEntry.updateMany({
         where: { id, voidedAt: null, settlement: 'DUE_MONTH_END' },
-        data: { settlement: 'PAID', settledAt: new Date(), settledByName: actor.name ?? null },
+        data: { settlement: 'PAID', method, settledAt: new Date(), settledByName: actor.name ?? null },
       });
       if (settled.count === 0) {
         const entry = await tx.tripAccountEntry.findUnique({ where: { id }, select: { voidedAt: true } });
@@ -1148,13 +1234,95 @@ export class TripAccountsService {
         if (entry.voidedAt) throw new ConflictException('هذا القيد ملغى');
         throw new ConflictException('هذا القيد ليس مستحقًا آخر الشهر');
       }
-      // A cash line left for the month's end is paid now, so its cash leaves the payer's box today.
-      const entry = await tx.tripAccountEntry.findUniqueOrThrow({ where: { id }, select: { amount: true, method: true, chargedTo: true } });
-      const box = entry.method === 'CASH' && entry.chargedTo === 'OFFICE' ? await this.entryDrawer(tx, actor) : null;
-      if (!box) return { success: true, drawer: null };
+      if (method !== 'CASH') return { success: true, drawer: null };
+      // Its cash leaves the payer's box today, whichever party it was owed to.
+      const entry = await tx.tripAccountEntry.findUniqueOrThrow({ where: { id }, select: { amount: true } });
+      const box = await this.entryDrawer(tx, actor);
       const drawer = await this.cash.generalExpenseMovement(tx, actor, box.drawer, box.branch.name, 'EXPENSE_PAYMENT', Number(entry.amount), { tripAccountEntryId: id });
       return { success: true, drawer: drawer.name };
     }, { maxWait: 10_000, timeout: 30_000 });
+  }
+
+  /**
+   * Paid lines recorded before the payment method was asked for of every party («غير محدد»), for management to say how each
+   * was paid. Only the accounts in the caller's reach, and none of a trip locked to them.
+   */
+  async entriesWithoutMethod(actor: ScopedActor) {
+    const cities = await servedCity(this.prisma, actor);
+    const owners = await this.ownerCities(actor);
+    const hidden = [...(await hiddenJourneyIds(this.prisma, actor))];
+    const where: Prisma.TripAccountEntryWhereInput = {
+      ...WITHOUT_METHOD,
+      trip: {
+        AND: [
+          ...(cities ? [cityTripWhere(cities)] : []),
+          ...(owners ? [{ ownerCityId: { in: owners } }] : []),
+          ...(hidden.length ? [{ id: { notIn: hidden } }, { OR: [{ reverseOfTripId: null }, { reverseOfTripId: { notIn: hidden } }] }] : []),
+        ],
+      },
+    };
+    const [total, rows] = await Promise.all([
+      this.prisma.tripAccountEntry.count({ where }),
+      this.prisma.tripAccountEntry.findMany({
+        where,
+        orderBy: [{ spentOn: 'desc' }, { createdAt: 'desc' }],
+        take: WITHOUT_METHOD_LIMIT,
+        include: { category: { select: { name: true } }, ...ENTRY_BOX_INCLUDE },
+      }),
+    ]);
+    return {
+      total,
+      items: rows.map((row) => ({
+        id: row.id,
+        tripId: row.tripId,
+        tripCode: row.trip.tripCode,
+        spentOn: row.spentOn.toISOString().slice(0, 10),
+        categoryName: row.category.name,
+        chargedTo: row.chargedTo,
+        partyName: entryPartyName(row),
+        notes: row.notes,
+        amount: Number(row.amount),
+        settlement: row.settlement,
+        createdByName: row.createdByName,
+        createdAt: row.createdAt,
+      })),
+    };
+  }
+
+  /**
+   * Management says how an old paid line was paid. The line's amount, the supplier's due and the trip's profit stay as they
+   * were, so a closed account does not stop it. Cash leaves a box by an entry of today: the recorder's box while the one
+   * the line was recorded in is still open, else the box of whoever sets it; a closed box is never rewritten.
+   */
+  async setEntryMethod(actor: CashActor, id: string, method: MoneyCollectionMethod) {
+    return this.prisma.$transaction(async (tx) => {
+      const set = await tx.tripAccountEntry.updateMany({ where: { id, ...WITHOUT_METHOD }, data: { method, methodSetByName: actor.name ?? null, methodSetAt: new Date() } });
+      if (set.count === 0) throw new ConflictException('هذا القيد له طريقة دفع مسجلة أو لم يُدفع أو ملغى');
+      if (method !== 'CASH') return { success: true, drawer: null };
+      const entry = await tx.tripAccountEntry.findUniqueOrThrow({ where: { id }, select: { amount: true, createdById: true, createdAt: true } });
+      const recorded = await tx.cashSession.findFirst({
+        where: { holderId: entry.createdById, kind: 'CASHIER', status: 'OPEN', openedAt: { lte: entry.createdAt } },
+      });
+      const own = recorded?.holderId === actor.userId;
+      const box = recorded && !own ? { drawer: recorded, branch: await this.cash.lockBranchFor(tx, recorded.branchId) } : await this.entryDrawer(tx, actor);
+      const drawer = await this.cash.generalExpenseMovement(tx, actor, box.drawer, box.branch.name, 'EXPENSE_PAYMENT', Number(entry.amount), { tripAccountEntryId: id });
+      return { success: true, drawer: drawer.name };
+    }, { maxWait: 10_000, timeout: 30_000 });
+  }
+
+  /**
+   * «بلا إيجار»: a leg run by the company's own bus owes no rent, and an empty rent would stop the closing for good. It is
+   * recorded as an explicit zero. A rented bus (one with an office) has a rent to record instead.
+   */
+  async setNoRent(tripId: string) {
+    const { legs } = await this.journeyOf(tripId);
+    await this.assertAccountOpen(tripId);
+    const missing = legs.filter(rentMissing);
+    if (missing.length === 0) throw new ConflictException('إيجار الباص مسجَّل لهذه الرحلة');
+    const rented = missing.filter((leg) => leg.bus?.officeId);
+    if (rented.length) throw new ConflictException(`باص الرحلة ${rented.map((leg) => leg.tripCode).join(' و')} مستأجر من شركة باصات، فسجّل إيجاره من كشف حساب الباصات`);
+    await this.prisma.trip.updateMany({ where: { id: { in: missing.map((leg) => leg.id) }, busRentalPrice: null }, data: { busRentalPrice: 0, busRentManual: true } });
+    return { success: true };
   }
 
   async updateTaxFlags(tripId: string, dto: UpdateTaxFlagsDto) {

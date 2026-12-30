@@ -54,13 +54,15 @@ export function netBookingFigures(booking: {
   status: string;
   refundAmount: Money | null;
   externalRefunded: Money;
+  /** «معلّق للعميل»: received but owed back, so not held by the company. Required, so no reader forgets it. */
+  heldForCustomer: Money;
   payment: { amount: Money; walletAmount: Money; status: string } | null;
   collections: { amount: Money }[];
   cashMovements: { amount: Money }[];
 }) {
   const { received, wallet, remaining } = paymentFigures(booking.payment, booking.collections);
   const cashRefunded = booking.cashMovements.reduce((sum, row) => sum + halalas(row.amount), 0);
-  const held = Math.max(0, received + wallet - halalas(booking.refundAmount ?? 0) - halalas(booking.externalRefunded) - cashRefunded);
+  const held = Math.max(0, received + wallet - halalas(booking.refundAmount ?? 0) - halalas(booking.externalRefunded) - halalas(booking.heldForCustomer) - cashRefunded);
   return { held, remaining: booking.status === 'CANCELLED' ? 0 : remaining };
 }
 
