@@ -30,6 +30,8 @@ import { DocumentReaderService } from './document-reader.service';
 import { TravelDocument, documentFromCode } from '../../common/utils/travel-document.util';
 import { CreateJourneyDto, CustomerDto, JourneyQuoteDto, RebookDto, TripSearchQuery } from './branches.dto';
 import { BookingCancellationService } from '../../common/services/booking-cancellation.service';
+import { LoyaltyService } from '../../common/services/loyalty.service';
+import { WalletService } from '../../common/services/wallet.service';
 import { cancelledTicketsTake } from '../../common/utils/ticket-cancel.util';
 import { identityData, idTypeOfNumber } from '../../common/utils/identity.util';
 import { cityTripWhere, servedCity } from '../../common/utils/branch-city.util';
@@ -179,6 +181,8 @@ export class BranchBookingsService {
     private cancellation: BookingCancellationService,
     private holds: CustomerHoldsService,
     private documents: DocumentReaderService,
+    private wallet: WalletService,
+    private loyalty: LoyaltyService,
   ) {}
 
   // ---------------------------------------------------------------- what the screen needs
@@ -518,6 +522,16 @@ export class BranchBookingsService {
   }
 
   /** Everything the counter needs about a returning customer: their details to fill the form, and their bookings so far. */
+  /** The balance a counter may take a payment from, on the account the booking will be saved to. transportOnly never pays for a stay. */
+  async customerWallet(actor: CashActor, phoneText: string) {
+    if (await sellingMarketer(this.prisma, actor)) return { balance: 0, transportOnly: 0 };
+    const select = { mergedIntoId: true, walletBalance: true, walletTransportBalance: true } as const;
+    const found = await this.prisma.user.findUnique({ where: { phone: normalizeSaudiPhone(phoneText) }, select });
+    const account = found?.mergedIntoId ? ((await this.prisma.user.findUnique({ where: { id: found.mergedIntoId }, select })) ?? found) : found;
+    const balance = Math.max(0, halalas(account?.walletBalance ?? 0));
+    return { balance: toSar(balance), transportOnly: toSar(Math.min(balance, halalas(account?.walletTransportBalance ?? 0))) };
+  }
+
   async findCustomer(phoneText: string, actor?: Parameters<typeof loadScopeFor>[1]) {
     const phone = normalizeSaudiPhone(phoneText);
     const local = phone.slice(4);
@@ -1065,7 +1079,8 @@ export class BranchBookingsService {
 
   async create(actor: CashActor, dto: CreateJourneyDto, edit?: EditContext) {
     const payments = dto.payments ?? [];
-    if (payments.length > 0 && !actor.permissions.includes('collections.collect')) {
+    const fromWallet = halalas(dto.walletAmount ?? 0);
+    if ((payments.length > 0 || fromWallet > 0) && !actor.permissions.includes('collections.collect')) {
       throw new ForbiddenException('ليست لديك صلاحية تحصيل الدفعات، سجّل الحجز دون دفع');
     }
     if (new Set(payments.map((payment) => payment.method)).size !== payments.length) throw new BadRequestException('طريقة الدفع مكررة');
@@ -1073,7 +1088,7 @@ export class BranchBookingsService {
 
     // A marketer's own booking: unpaid, from no branch, credited to them; the branches collect it.
     const seller = edit ? null : await sellingMarketer(this.prisma, actor);
-    if (seller && payments.length > 0) throw new ForbiddenException('المسوّق لا يستلم دفعات عند الحجز، يُسجَّل الحجز غير مدفوع ثم يحصّله الفرع أو يحصّله المسوّق في عهدته إن كان مسموحًا له');
+    if (seller && (payments.length > 0 || fromWallet > 0)) throw new ForbiddenException('المسوّق لا يستلم دفعات عند الحجز، يُسجَّل الحجز غير مدفوع ثم يحصّله الفرع أو يحصّله المسوّق في عهدته إن كان مسموحًا له');
     // A marketer set to stop booking past their custody cap books nothing until they hand it in.
     if (seller) await assertMarketerUnderCap(this.prisma, this.appSettings, seller);
     // A marketer allowed to book directly confirms at once; any other waits for a cashier's approval.
@@ -1130,7 +1145,7 @@ export class BranchBookingsService {
         // A price that is not the listed one must say why, so whoever reads the booking later can see the reason.
         const priceReason = dto.priceReason?.trim() || null;
         if (changed && !priceReason) throw new BadRequestException('اكتب سبب تعديل السعر');
-        const paying = payments.reduce((sum, payment) => sum + halalas(payment.amount), 0);
+        const paying = payments.reduce((sum, payment) => sum + halalas(payment.amount), 0) + fromWallet;
         if (paying > quote.total - carried) throw new BadRequestException(`مجموع الدفعات أكبر من المتبقي على الحجز (${toSar(quote.total - carried)} ر.س)`);
 
         const customer = await this.customerFor(tx, phone, dto.customer);
@@ -1138,10 +1153,36 @@ export class BranchBookingsService {
         if (edit && customer.id !== edit.userId) throw new BadRequestException('لا يُغيَّر العميل في تعديل الحجز، أبقِ رقم جواله كما هو');
         // Of what an edit carried over, the part that had been paid from the wallet stays the new booking's wallet part.
         const movedTo = (index: number, kinds: CarryMove['kind'][]) => (plan?.moves ?? []).filter((move) => move.to === index && kinds.includes(move.kind)).reduce((sum, move) => sum + move.amount, 0);
-        const walletShares = quote.legs.map((_, index) => movedTo(index, ['WALLET', 'WALLET_TRANSPORT']));
+        // What is taken from the wallet now fills the legs in turn, as the payments do. Transport-only credit pays for tickets alone.
+        let walletLeft = fromWallet;
+        const walletNow = quote.legs.map((leg, index) => {
+          const share = Math.min(walletLeft, leg.total - paidByLeg[index]);
+          walletLeft -= share;
+          return share;
+        });
+        const ticketRoom = quote.legs.map((leg, index) => Math.min(walletNow[index], Math.max(0, leg.ticketTotal - movedTo(index, ['WALLET_TRANSPORT']))));
+        const walletSpent =
+          fromWallet > 0
+            ? await this.wallet.applyDetailed(tx, {
+                userId: customer.id,
+                amount: -toSar(fromWallet),
+                transportAmount: toSar(ticketRoom.reduce((sum, value) => sum + value, 0)),
+                type: 'DEBIT_SPENT',
+                description: 'دفع حجز من الفرع',
+                createdById: actor.userId,
+              })
+            : null;
+        let transportLeft = halalas(walletSpent?.transportAmount ?? 0);
+        const walletTransportNow = ticketRoom.map((room) => {
+          const share = Math.min(transportLeft, room);
+          transportLeft -= share;
+          return share;
+        });
+        const walletShares = quote.legs.map((_, index) => movedTo(index, ['WALLET', 'WALLET_TRANSPORT']) + walletNow[index]);
         const groupReference = `GRP-${randomCode(10)}`;
         const now = new Date();
         const created: { id: string; total: number }[] = [];
+        const references: string[] = [];
         // The seats each leg of this journey took, so its return leg does not count its own outbound's seats as taken.
         const journeySeats = new Map<string, string[]>();
 
@@ -1240,9 +1281,11 @@ export class BranchBookingsService {
                 create: {
                   amount: toSar(leg.total - walletShares[index]),
                   walletAmount: toSar(walletShares[index]),
-                  walletTransportAmount: toSar(movedTo(index, ['WALLET_TRANSPORT'])),
+                  walletTransportAmount: toSar(movedTo(index, ['WALLET_TRANSPORT']) + walletTransportNow[index]),
                   currency: 'SAR',
-                  ...(plan ? this.carriedPayment(plan, index, leg.total) : { status: leg.total === 0 ? 'COMPLETED' : 'PENDING', method: null }),
+                  ...(plan
+                    ? this.carriedPayment(plan, index, leg.total, walletNow[index])
+                    : { status: leg.total === walletNow[index] ? 'COMPLETED' : 'PENDING', method: walletNow[index] > 0 && leg.total === walletNow[index] ? 'wallet_balance' : null }),
                 },
               },
             },
@@ -1263,7 +1306,7 @@ export class BranchBookingsService {
             bookingId: booking.id,
             action: 'BRANCH_BOOKING_CREATED',
             actorId: actor.userId,
-            after: { kind: dto.kind, category, branchId, total: toSar(leg.total), seats: picked, ...(picked.length < seats.length && { unseated: seats.length - picked.length }) },
+            after: { kind: dto.kind, category, branchId, total: toSar(leg.total), ...(walletNow[index] > 0 && { wallet: toSar(walletNow[index]) }), seats: picked, ...(picked.length < seats.length && { unseated: seats.length - picked.length }) },
           });
           if (adjusted) {
             // The history keeps both figures, so a changed price can always be reviewed later.
@@ -1278,12 +1321,19 @@ export class BranchBookingsService {
             });
           }
           // What the payments below still have to fill: the leg less what the edit carried over.
-          created.push({ id: booking.id, total: leg.total - paidByLeg[index] });
+          created.push({ id: booking.id, total: leg.total - paidByLeg[index] - walletNow[index] });
+          references.push(bookingReference);
+        }
+        // The debit was taken before the bookings existed; its line in the wallet names them now.
+        if (walletSpent) {
+          await tx.walletTransaction.update({ where: { id: walletSpent.transactionId }, data: { bookingId: created[0].id, description: `دفع حجز ${references.join(' و ')} من الفرع` } });
         }
 
         if (created[0]) await recordMarketerBooking(tx, { ...credit, customerId: customer.id, bookingId: created[0].id });
         if (edit && plan) await this.carryOver(tx, actor, edit, created.map((row) => row.id), plan);
         if (payments.length > 0) await this.takePayments(tx, actor, branchId!, created, payments);
+        // A leg the wallet paid in full is complete now, which is when its points are credited; the rest are when collected.
+        for (const [index, row] of created.entries()) if (walletNow[index] > 0 && row.total === 0) await this.loyalty.creditPaidBooking(tx, row.id);
         // Another city's trip sold here: what this city owes the trip's city, once the money is in.
         for (const row of created) await recordIntercityDue(tx, row.id);
         // The bookings an edit replaced were cancelled and their money carried over: their dues are reversed.
@@ -1380,7 +1430,7 @@ export class BranchBookingsService {
   }
 
   /** The new leg's payment: paid when what came over covers it, by the method it was really paid with. */
-  private carriedPayment(plan: Carried, index: number, total: number) {
+  private carriedPayment(plan: Carried, index: number, total: number, walletNow = 0) {
     const moves = plan.moves.filter((move) => move.to === index);
     const methods = new Set(
       moves.map((move) => {
@@ -1388,8 +1438,9 @@ export class BranchBookingsService {
         return move.kind === 'ONLINE' ? (plan.payments.get(move.from)?.method ?? 'online') : 'wallet_balance';
       }),
     );
+    if (walletNow > 0) methods.add('wallet_balance');
     const online = moves.find((move) => move.kind === 'ONLINE' || (move.kind === 'ROW' && plan.rows.get(move.rowId!)!.method === 'ONLINE'));
-    const paid = plan.paidByLeg[index] >= total;
+    const paid = plan.paidByLeg[index] + walletNow >= total;
     return {
       // A trial payment stays marked as one.
       status: !paid ? 'PENDING' : online && plan.payments.get(online.from)?.status === 'SIMULATED' ? 'SIMULATED' : 'COMPLETED',

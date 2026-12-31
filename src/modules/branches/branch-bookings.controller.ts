@@ -88,6 +88,13 @@ export class BranchBookingsController {
     return this.bookings.findCustomer(query.phone, req.user);
   }
 
+  @Get('customer/wallet')
+  @RequirePermission('collections.collect')
+  @ApiOperation({ summary: 'What the customer with this phone can pay from their wallet' })
+  customerWallet(@Req() req, @Query() query: CustomerLookupQuery) {
+    return this.bookings.customerWallet(req.user, query.phone);
+  }
+
   @Post('document')
   @HttpCode(200)
   @RequirePermission('bookings.create', 'marketers.request')

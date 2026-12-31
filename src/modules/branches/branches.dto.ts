@@ -419,6 +419,13 @@ export class CreateJourneyDto extends JourneyQuoteDto {
   @Type(() => JourneyPaymentDto)
   payments?: JourneyPaymentDto[];
 
+  /** Taken from the customer's wallet balance, beside the payments above. */
+  @IsOptional()
+  @IsNumber({ maxDecimalPlaces: 2 }, { message: 'مبلغ المحفظة غير صحيح' })
+  @Min(0)
+  @Max(MAX_AMOUNT)
+  walletAmount?: number;
+
   @IsOptional()
   @IsString()
   @MaxLength(80)

@@ -832,7 +832,8 @@ export class StaysService {
    */
   async branchCreate(actor: CashActor, dto: CreateBranchStayDto) {
     const payments = dto.payments ?? [];
-    if (payments.length > 0 && !actor.permissions.includes('collections.collect')) {
+    const fromWallet = toHalalas(dto.walletAmount ?? 0);
+    if ((payments.length > 0 || fromWallet > 0) && !actor.permissions.includes('collections.collect')) {
       throw new ForbiddenException('ليست لديك صلاحية تحصيل الدفعات، سجّل الحجز دون دفع');
     }
     if (new Set(payments.map((payment) => payment.method)).size !== payments.length) throw new BadRequestException('طريقة الدفع مكررة');
@@ -848,7 +849,7 @@ export class StaysService {
     const seller = await sellingMarketer(this.prisma, actor);
     if (seller) {
       assertMarketerMayBook(seller, 'stays');
-      if (payments.length > 0) throw new ForbiddenException('المسوّق لا يستلم دفعات، يُسجَّل الحجز غير مدفوع ويدفع العميل في الفرع');
+      if (payments.length > 0 || fromWallet > 0) throw new ForbiddenException('المسوّق لا يستلم دفعات، يُسجَّل الحجز غير مدفوع ويدفع العميل في الفرع');
       await assertMarketerUnderCap(this.prisma, this.appSettings, seller);
     }
     // A marketer allowed to book directly confirms the stay at once; any other waits for a cashier's approval.
@@ -870,7 +871,7 @@ export class StaysService {
         // Branch first, the same order as every other drawer write, so these cannot deadlock.
         if (takesCash) await this.cash.openDrawer(tx, branchId!, actor);
         const quote = await this.computeBranchQuote(tx, dto);
-        const paying = payments.reduce((sum, payment) => sum + toHalalas(payment.amount), 0);
+        const paying = payments.reduce((sum, payment) => sum + toHalalas(payment.amount), 0) + fromWallet;
         if (paying > quote.total) throw new BadRequestException(`مجموع الدفعات أكبر من قيمة الحجز (${toSar(quote.total)} ر.س)`);
         const customer = await this.branchBookings.customerFor(tx, phone, dto.customer);
         const reference = `ST-${randomCode(8)}`;
@@ -893,8 +894,9 @@ export class StaysService {
             subtotal: toSar(quote.total),
             vatAmount: toSar(quote.vat),
             totalPrice: toSar(quote.total),
-            paymentMethod: '',
-            paymentStatus: quote.total === 0 ? 'COMPLETED' : 'PENDING',
+            walletAmount: toSar(fromWallet),
+            paymentMethod: fromWallet > 0 ? 'wallet' : '',
+            paymentStatus: quote.total === fromWallet ? 'COMPLETED' : fromWallet > 0 ? 'PARTIAL' : 'PENDING',
             source: 'BRANCH',
             branchId,
             // A marketer's own stay waits for a cashier's approval before it is confirmed to the customer.
@@ -911,6 +913,17 @@ export class StaysService {
             idempotencyKey: key,
           },
         });
+        if (fromWallet > 0) {
+          await this.wallet.apply(tx, {
+            userId: customer.id,
+            amount: -toSar(fromWallet),
+            // Housing is never paid from transport-only credit.
+            transportAmount: 0,
+            type: 'DEBIT_SPENT',
+            description: `دفع حجز سكن ${quote.hotel.name} رقم ${reference} من الفرع`,
+            createdById: actor.userId,
+          });
+        }
         for (const payment of payments) await this.collectInTx(tx, actor, stay.id, { ...payment, branchId: branchId! });
         // The customer's first booking through a marketer makes them that marketer's, as with trips.
         if (seller) await tx.user.updateMany({ where: { id: customer.id, attributedMarketerId: null }, data: { attributedMarketerId: seller.id } });

@@ -63,7 +63,7 @@ export class WalletService {
     }
 
     const user = await tx.user.findUniqueOrThrow({ where: { id: userId }, select: { walletBalance: true } });
-    await tx.walletTransaction.create({
+    const row = await tx.walletTransaction.create({
       data: {
         userId,
         amount,
@@ -76,7 +76,7 @@ export class WalletService {
         ...(entry.expiresAt && { expiresAt: entry.expiresAt, promoRemaining: amount }),
       },
     });
-    return { walletBalance: user.walletBalance, transportAmount };
+    return { walletBalance: user.walletBalance, transportAmount, transactionId: row.id };
   }
 
   /** Money leaving the wallet uses promotional credit first, the soonest to expire first, so the customer loses as little as possible. */

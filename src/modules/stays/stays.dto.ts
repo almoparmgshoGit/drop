@@ -266,6 +266,13 @@ export class CreateBranchStayDto extends BranchStayQuoteDto {
   @Type(() => StayPaymentDto)
   payments?: StayPaymentDto[];
 
+  /** Taken from the customer's wallet balance, beside the payments above. */
+  @IsOptional()
+  @IsNumber({ maxDecimalPlaces: 2 }, { message: 'مبلغ المحفظة غير صحيح' })
+  @Min(0)
+  @Max(1_000_000)
+  walletAmount?: number;
+
   /** The first night is an early check-in. Between the company and the hotel only: it adds to the hotel's cost, never to the customer's price. */
   @IsOptional()
   @IsBoolean()
