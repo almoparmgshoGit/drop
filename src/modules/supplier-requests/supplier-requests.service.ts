@@ -2,6 +2,7 @@ import { BadRequestException, ConflictException, ForbiddenException, Injectable,
 import { Prisma, SupplierRequest, SupplierRequestKind, SupplierRequestStatus } from '@prisma/client';
 import { AppSettingsService } from '../../common/services/app-settings.service';
 import { contactOf } from '../../common/utils/contact.util';
+import { branchContacts } from '../../common/utils/branch-contacts.util';
 import { InvoiceLedgerService } from '../../common/services/invoice-ledger.service';
 import { PrismaService } from '../../common/services/prisma.service';
 import { amountInWords } from '../../common/utils/invoice.util';
@@ -280,16 +281,20 @@ export class SupplierRequestsService {
 
   /** The request as printed: the row, the seller from the invoice settings and the branches for the footer. */
   async printable(id: string, actor?: ScopedActor) {
-    const [request, settings, branches] = await Promise.all([
+    const [request, settings, branches, contacts] = await Promise.all([
       this.detail(id, actor),
       this.ledger.invoiceSettings(this.prisma),
-      this.prisma.branch.findMany({ where: { isActive: true }, orderBy: { createdAt: 'asc' }, select: { name: true, city: true } }),
+      this.prisma.branch.findMany({ where: { isActive: true }, orderBy: { createdAt: 'asc' }, select: { id: true, name: true, city: true } }),
+      branchContacts(this.prisma),
     ]);
     return {
       ...request,
       amountInWords: request.total != null ? amountInWords(request.total) : null,
       seller: this.companies.seller(settings),
       branches: branches.map((branch) => branch.name),
+      branchContacts: contacts,
+      /** The city of the branch that wrote it; the head office's requests take the company's own. */
+      branchCity: branches.find((branch) => branch.id === request.branchId)?.city ?? null,
     };
   }
 

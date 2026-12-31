@@ -122,7 +122,7 @@ const MANIFEST_BOOKING_SELECT = {
       nationalId: true,
       notes: true,
       seatNumber: true,
-      hotelRoom: { select: { id: true, number: true, numbered: true, seq: true, type: true, hotelBookingId: true, hotelBooking: { select: { hotel: { select: { name: true } } } } } },
+      hotelRoom: { select: { id: true, number: true, numbered: true, seq: true, type: true, capacity: true, hotelBookingId: true, hotelBooking: { select: { hotel: { select: { name: true } } } } } },
       ticket: { select: { isBoarded: true, boardedAt: true, returnBoardedAt: true, noShowAt: true, returnNoShowAt: true } },
     },
   },
@@ -283,6 +283,7 @@ export class ManifestsService {
           /** False while the room waits for the hotel's number, so roomLabel is its sheet placeholder «غرفة n». */
           roomNumbered: isReturning ? null : p.hotelRoom?.numbered ?? null,
           roomSeq: isReturning ? null : p.hotelRoom?.seq ?? null,
+          roomCapacity: isReturning ? null : p.hotelRoom?.capacity ?? null,
           roomStayId: isReturning ? null : p.hotelRoom?.hotelBookingId ?? null,
           hotelName: isReturning ? null : p.hotelRoom?.hotelBooking.hotel.name ?? null,
           boardingPointName: isReturning ? null : booking.boardingPointName,
@@ -492,9 +493,10 @@ export class ManifestsService {
       (['cash', 'network', 'transfer', 'wallet', 'total'] as const).forEach((key) => { tally[key] += toHalalas(row[key]); });
       places.set(row.place, tally);
     }
-    const collectors = new Map<string, { name: string; cash: number; network: number; transfer: number; wallet: number; total: number }>();
+    const collectors = new Map<string, { name: string; branches: string[]; cash: number; network: number; transfer: number; wallet: number; total: number }>();
     for (const row of inventories.flatMap((inv) => inv.collectors)) {
-      const tally = collectors.get(row.name) ?? { name: row.name, cash: 0, network: 0, transfer: 0, wallet: 0, total: 0 };
+      const tally = collectors.get(row.name) ?? { name: row.name, branches: [], cash: 0, network: 0, transfer: 0, wallet: 0, total: 0 };
+      tally.branches = [...new Set([...tally.branches, ...row.branches])];
       (['cash', 'network', 'transfer', 'wallet', 'total'] as const).forEach((key) => { tally[key] += toHalalas(row[key]); });
       collectors.set(row.name, tally);
     }
@@ -570,7 +572,7 @@ export class ManifestsService {
         ...inventories[index],
       })),
       places: [...places.values()].map((p) => ({ place: p.place, cash: toSar(p.cash), network: toSar(p.network), transfer: toSar(p.transfer), wallet: toSar(p.wallet), total: toSar(p.total) })),
-      collectors: [...collectors.values()].map((c) => ({ name: c.name, cash: toSar(c.cash), network: toSar(c.network), transfer: toSar(c.transfer), wallet: toSar(c.wallet), total: toSar(c.total) })),
+      collectors: [...collectors.values()].map((c) => ({ name: c.name, branches: c.branches, cash: toSar(c.cash), network: toSar(c.network), transfer: toSar(c.transfer), wallet: toSar(c.wallet), total: toSar(c.total) })),
       /** Both legs' expense lines, each marked with its leg. */
       expenses: inventories.flatMap((inv, index) => inv.expenses.map((line) => ({ ...line, legRole: index === 0 ? 'OUTBOUND' : 'RETURN', tripCode: legs[index].tripCode }))),
       expensesByChannel: { cash: toSar(expensesByChannel.cash), network: toSar(expensesByChannel.network), transfer: toSar(expensesByChannel.transfer), other: toSar(expensesByChannel.other) },
@@ -615,7 +617,7 @@ export class ManifestsService {
         ...EXPENSE_LINES_SELECT,
         direction: true,
         busRentalPrice: true,
-        bus: { select: { plateNumber: true } },
+        bus: { select: { plateNumber: true, company: true, office: { select: { name: true } } } },
         origin: true,
         destination: true,
         price: true,
@@ -626,7 +628,7 @@ export class ManifestsService {
         accommodations: { select: { nights: true } },
         hotelBookings: {
           where: { status: 'CONFIRMED' },
-          select: { nightlyRate: true, privateNightlyRate: true, earlyCheckIn: true, earlyCheckInRate: true, rateUnit: true, extraCost: true, checkIn: true, checkOut: true, rooms: { select: { type: true, _count: { select: { occupants: true } } } } },
+          select: { nightlyRate: true, privateNightlyRate: true, earlyCheckIn: true, hotel: { select: { name: true } }, earlyCheckInRate: true, rateUnit: true, extraCost: true, checkIn: true, checkOut: true, rooms: { select: { type: true, _count: { select: { occupants: true } } } } },
         },
         bookings: {
           where: bookingWhere(scope),
@@ -641,7 +643,7 @@ export class ManifestsService {
             heldForCustomer: true,
             groupReference: true,
             payment: { select: { amount: true, walletAmount: true, status: true, method: true, waivedAmount: true } },
-            collections: { select: { amount: true, method: true, createdByName: true } },
+            collections: { select: { amount: true, method: true, createdByName: true, branch: { select: { name: true } } } },
             cashMovements: { where: { type: 'BOOKING_REFUND' }, select: { amount: true } },
             createdByName: true,
             collectionAssigneeName: true,
@@ -666,11 +668,12 @@ export class ManifestsService {
     const totals = { cash: 0, network: 0, transfer: 0, wallet: 0, retained: 0, salaryDeduction: 0, waived: 0 };
     const places = new Map<string, { place: string; cash: number; network: number; transfer: number; wallet: number }>();
     // جرد المحصِّلين: who took each amount from the customer, read from the collection itself, not where the booking was made.
-    const collectors = new Map<string, { name: string; cash: number; network: number; transfer: number; wallet: number }>();
-    const collect = (name: string, channel: PaymentChannel | 'wallet', amount: number) => {
+    const collectors = new Map<string, { name: string; branches: Set<string>; cash: number; network: number; transfer: number; wallet: number }>();
+    const collect = (name: string, channel: PaymentChannel | 'wallet', amount: number, branch: string) => {
       if (!amount) return;
-      const tally = collectors.get(name) ?? { name, cash: 0, network: 0, transfer: 0, wallet: 0 };
+      const tally = collectors.get(name) ?? { name, branches: new Set<string>(), cash: 0, network: 0, transfer: 0, wallet: 0 };
       tally[channel] += amount;
+      tally.branches.add(branch);
       collectors.set(name, tally);
     };
     const rows: unknown[] = [];
@@ -713,11 +716,11 @@ export class ManifestsService {
       // Staff collections name their collector; an app payment and the wallet go to whoever made the booking, else the app.
       const booker = booking.createdByName ?? SOURCE_LABELS[booking.source] ?? 'غير محدد';
       if (moneyRows.length > 0) {
-        moneyRows.forEach((row) => collect(row.createdByName ?? booker, CHANNEL_BY_COLLECTION[row.method], toHalalas(row.amount)));
+        moneyRows.forEach((row) => collect(row.createdByName ?? booker, CHANNEL_BY_COLLECTION[row.method], toHalalas(row.amount), row.branch?.name ?? place));
       } else {
-        (['cash', 'network', 'transfer'] as const).forEach((channel) => collect(booker, channel, byChannel[channel]));
+        (['cash', 'network', 'transfer'] as const).forEach((channel) => collect(booker, channel, byChannel[channel], place));
       }
-      collect(booker, 'wallet', wallet);
+      collect(booker, 'wallet', wallet, place);
       // Who took this booking's money: each staff collector once, else whoever made it when anything came in.
       const collectedBy = moneyRows.length > 0
         ? [...new Set(moneyRows.map((row) => row.createdByName ?? booker))]
@@ -790,7 +793,7 @@ export class ManifestsService {
     // pending marks an open custody's expense (قيد التسوية): counted now, final when the custody is settled.
     // onBus marks a line posted to the bus company: it comes out of the rent (already inside busRental), so it is listed and
     // its paid cash leaves the trip's cash, but it is not part of tripExpenses.
-    const expenseLines: { id: string; date: Date | null; group: string; category: string; description: string | null; source: string; channel: ExpenseChannel; payment: string; amount: number; pending: boolean; onBus?: boolean }[] = [];
+    const expenseLines: { id: string; date: Date | null; group: string; category: string; description: string | null; source: string; channel: ExpenseChannel; payment: string; amount: number; pending: boolean; onBus?: boolean; supplier?: string | null }[] = [];
     for (const entry of trip.accountEntries) {
       const onBus = entry.chargedTo === 'BUS_COMPANY';
       if (onBus ? entry.category.group === 'INCOME' : entry.chargedTo !== 'OFFICE' || !(EXPENSE_GROUPS as readonly string[]).includes(entry.category.group)) continue;
@@ -806,6 +809,7 @@ export class ManifestsService {
         channel: entry.settlement === 'PAID' && paidBy ? paidBy : 'other',
         payment: SETTLEMENT_LABELS[entry.settlement] ?? (paidBy ? CHANNEL_LABELS[paidBy] : 'غير محدد'),
         amount: toHalalas(entry.amount),
+        supplier: entry.supplierName,
         pending: false,
         ...(onBus && { onBus: true }),
       });
@@ -830,6 +834,7 @@ export class ManifestsService {
           channel: 'cash',
           payment,
           amount,
+          supplier: expense.supplierName,
           pending,
         });
       }
@@ -850,6 +855,7 @@ export class ManifestsService {
         channel: paidBy,
         payment: paidBy === 'other' ? 'غير محدد' : CHANNEL_LABELS[paidBy],
         amount: toHalalas(expense.amount),
+        supplier: expense.supplierName,
         pending: false,
       });
     }
@@ -867,6 +873,8 @@ export class ManifestsService {
       })),
       collectors: [...collectors.values()].map((c) => ({
         name: c.name,
+        /** The branches the money was taken at. */
+        branches: [...c.branches],
         cash: toSar(c.cash),
         network: toSar(c.network),
         transfer: toSar(c.transfer),
@@ -875,6 +883,8 @@ export class ManifestsService {
       })),
       /** The trip expenses line by line (those not onBus add up to tripExpenses), each with how it was paid; onBus lines come out of the rent. */
       expenses: expenseLines.map((line) => ({ ...line, amount: toSar(line.amount) })),
+      /** Who the bus and the stay are owed to, named beside their cost on the printed account. */
+      suppliers: { bus: trip.bus ? trip.bus.office?.name ?? trip.bus.company : null, hotels: [...new Set(trip.hotelBookings.map((stay) => stay.hotel.name))] },
       /** The trip expenses by how they were paid; other = deferred, prepaid or with no method, not out of the trip's cash. */
       expensesByChannel: { cash: toSar(expenseBy.cash), network: toSar(expenseBy.network), transfer: toSar(expenseBy.transfer), other: toSar(expenseBy.other) },
       /** Seats sold and their ticket prices per boarding city, in the bus's order; empty unless the trip is a multi-city route. */

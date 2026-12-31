@@ -4,6 +4,7 @@ import { Prisma } from '@prisma/client';
 import { IsObject } from 'class-validator';
 import { RequirePermission } from '../../common/decorators/auth.decorators';
 import { PrismaService } from '../../common/services/prisma.service';
+import { branchContacts } from '../../common/utils/branch-contacts.util';
 import { INVOICE_SETTING_DEFAULTS } from '../../common/utils/invoice.util';
 
 /**
@@ -16,7 +17,7 @@ const ORIENTATIONS = ['portrait', 'landscape'] as const;
 type Orientation = (typeof ORIENTATIONS)[number];
 const DOC_KEY = /^(\*|[a-z0-9][a-z0-9.-]{0,79})$/;
 const COLOR = /^#[0-9a-fA-F]{6}$/;
-const HEADERS = ['band', 'line', 'minimal', 'none'];
+const HEADERS = ['form', 'band', 'line', 'minimal', 'none'];
 const LOGOS = ['right', 'center', 'left', 'none'];
 
 const text = (value: unknown, max: number) => (typeof value === 'string' ? value.trim().slice(0, max) : undefined);
@@ -55,7 +56,8 @@ export function cleanPrintSettings(raw: Record<string, unknown>) {
     pageNumbers: bool(raw.pageNumbers),
     signatures: Array.isArray(raw.signatures) ? raw.signatures.map((label) => text(label, 40)).filter((label): label is string => !!label).slice(0, 6) : undefined,
     footerNote: text(raw.footerNote, 400),
-    hiddenColumns: Object.keys(hidden).length ? hidden : undefined,
+    // An empty list is kept: it says every column prints, where the document's ready form leaves some off.
+    hiddenColumns: raw.hiddenColumns && typeof raw.hiddenColumns === 'object' && !Array.isArray(raw.hiddenColumns) ? hidden : undefined,
   };
   return Object.fromEntries(Object.entries(settings).filter(([, value]) => value !== undefined)) as Prisma.InputJsonObject;
 }
@@ -84,16 +86,17 @@ class PrintTemplatesService {
 
   /** What one document prints with: its own design and the shared one, for each orientation (null where none is saved). */
   async forDoc(key: string) {
-    const [rows, stored] = await Promise.all([
+    const [rows, stored, branches] = await Promise.all([
       this.prisma.printTemplate.findMany({ where: { docKey: { in: ['*', keyOf(key)] } } }),
       this.prisma.setting.findMany({ where: { key: { in: ['sellerName', 'sellerTagline', 'vatNumber', 'crNumber', 'sellerCity'] } } }),
+      branchContacts(this.prisma),
     ]);
     const settings: Record<string, string> = { ...INVOICE_SETTING_DEFAULTS, ...Object.fromEntries(stored.map((row) => [row.key, row.value])) };
     const pick = (docKey: string, orientation: Orientation) => rows.find((row) => row.docKey === docKey && row.orientation === orientation)?.settings ?? null;
     return {
       shared: { portrait: pick('*', 'portrait'), landscape: pick('*', 'landscape') },
       /** The company line under the logo (الإعدادات ← بيانات الفاتورة). */
-      company: { name: settings.sellerName ?? '', tagline: settings.sellerTagline ?? '', vatNumber: settings.vatNumber ?? '', crNumber: settings.crNumber ?? '', city: settings.sellerCity ?? '' },
+      company: { name: settings.sellerName ?? '', tagline: settings.sellerTagline ?? '', vatNumber: settings.vatNumber ?? '', crNumber: settings.crNumber ?? '', city: settings.sellerCity ?? '', branches },
       doc: key === '*' ? { portrait: null, landscape: null } : { portrait: pick(key, 'portrait'), landscape: pick(key, 'landscape') },
     };
   }
