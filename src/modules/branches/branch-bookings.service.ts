@@ -26,6 +26,8 @@ import { BookingsService, randomCode, toSar } from '../bookings/bookings.service
 import { CustomerHoldsService } from '../customer-holds/customer-holds.service';
 import { CashActor, CashService } from '../cash/cash.service';
 import { CollectionsService } from '../cash/collections.service';
+import { DocumentReaderService } from './document-reader.service';
+import { TravelDocument, documentFromCode } from '../../common/utils/travel-document.util';
 import { CreateJourneyDto, CustomerDto, JourneyQuoteDto, RebookDto, TripSearchQuery } from './branches.dto';
 import { BookingCancellationService } from '../../common/services/booking-cancellation.service';
 import { cancelledTicketsTake } from '../../common/utils/ticket-cancel.util';
@@ -176,6 +178,7 @@ export class BranchBookingsService {
     private appSettings: AppSettingsService,
     private cancellation: BookingCancellationService,
     private holds: CustomerHoldsService,
+    private documents: DocumentReaderService,
   ) {}
 
   // ---------------------------------------------------------------- what the screen needs
@@ -467,6 +470,51 @@ export class BranchBookingsService {
       },
     });
     return hotels.map((hotel) => ({ ...hotel, bedPrice: hotel.bedPrice === null ? null : Number(hotel.bedPrice), privateRoomPrice: hotel.privateRoomPrice === null ? null : Number(hotel.privateRoomPrice) }));
+  }
+
+  async travellerFromCode(code: string, actor: { permissions: string[] }) {
+    if (/[\u0621-\u064A]/.test(code)) throw new BadRequestException('غيّر لغة لوحة المفاتيح إلى الإنجليزية ثم أعد المسح');
+    const document = documentFromCode(code);
+    if (!document) throw new BadRequestException('لا يوجد رقم هوية في هذا الباركود. أعد المسح أو صوّر الوثيقة');
+    return this.travellerOf(document, actor);
+  }
+
+  async travellerFromPhoto(photo: Buffer, actor: { permissions: string[] }) {
+    const document = await this.documents.read(photo);
+    if (!document) throw new BadRequestException('لم تُقرأ أسطر الوثيقة. اجعل الأسطر التي فيها <<< كاملة وواضحة داخل الصورة وأعد التصوير');
+    return this.travellerOf(document, actor);
+  }
+
+  /**
+   * The document completed from our own records: whoever booked before with this number comes back with the name and phone
+   * saved then. Only for the counter: a marketer gets what the document itself says, as they may not look customers up.
+   */
+  private async travellerOf(document: TravelDocument, actor: { permissions: string[] }) {
+    const idNumber = document.idNumber;
+    const known = actor.permissions.includes('bookings.create');
+    const [user, passenger] = known
+      ? await Promise.all([
+          this.prisma.user.findFirst({ where: { idNumber }, orderBy: { createdAt: 'desc' }, select: { name: true, phone: true, gender: true, nationality: true } }),
+          this.prisma.bookingPassenger.findFirst({
+            where: { nationalId: idNumber },
+            orderBy: { booking: { createdAt: 'desc' } },
+            select: { fullName: true, phone: true, gender: true, nationality: true },
+          }),
+        ])
+      : [null, null];
+    return {
+      idNumber,
+      name: user?.name || passenger?.fullName || document.name,
+      gender: document.gender ?? user?.gender ?? passenger?.gender ?? null,
+      nationality: document.nationality ?? user?.nationality ?? passenger?.nationality ?? null,
+      phone: user?.phone ?? passenger?.phone ?? null,
+      /** Someone who booked with us before, so the details are the saved ones. */
+      known: !!(user || passenger),
+      /** The name was read from the photo, letter by letter: the employee compares it with the document. */
+      reviewName: !(user?.name || passenger?.fullName) && !!document.name,
+      expiresOn: document.expiresOn,
+      expired: !!document.expiresOn && document.expiresOn < riyadhDate(new Date()),
+    };
   }
 
   /** Everything the counter needs about a returning customer: their details to fill the form, and their bookings so far. */

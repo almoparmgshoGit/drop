@@ -1,9 +1,13 @@
-import { Body, Controller, Get, HttpCode, Param, Post, Query, Req } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Get, HttpCode, Param, Post, Query, Req, UploadedFile, UseInterceptors } from '@nestjs/common';
+import { FileInterceptor } from '@nestjs/platform-express';
+import { Throttle } from '@nestjs/throttler';
 import { DeclineDto } from '../marketers/marketers.dto';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { RequirePermission, SellsForeignTrips } from '../../common/decorators/auth.decorators';
 import { BranchBookingsService } from './branch-bookings.service';
-import { BranchQuery, CreateJourneyDto, CustomerLookupQuery, JourneyQuoteDto, RebookDto, SeatMapQuery, TripSearchQuery } from './branches.dto';
+import { BranchQuery, CreateJourneyDto, CustomerLookupQuery, DocumentCodeDto, JourneyQuoteDto, RebookDto, SeatMapQuery, TripSearchQuery } from './branches.dto';
+
+const MAX_DOCUMENT_PHOTO_BYTES = 8 * 1024 * 1024;
 
 @ApiTags('Branch bookings')
 @Controller('branch-bookings')
@@ -82,6 +86,26 @@ export class BranchBookingsController {
   @ApiOperation({ summary: 'Fill the form from an earlier customer with this phone' })
   customer(@Req() req, @Query() query: CustomerLookupQuery) {
     return this.bookings.findCustomer(query.phone, req.user);
+  }
+
+  @Post('document')
+  @HttpCode(200)
+  @RequirePermission('bookings.create', 'marketers.request')
+  @Throttle({ default: { limit: 40, ttl: 60_000 } })
+  @ApiOperation({ summary: 'A traveller from the barcode of their ID, or from what a document reader typed' })
+  documentCode(@Req() req, @Body() dto: DocumentCodeDto) {
+    return this.bookings.travellerFromCode(dto.code, req.user);
+  }
+
+  @Post('document/photo')
+  @HttpCode(200)
+  @RequirePermission('bookings.create', 'marketers.request')
+  @Throttle({ default: { limit: 20, ttl: 60_000 } })
+  @UseInterceptors(FileInterceptor('photo', { limits: { fileSize: MAX_DOCUMENT_PHOTO_BYTES } }))
+  @ApiOperation({ summary: 'A traveller from a photo of their passport page or ID card back; the photo is not kept' })
+  documentPhoto(@Req() req, @UploadedFile() file?: { buffer: Buffer }) {
+    if (!file?.buffer?.length) throw new BadRequestException('التقط صورة الوثيقة أولًا');
+    return this.bookings.travellerFromPhoto(file.buffer, req.user);
   }
 
   @Get('recent')

@@ -164,6 +164,13 @@ export class BranchQuery {
   branchId?: string;
 }
 
+export class DocumentCodeDto {
+  /** What the barcode or the reader gave. Named «code» so the audit log leaves it out. */
+  @IsString()
+  @Length(5, 2000, { message: 'لم تكتمل القراءة، أعد المسح' })
+  code: string;
+}
+
 export class CustomerLookupQuery {
   @IsString()
   @Length(9, 20)

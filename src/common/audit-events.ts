@@ -101,6 +101,8 @@ export const AUDIT_EVENTS: Record<string, Event> = {
   'PUT /users/:id/crew-roles': on('customers', 'تعديل إسناد موظف كمشرف أو سائق'),
   'POST /branch-bookings': on('bookings', 'تسجيل حجز من الفرع'),
   'POST /branch-bookings/quote': on('bookings', 'حساب سعر حجز', true),
+  'POST /branch-bookings/document': on('bookings', 'مسح باركود هوية راكب'),
+  'POST /branch-bookings/document/photo': on('bookings', 'قراءة وثيقة راكب من صورة'),
   'PUT /marketers/tiers': on('bookings', 'تعديل شرائح عمولة المسوّقين'),
   'POST /marketers': on('bookings', 'إضافة مسوّق'),
   'PATCH /marketers/:id': on('bookings', 'تعديل مسوّق أو إيقافه'),
