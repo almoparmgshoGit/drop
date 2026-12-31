@@ -14,7 +14,7 @@ import { passengerWeights } from '../../common/utils/housing-price.util';
 import { paymentFigures } from '../../common/utils/payment.util';
 import { legOwed } from '../../common/utils/journey-money.util';
 import { normalizeSaudiPhone } from '../../common/utils/phone.util';
-import { CustomerLookup, parseCustomerLookup } from '../../common/utils/identity.util';
+import { CustomerLookup, birthDateOf, birthDay, parseCustomerLookup } from '../../common/utils/identity.util';
 import { CustomerLookupService, LOOKUP_RESULT_LIMIT } from '../../common/services/customer-lookup.service';
 import { signTicketToken } from '../../common/utils/ticket-token.util';
 import { AdminBookingsQuery, BoardingOverrideDto, ChangeBoardingPointDto, ChangeSeatDto, QUICK_SEARCH_FIELDS, QuickSearchField, UpdatePassengerDto } from './bookings.dto';
@@ -511,7 +511,7 @@ export class BookingsAdminService {
             drivers: { where: { isPrimary: true }, select: { user: { select: { name: true } } } },
           },
         },
-        passengers: { select: { id: true, fullName: true, phone: true, nationalId: true, gender: true, nationality: true, notes: true, roomNote: true, seatNumber: true, cancelled: true, hotelRoom: { select: { number: true, type: true, hotelBooking: { select: { hotel: { select: { id: true, name: true } } } } } }, ticket: TICKET_SELECT } },
+        passengers: { select: { id: true, fullName: true, phone: true, nationalId: true, gender: true, nationality: true, birthDate: true, notes: true, roomNote: true, seatNumber: true, cancelled: true, hotelRoom: { select: { number: true, type: true, hotelBooking: { select: { hotel: { select: { id: true, name: true } } } } } }, ticket: TICKET_SELECT } },
         payment: true,
         paymentTransactions: { where: { type: 'REFUND' }, orderBy: { number: 'asc' } },
         collections: { orderBy: { createdAt: 'asc' }, select: { id: true, method: true, amount: true, reference: true, createdByName: true, createdAt: true, carriedBookingId: true } },
@@ -659,9 +659,10 @@ export class BookingsAdminService {
       const notes = dto.notes === undefined ? passenger.notes : dto.notes || null;
       const gender = dto.gender === undefined ? passenger.gender : dto.gender;
       const nationality = dto.nationality === undefined ? passenger.nationality : dto.nationality || null;
+      const birthDate = dto.birthDate === undefined ? passenger.birthDate : birthDateOf(dto.birthDate);
       if (
         fullName === passenger.fullName && phone === passenger.phone && nationalId === passenger.nationalId && notes === passenger.notes &&
-        gender === passenger.gender && nationality === passenger.nationality
+        gender === passenger.gender && nationality === passenger.nationality && birthDay(birthDate) === birthDay(passenger.birthDate)
       ) {
         throw new BadRequestException('لا يوجد تغيير للحفظ');
       }
@@ -671,15 +672,15 @@ export class BookingsAdminService {
         await lockTripsWithLinked(tx, [booking.tripId]);
         await assertIdsFreeOnTrips(tx, [booking.tripId], [nationalId], passengerId);
       }
-      await tx.bookingPassenger.update({ where: { id: passengerId }, data: { fullName, phone, nationalId, notes, gender, nationality } });
+      await tx.bookingPassenger.update({ where: { id: passengerId }, data: { fullName, phone, nationalId, notes, gender, nationality, birthDate } });
       await tx.booking.update({ where: { id: bookingId }, data: { updatedAt: new Date() } });
       await this.events.record(tx, {
         bookingId,
         action: 'PASSENGER_UPDATED',
         actorId,
         reason: dto.reason,
-        before: { fullName: passenger.fullName, phone: passenger.phone, nationalId: passenger.nationalId, notes: passenger.notes, gender: passenger.gender, nationality: passenger.nationality },
-        after: { fullName, phone, nationalId, notes, gender, nationality },
+        before: { fullName: passenger.fullName, phone: passenger.phone, nationalId: passenger.nationalId, notes: passenger.notes, gender: passenger.gender, nationality: passenger.nationality, birthDate: birthDay(passenger.birthDate) },
+        after: { fullName, phone, nationalId, notes, gender, nationality, birthDate: birthDay(birthDate) },
         ip,
       });
       // National id and staff notes are not the customer's concern, the same rule as the booking updates.

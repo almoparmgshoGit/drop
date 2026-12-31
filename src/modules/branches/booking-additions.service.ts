@@ -16,6 +16,7 @@ const routedTrip = <T extends { trip: Parameters<typeof pricedForRoute>[0]; boar
 import { hotelHousingTerms, housingCharge, HousingTerms, privateRoomsNeeded } from '../../common/utils/housing-price.util';
 import { vatInside } from '../../common/utils/invoice.util';
 import { lockTripsWithLinked, ridesBack, takeLinkedPlaces, takeLinkedSeats, takeTripCapacity } from '../../common/utils/linked-seats.util';
+import { birthDateOf } from '../../common/utils/identity.util';
 import { assertIdsFreeOnTrips } from '../../common/utils/passenger-ids.util';
 import { halalas, PAID_PAYMENT_STATUSES } from '../../common/utils/payment.util';
 import { recordIntercityDue } from '../../common/utils/intercity.util';
@@ -154,6 +155,7 @@ export class BookingAdditionsService {
       nationalId: passenger.nationalId || null,
       gender: passenger.gender ?? null,
       nationality: passenger.nationality ?? null,
+      birthDate: birthDateOf(passenger.birthDate),
       phone: phoneOf(passenger.phone),
     }));
     const seatsByBooking = new Map((dto.seats ?? []).map((row) => [row.bookingId, row.seats.map((seat) => (seat ? String(parseInt(seat, 10)) : ''))]));

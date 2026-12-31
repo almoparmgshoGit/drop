@@ -78,7 +78,7 @@ const BOOKING_SELECT = {
   passengers: {
     where: { cancelled: false },
     orderBy: { position: 'asc' as const },
-    select: { id: true, fullName: true, phone: true, nationalId: true, gender: true, nationality: true, seatNumber: true, position: true, hotelRoomId: true, ticket: { select: { id: true, isBoarded: true } } },
+    select: { id: true, fullName: true, phone: true, nationalId: true, gender: true, nationality: true, birthDate: true, seatNumber: true, position: true, hotelRoomId: true, ticket: { select: { id: true, isBoarded: true } } },
   },
 } satisfies Prisma.BookingSelect;
 type MovingBooking = Prisma.BookingGetPayload<{ select: typeof BOOKING_SELECT }>;
@@ -608,6 +608,7 @@ export class TripMergeService {
             nationalId: p.nationalId,
             gender: p.gender,
             nationality: p.nationality,
+            birthDate: p.birthDate,
             position: p.position,
             seatNumber: seats[index] ?? null,
           })),

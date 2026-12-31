@@ -50,7 +50,7 @@ describe("A traveller's details from their document", () => {
 
   it('reads a passport from a photo, and says when the photo has none', async () => {
     const res = await request(app.getHttpServer()).post(`${API}/branch-bookings/document/photo`).set(clerk).attach('photo', PASSPORT_PHOTO).expect(200);
-    expect(res.body).toMatchObject({ idNumber: 'AB1234567', name: 'MOHAMMED ASLAM KHAN', gender: 'MALE', nationality: 'باكستاني', expiresOn: '2029-05-20', reviewName: true });
+    expect(res.body).toMatchObject({ idNumber: 'AB1234567', name: 'MOHAMMED ASLAM KHAN', gender: 'MALE', nationality: 'باكستاني', birthDate: '1985-03-14', expiresOn: '2029-05-20', reviewName: true });
     await request(app.getHttpServer()).post(`${API}/branch-bookings/document/photo`).set(clerk).expect(400);
     await request(app.getHttpServer()).post(`${API}/branch-bookings/document/photo`).set(clerk).attach('photo', readFileSync(__filename), 'a.jpg').expect(400);
   });

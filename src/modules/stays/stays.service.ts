@@ -13,6 +13,7 @@ import { applicableRule, CancellationRule, daysUntil, parseCancellationRules } f
 import { hotelRatingSummaries, NO_RATINGS } from '../../common/utils/hotel-ratings.util';
 import { GALLERY_SELECT } from '../../common/utils/gallery.util';
 import { SERVICE_SELECT } from '../../common/utils/services.util';
+import { birthDateOf, birthDay } from '../../common/utils/identity.util';
 import { RIYADH_OFFSET_MS, riyadhDate } from '../../common/utils/time.util';
 import { randomCode, toHalalas, toSar } from '../bookings/bookings.service';
 import { earlyCheckInRateOf } from '../../common/utils/payment.util';
@@ -415,7 +416,7 @@ export class StaysService {
       paid: toSar(paid),
       remaining: toSar(Math.max(0, toHalalas(stay.totalPrice) - paid)),
       collections: stay.collections.map((row) => ({ ...row, amount: Number(row.amount) })),
-      guestList: (stay.guestList as { fullName: string; idNumber?: string | null; phone?: string | null; gender?: string | null; nationality?: string | null }[] | null) ?? [],
+      guestList: (stay.guestList as { fullName: string; idNumber?: string | null; phone?: string | null; gender?: string | null; nationality?: string | null; birthDate?: string | null }[] | null) ?? [],
       hotel: {
         id: stay.hotel.id,
         name: stay.hotel.name,
@@ -864,6 +865,7 @@ export class StaysService {
       phone: guest.phone?.trim() ? normalizeSaudiPhone(guest.phone) : index === 0 ? phone : null,
       gender: guest.gender ?? (index === 0 ? dto.customer.gender : null) ?? null,
       nationality: guest.nationality ?? (index === 0 ? dto.customer.nationality : null) ?? null,
+      birthDate: birthDay(birthDateOf(guest.birthDate ?? (index === 0 ? dto.customer.birthDate : null), 'النزيل')),
     }));
 
     try {

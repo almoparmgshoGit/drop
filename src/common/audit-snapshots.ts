@@ -141,7 +141,7 @@ function fingerprint(text: string) {
   return (hash >>> 0).toString(16);
 }
 
-const PASSENGER_FIELDS = ['fullName', 'phone', 'nationalId', 'seatNumber', 'gender', 'nationality', 'notes', 'roomNote'] as const;
+const PASSENGER_FIELDS = ['fullName', 'phone', 'nationalId', 'seatNumber', 'gender', 'nationality', 'birthDate', 'notes', 'roomNote'] as const;
 
 const LOADERS: Record<AuditRecordType, Loader> = {
   async booking(db, id) {
@@ -570,6 +570,7 @@ const PASSENGER_LABELS: Record<string, string> = {
   seatNumber: 'المقعد',
   gender: 'الجنس',
   nationality: 'الجنسية',
+  birthDate: 'تاريخ الميلاد',
   notes: 'ملاحظات',
   roomNote: 'ملاحظة السكن',
 };

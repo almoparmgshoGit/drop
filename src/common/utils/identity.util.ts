@@ -13,6 +13,19 @@ export const ID_TYPE_LABELS: Record<IdType, string> = {
 /** A national ID holder is Saudi, so choosing one fills the nationality instead of asking for it twice. */
 export const SAUDI_NATIONALITY = 'سعودي';
 
+/** A birth date sent as YYYY-MM-DD, or null without one. Refuses days like 02-31, which JavaScript would roll over silently, and days still to come. */
+export function birthDateOf(value: string | null | undefined, whose = 'الراكب'): Date | null {
+  if (!value) return null;
+  const date = new Date(`${value}T00:00:00.000Z`);
+  if (Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== value || date > new Date() || date.getUTCFullYear() < 1900) {
+    throw new BadRequestException(`تاريخ ميلاد ${whose} غير صحيح`);
+  }
+  return date;
+}
+
+/** The day of a stored birth date, as YYYY-MM-DD. */
+export const birthDay = (date: Date | null | undefined) => date?.toISOString().slice(0, 10) ?? null;
+
 /** Latin digits, no spaces or dashes, passport letters upper-case: the one form numbers are stored and searched in. */
 export function cleanIdNumber(input: string) {
   return toEnglishDigits(String(input ?? '')).replace(/[\s-]/g, '').toUpperCase();

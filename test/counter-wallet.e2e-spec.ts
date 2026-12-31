@@ -157,6 +157,25 @@ describe('Paying from the wallet at the counter', () => {
     await request(http()).post(`${API}/branch-bookings`).set(other.auth).send(body(customer.phone, { walletAmount: 110 })).expect(403);
   });
 
+  it('works from the team app for a cashier who may collect there, and only for them', async () => {
+    const teamClerk = async (extraPermissions: string[]) => {
+      const user = await createStaff(prisma, 'STAFF', nextPhone(), 'rank-branch-clerk');
+      await prisma.user.update({ where: { id: user.id }, data: { branchId, extraPermissions } });
+      return { ...(await loginStaff(app, user.phone)).auth, 'X-Durob-App': 'team' };
+    };
+    const customer = await customerWith(110);
+    const may = await teamClerk(['team:bookings.create', 'team:collections.collect']);
+    const context = await request(http()).get(`${API}/branch-bookings/context`).set(may).expect(200);
+    expect(context.body.canTakePayment).toBe(true);
+    const seen = await request(http()).get(`${API}/branch-bookings/customer/wallet`).query({ phone: customer.phone }).set(may).expect(200);
+    expect(seen.body.balance).toBe(110);
+    const res = await request(http()).post(`${API}/branch-bookings`).set(may).send(body(customer.phone, { branchId, walletAmount: 60, payments: [{ method: 'NETWORK', amount: 50 }] })).expect(201);
+    expect(res.body).toMatchObject({ paid: 110, remaining: 0 });
+    const mayNot = await teamClerk(['team:bookings.create']);
+    expect((await request(http()).get(`${API}/branch-bookings/context`).set(mayNot).expect(200)).body.canTakePayment).toBe(false);
+    await request(http()).get(`${API}/branch-bookings/customer/wallet`).query({ phone: customer.phone }).set(mayNot).expect(403);
+  });
+
   it('pays a stay from ordinary money only, and gives it back on cancellation', async () => {
     const stay = (phone: string, extra: object) => {
       const day = (offset: number) => new Date(Date.now() + offset * 86_400_000).toISOString().slice(0, 10);

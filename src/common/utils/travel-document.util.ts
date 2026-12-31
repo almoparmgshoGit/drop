@@ -11,6 +11,8 @@ export type TravelDocument = {
   gender: 'MALE' | 'FEMALE' | null;
   nationality: string | null;
   /** YYYY-MM-DD */
+  birthDate: string | null;
+  /** YYYY-MM-DD */
   expiresOn: string | null;
 };
 
@@ -53,6 +55,15 @@ function dateOf(text: string, now: Date) {
   return date.getUTCMonth() === month - 1 && date.getUTCDate() === day && year < now.getUTCFullYear() + 30 ? date.toISOString().slice(0, 10) : null;
 }
 
+/** The lines give a birth year in two digits: the latest one that has already come (850314 is 1985, 200101 is 2020). */
+function birthOf(text: string, now: Date) {
+  if (!/^\d{6}$/.test(text)) return null;
+  const [year, month, day] = [2000 + Number(text.slice(0, 2)), Number(text.slice(2, 4)), Number(text.slice(4))];
+  const on = (value: number) => new Date(Date.UTC(value, month - 1, day));
+  const date = on(year) > now ? on(year - 100) : on(year);
+  return date.getUTCMonth() === month - 1 && date.getUTCDate() === day ? date.toISOString().slice(0, 10) : null;
+}
+
 const genderOf = (char: string) => (char === 'M' ? ('MALE' as const) : char === 'F' ? ('FEMALE' as const) : null);
 
 /** «KHAN<<MOHAMMED<ASLAM» → «MOHAMMED ASLAM KHAN»: given names first, as people are called. */
@@ -70,7 +81,7 @@ function passport(first: string, second: string, now: Date): TravelDocument | nu
   if (!checks(number, numberCheck) || !checks(birth, birthCheck) || !checks(expiry, expiryCheck)) return null;
   const idNumber = number.replace(/</g, '');
   if (idNumber.length < 5) return null;
-  return { idNumber, name: nameOf(pad(first, 44).slice(5)), gender: genderOf(line[20]), nationality: NATIONALITY_OF[letters(line.slice(10, 13))] ?? null, expiresOn: dateOf(expiry, now) };
+  return { idNumber, name: nameOf(pad(first, 44).slice(5)), gender: genderOf(line[20]), nationality: NATIONALITY_OF[letters(line.slice(10, 13))] ?? null, birthDate: birthOf(birth, now), expiresOn: dateOf(expiry, now) };
 }
 
 function card(first: string, second: string, third: string, now: Date): TravelDocument | null {
@@ -82,7 +93,7 @@ function card(first: string, second: string, third: string, now: Date): TravelDo
   const cardNumber = checks(top.slice(5, 14), digits(top[14])) ? top.slice(5, 14).replace(/</g, '') : '';
   const idNumber = own ?? cardNumber;
   if (idNumber.length < 5) return null;
-  return { idNumber, name: nameOf(third), gender: genderOf(middle[7]), nationality: NATIONALITY_OF[letters(middle.slice(15, 18))] ?? null, expiresOn: dateOf(expiry, now) };
+  return { idNumber, name: nameOf(third), gender: genderOf(middle[7]), nationality: NATIONALITY_OF[letters(middle.slice(15, 18))] ?? null, birthDate: birthOf(birth, now), expiresOn: dateOf(expiry, now) };
 }
 
 /** The one Saudi ID number inside a longer text; none when there are two different ones to choose from. */
@@ -104,7 +115,7 @@ export function documentFromLines(text: string, now = new Date()): TravelDocumen
 
 /** What a barcode, or a reader that types what it reads, gave. Null when it carries no document's number. */
 export function documentFromCode(raw: string, now = new Date()): TravelDocument | null {
-  const only = (idNumber: string, nationality: string | null = null): TravelDocument => ({ idNumber, name: null, gender: null, nationality, expiresOn: null });
+  const only = (idNumber: string, nationality: string | null = null): TravelDocument => ({ idNumber, name: null, gender: null, nationality, birthDate: null, expiresOn: null });
   const lines = documentFromLines(raw, now);
   if (lines) return lines;
   const compact = cleanIdNumber(raw).replace(/[^A-Z0-9<]/g, '');

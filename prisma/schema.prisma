@@ -1614,6 +1614,8 @@ model BookingPassenger {
   gender          Gender?
   /// From NATIONALITIES, as for customers.
   nationality     String?
+  /// Optional: read from the document, or typed.
+  birthDate       DateTime?        @db.Date
   roomNote        String?
   hotelRoomId     String?
   hotelRoom       HotelRoom?       @relation(fields: [hotelRoomId], references: [id], onDelete: SetNull)

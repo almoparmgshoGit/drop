@@ -305,6 +305,11 @@ export class UpdatePassengerDto extends AdminEditDto {
   @IsOptional()
   @IsIn(NATIONALITIES, { message: 'اختر الجنسية من القائمة' })
   nationality?: string | null;
+
+  /** Null clears it. */
+  @IsOptional()
+  @Matches(/^\d{4}-\d{2}-\d{2}$/, { message: 'صيغة تاريخ الميلاد غير صحيحة' })
+  birthDate?: string | null;
 }
 
 export class ChangeSeatDto extends AdminEditDto {

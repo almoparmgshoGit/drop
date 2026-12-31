@@ -377,6 +377,10 @@ export class JourneyPassengerDto {
   @IsOptional()
   @IsIn(NATIONALITIES, { message: 'اختر الجنسية من القائمة' })
   nationality?: string;
+
+  @IsOptional()
+  @Matches(/^\d{4}-\d{2}-\d{2}$/, { message: 'صيغة تاريخ الميلاد غير صحيحة' })
+  birthDate?: string;
 }
 
 export class JourneyPaymentDto {

@@ -33,7 +33,7 @@ import { BookingCancellationService } from '../../common/services/booking-cancel
 import { LoyaltyService } from '../../common/services/loyalty.service';
 import { WalletService } from '../../common/services/wallet.service';
 import { cancelledTicketsTake } from '../../common/utils/ticket-cancel.util';
-import { identityData, idTypeOfNumber } from '../../common/utils/identity.util';
+import { birthDateOf, birthDay, identityData, idTypeOfNumber } from '../../common/utils/identity.util';
 import { cityTripWhere, servedCity } from '../../common/utils/branch-city.util';
 import { PACKAGE_MAX_PERSONS, PACKAGE_PRICE_SELECT, SoldTrip, departuresWith, isOnPackage, packageGroupTotal, packagePriceTiers, soldAs } from '../../common/utils/package-price.util';
 import { seatPricing } from '../../common/utils/dynamic-pricing.util';
@@ -498,11 +498,11 @@ export class BranchBookingsService {
     const known = actor.permissions.includes('bookings.create');
     const [user, passenger] = known
       ? await Promise.all([
-          this.prisma.user.findFirst({ where: { idNumber }, orderBy: { createdAt: 'desc' }, select: { name: true, phone: true, gender: true, nationality: true } }),
+          this.prisma.user.findFirst({ where: { idNumber }, orderBy: { createdAt: 'desc' }, select: { name: true, phone: true, gender: true, nationality: true, birthDate: true } }),
           this.prisma.bookingPassenger.findFirst({
             where: { nationalId: idNumber },
             orderBy: { booking: { createdAt: 'desc' } },
-            select: { fullName: true, phone: true, gender: true, nationality: true },
+            select: { fullName: true, phone: true, gender: true, nationality: true, birthDate: true },
           }),
         ])
       : [null, null];
@@ -511,6 +511,7 @@ export class BranchBookingsService {
       name: user?.name || passenger?.fullName || document.name,
       gender: document.gender ?? user?.gender ?? passenger?.gender ?? null,
       nationality: document.nationality ?? user?.nationality ?? passenger?.nationality ?? null,
+      birthDate: document.birthDate ?? birthDay(user?.birthDate ?? passenger?.birthDate),
       phone: user?.phone ?? passenger?.phone ?? null,
       /** Someone who booked with us before, so the details are the saved ones. */
       known: !!(user || passenger),
@@ -960,7 +961,7 @@ export class BranchBookingsService {
       id: true, bookingReference: true, groupReference: true, tripId: true, userId: true, status: true, kind: true, leg: true, category: true, serviceType: true,
       packageId: true, customPackageId: true, branchId: true, source: true, createdById: true, createdByName: true, totalPrice: true, priceAdjustment: true, priceAdjustmentReason: true,
       boardingPointId: true, boardingCity: true, dropOffCity: true, stayHotelId: true, stayCheckIn: true, stayCheckOut: true, stayNights: true, roomChoice: true,
-      passengers: { where: { cancelled: false }, orderBy: { position: 'asc' as const }, select: { fullName: true, nationalId: true, gender: true, nationality: true, phone: true, seatNumber: true } },
+      passengers: { where: { cancelled: false }, orderBy: { position: 'asc' as const }, select: { fullName: true, nationalId: true, gender: true, nationality: true, birthDate: true, phone: true, seatNumber: true } },
     } satisfies Prisma.BookingSelect;
     const booking = await db.booking.findUnique({ where: { id: bookingId }, select });
     if (!booking) throw new NotFoundException('الحجز غير موجود');
@@ -1026,8 +1027,8 @@ export class BranchBookingsService {
         boardingCity: leg.boardingCity,
         dropOffCity: leg.dropOffCity,
       })),
-      passengers: first.passengers.map((p) => ({ fullName: p.fullName, nationalId: p.nationalId, gender: p.gender, nationality: p.nationality })),
-      customer: { ...customer, birthDate: customer.birthDate ? customer.birthDate.toISOString().slice(0, 10) : null },
+      passengers: first.passengers.map((p) => ({ fullName: p.fullName, nationalId: p.nationalId, gender: p.gender, nationality: p.nationality, birthDate: birthDay(p.birthDate) })),
+      customer: { ...customer, birthDate: birthDay(customer.birthDate) },
       stay: stayLeg && {
         hotelId: stayLeg.stayHotelId,
         roomType: stayLeg.roomChoice,
@@ -1110,6 +1111,7 @@ export class BranchBookingsService {
       nationalId: passenger.nationalId || null,
       gender: passenger.gender ?? null,
       nationality: passenger.nationality ?? null,
+      birthDate: birthDateOf(passenger.birthDate ?? (index === 0 ? dto.customer.birthDate : null)),
       // Reaching the first passenger is what the customer's phone is for.
       phone: passenger.phone?.trim() ? normalizeSaudiPhone(passenger.phone) : index === 0 ? phone : null,
     }));
@@ -1516,12 +1518,8 @@ export class BranchBookingsService {
   /** Finds or makes the customer's account from the phone; the hotel-only stays at the counter use it too. */
   async customerFor(tx: Db, phone: string, details: CustomerDto) {
     const { name } = details;
-    // The birth date and city are no longer asked at the counter; one sent by an older screen is still checked and kept.
-    const birthDate = details.birthDate ? new Date(`${details.birthDate}T00:00:00.000Z`) : null;
-    // Rejects dates like 02-31, which JavaScript would otherwise roll over silently, and dates still to come.
-    if (birthDate && (Number.isNaN(birthDate.getTime()) || birthDate.toISOString().slice(0, 10) !== details.birthDate || birthDate > new Date())) {
-      throw new BadRequestException('تاريخ ميلاد العميل غير صحيح');
-    }
+    // The birth date is optional, and the city is no longer asked at the counter; one sent by an older screen is still kept.
+    const birthDate = birthDateOf(details.birthDate, 'العميل');
     // A national ID makes the nationality Saudi; an iqama cannot belong to a Saudi.
     const identity = identityData({ idType: details.idType ?? idTypeOfNumber(details.idNumber, details.nationality), idNumber: details.idNumber }, details.nationality);
     if (!identity.idType || !identity.idNumber) throw new BadRequestException('أدخل رقم هوية العميل');
