@@ -201,6 +201,14 @@ describe('Supervisor room placement and the housing sheet (e2e)', () => {
     const { booking } = await book(trip, ['26'], 'SHARED');
     const url = `${API}/manifests/${trip.id}/housing-sheet`;
 
+    // تاريخ الميلاد: shown unless staff turn it off, as recorded for the traveller and empty when it was not.
+    const read = async () => (await request(http()).get(`${API}/manifests/${trip.id}`).set(admin.auth).expect(200)).body;
+    const before = await read();
+    expect(before.housing.sheet.columns).toContain('birthDate');
+    expect(before.passengers[0].birthDate).toBeNull();
+    await prisma.bookingPassenger.update({ where: { id: booking.passengers[0].id }, data: { birthDate: new Date('1990-05-07') } });
+    expect((await read()).passengers[0].birthDate).toBe('1990-05-07');
+
     await request(http()).put(url).set(admin.auth).send({ columns: ['nope'] }).expect(400);
     await request(http())
       .put(url)

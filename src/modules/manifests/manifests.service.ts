@@ -23,6 +23,7 @@ import { RUNNING_EXPENSES_SELECT, runningExpenses } from '../invoices/trip-accou
 import { EXPENSE_CATEGORY_LABELS } from '../closings/general-expenses.service';
 import { journeyCodeOf } from '../../common/utils/trip-code.util';
 import { tripStageView } from '../../common/utils/trip-stage.util';
+import { birthDay } from '../../common/utils/identity.util';
 import { PROFILE_ACCOUNT_SELECT, PROFILE_PASSENGER_SELECT, passengerProfiles } from '../../common/utils/passenger-profile.util';
 
 export type ManifestActor = ScopeUser & { userId: string; permissions: string[] };
@@ -72,9 +73,9 @@ const EXPENSE_LINES_SELECT = {
 } satisfies Prisma.TripSelect;
 
 /** The passenger's name and room type are always printed; these are what staff may add or leave out for the hotel. */
-export const HOUSING_SHEET_COLUMNS = ['booking', 'seat', 'gender', 'nationality', 'nationalId', 'phone', 'hotel', 'nights', 'room', 'hotelNote', 'staffNotes'];
+export const HOUSING_SHEET_COLUMNS = ['booking', 'seat', 'gender', 'nationality', 'nationalId', 'birthDate', 'phone', 'hotel', 'nights', 'room', 'hotelNote', 'staffNotes'];
 // Staff notes are internal, so they reach a hotel only if someone chooses to send them.
-const DEFAULT_SHEET_COLUMNS = ['booking', 'gender', 'nationality', 'nationalId', 'phone', 'room', 'hotelNote'];
+const DEFAULT_SHEET_COLUMNS = ['booking', 'gender', 'nationality', 'nationalId', 'birthDate', 'phone', 'room', 'hotelNote'];
 const MAX_PASSENGER_NOTE = 300;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -120,6 +121,7 @@ const MANIFEST_BOOKING_SELECT = {
       fullName: true,
       phone: true,
       nationalId: true,
+      birthDate: true,
       notes: true,
       seatNumber: true,
       hotelRoom: { select: { id: true, number: true, numbered: true, seq: true, type: true, capacity: true, hotelBookingId: true, hotelBooking: { select: { hotel: { select: { name: true } } } } } },
@@ -273,6 +275,8 @@ export class ManifestsService {
           // The account phone belongs to whoever booked, so it only represents the first passenger.
           phone: p.phone ?? (idx === 0 ? booking.user.phone : null),
           nationalId: p.nationalId,
+          /** Only what was recorded for this traveller (YYYY-MM-DD): the account's own date could be another person's. */
+          birthDate: birthDay(p.birthDate),
           gender: profiles.get(p.id)?.gender ?? null,
           nationality: profiles.get(p.id)?.nationality ?? null,
           notes: p.notes,
